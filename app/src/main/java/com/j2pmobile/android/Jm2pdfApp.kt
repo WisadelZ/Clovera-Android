@@ -40,6 +40,11 @@ class Jm2pdfApp : Application() {
         // 语言先取缓存（毫秒级），保证 attachBaseContext 不用等 Python
         AppLocale.language = AppLocale.load(this)
 
+        // 一次性把旧相册目录 Pictures/J2P Mobile 合并迁入 Pictures/Clovera（不阻塞首帧）
+        val appContext = applicationContext
+        Thread({ GalleryMigration.migrateIfNeeded(appContext) }, "clovera-gallery-migrate")
+            .apply { isDaemon = true }.start()
+
         Thread({
             val result = PythonBridge.ensureReady()
             // 应用内代理配置同步到 Kotlin 内存（CoverImage 取封面用）

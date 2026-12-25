@@ -13,7 +13,7 @@
 #
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""J2P Mobile Python 核心包（安卓端）。
+"""Clovera Python 核心包（安卓端）。
 
 第 1 步先落地基础层：constants / config / logging_bridge。
 业务模块（downloader、explore 等）在后续步骤按依赖序迁入。

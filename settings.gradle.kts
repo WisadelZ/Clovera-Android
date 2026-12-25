@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "J2P Mobile"
+rootProject.name = "Clovera"
 include(":app")

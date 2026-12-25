@@ -1720,7 +1720,7 @@ private fun decodePage(bytes: ByteArray): Bitmap? = try {
 }
 
 /** 保存到相册的相册名（Android 10+ 下的 `Pictures/<它>/`）。 */
-private const val GALLERY_DIRNAME = "J2P Mobile"
+private const val GALLERY_DIRNAME = "Clovera"
 
 /**
  * 把当前页原图写进系统相册，文件名 `<本子ID>-<页码5位>.<扩展名>`（如 `1462837-00003.jpg`）。

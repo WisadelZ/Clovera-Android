@@ -60,8 +60,8 @@ import kotlin.coroutines.cancellation.CancellationException
 object Updater {
 
     /** 本项目的 GitHub 仓库（owner/repo）。 */
-    const val REPO = "WisadelZ/J2P-Mobile"
-    const val RELEASES_URL = "https://github.com/WisadelZ/J2P-Mobile/releases"
+    const val REPO = "WisadelZ/Clovera-Android"
+    const val RELEASES_URL = "https://github.com/WisadelZ/Clovera-Android/releases"
 
     /** 更新清单（OSS 上的 update.json）的固定地址；结构与字段规则见《UPDATE-JSON.md》。 */
     const val MANIFEST_URL = "https://getproxy.wisadelz.cn/update.json"
@@ -91,7 +91,7 @@ object Updater {
     private const val PROBE_TIMEOUT_MS = 8000
     private const val REQUEST_TIMEOUT_MS = 15000
     private const val DOWNLOAD_TIMEOUT_MS = 30000
-    private const val USER_AGENT = "J2P-Mobile-updater"
+    private const val USER_AGENT = "Clovera-Android-updater"
 
     /**
      * 更新源：

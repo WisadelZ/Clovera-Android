@@ -68,7 +68,7 @@ object SyncBridge {
     const val BASE_URL = "https://www.wisadelz.cn"
 
     private const val TIMEOUT_MS = 15000
-    private const val USER_AGENT = "J2P-Mobile-sync"
+    private const val USER_AGENT = "Clovera-Android-sync"
 
     private fun toUser(json: JSONObject?): SyncUser {
         val u = json ?: JSONObject()

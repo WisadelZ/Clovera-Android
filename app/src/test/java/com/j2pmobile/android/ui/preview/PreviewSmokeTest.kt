@@ -53,7 +53,7 @@ class PreviewSmokeTest {
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
                         Text(
-                            text = "J2P Mobile",
+                            text = "Clovera",
                             style = MaterialTheme.typography.headlineMedium,
                             color = MaterialTheme.colorScheme.primary,
                         )

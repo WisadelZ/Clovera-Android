@@ -1,7 +1,7 @@
-# J2P Mobile v2.6.2 - jmcomic本子探索、在线浏览与下载工具 📚
+# Clovera v2.6.2 - jmcomic本子探索、在线浏览与下载工具 📚
 
 一个开源免费的 jmcomic 本子探索、在线浏览、下载与 PDF 合并工具的**安卓版**，
-与桌面版 [Jm2PDF](https://github.com/WisadelZ/jm2pdf) 功能对应，界面按手机形态重写。
+与桌面版 [Clovera（Windows 版）](https://github.com/WisadelZ/Clovera-Windows) 功能对应，界面按手机形态重写。
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 [![Android](https://img.shields.io/badge/Android-7.0%2B-green.svg)](https://www.android.com/)
@@ -33,11 +33,11 @@
 
 ### 方式一：使用预编译版本（推荐）
 
-1. 访问 [Releases](https://github.com/WisadelZ/J2P-Mobile/releases) 页面
+1. 访问 [Releases](https://github.com/WisadelZ/Clovera-Android/releases) 页面
 2. 按手机架构选择对应的安装包并安装（需 Android 7.0 及以上）：
-   - `J2P-Mobile-v2.6.2-arm64-v8a.apk` —— 仅 arm64-v8a（绝大多数真机选它）
-   - `J2P-Mobile-v2.6.2-x86_64.apk` —— 仅 x86_64
-   - `J2P-Mobile-v2.6.2.apk` —— 双架构（文件名不带架构名）
+   - `Clovera-Android-v2.6.2-arm64-v8a.apk` —— 仅 arm64-v8a（绝大多数真机选它）
+   - `Clovera-Android-v2.6.2-x86_64.apk` —— 仅 x86_64
+   - `Clovera-Android-v2.6.2.apk` —— 双架构（文件名不带架构名）
 
 > **如果你清楚你的手机架构，请选择对应架构安装包来安装，因为体积最小；如果你不清楚，当然也可以直接下载不带架构名的安装包，只是体积略大，无伤大雅。**
 
@@ -45,8 +45,8 @@
 
 ```bash
 # 克隆仓库
-git clone https://github.com/WisadelZ/J2P-Mobile.git
-cd J2P-Mobile
+git clone https://github.com/WisadelZ/Clovera-Android.git
+cd Clovera-Android
 
 # 一次构建即产出 3 个包（体积：单架构 < 双架构）：
 #   app-release-arm64-v8a.apk   仅 arm64-v8a
@@ -127,7 +127,7 @@ Chaquopy 需要构建机上有同主次版本的 Python；可用 `-Pchaquopy.bui
 ## 📁 项目结构
 
 ```
-J2P-Mobile/
+Clovera-Android/
 ├── settings.gradle.kts / build.gradle.kts / gradle.properties   # 构建配置
 ├── gradlew / gradlew.bat / gradle/wrapper/                      # Gradle Wrapper
 ├── LICENSE                     # 许可证指引（GPLv3）
@@ -204,7 +204,7 @@ mail:
 ## 🙏 反馈与建议
 
 **本仓库只接受 Issue**：有功能需求或问题反馈，请到
-[Issues](https://github.com/WisadelZ/J2P-Mobile/issues) 提交。
+[Issues](https://github.com/WisadelZ/Clovera-Android/issues) 提交。
 
 **不接受 Fork 与 Pull Request** —— 本仓库不合并第三方改动，问题与需求统一在 Issue 里沟通，
 由维护者处理。
@@ -222,7 +222,7 @@ See the file COPYING for the full license text.
 
 ## 🙏 致谢
 
-- [Jm2PDF](https://github.com/WisadelZ/jm2pdf)：本项目的桌面版，安卓端的交互与业务逻辑以其为基准
+- [Clovera（Windows 版）](https://github.com/WisadelZ/Clovera-Windows)：本项目的桌面版，安卓端的交互与业务逻辑以其为基准
 - jmcomic 禁漫客户端库
 - Chaquopy（在 APK 内嵌入 CPython）、Jetpack Compose 与 Android 开源社区
 

@@ -1,9 +1,9 @@
 # 安全说明
 
-本文件说明 J2P Mobile 的安全边界、数据处理方式以及漏洞报告流程。
+本文件说明 Clovera 的安全边界、数据处理方式以及漏洞报告流程。
 
 - 当前版本：v2.6.2
-- 项目地址：https://github.com/WisadelZ/J2P-Mobile
+- 项目地址：https://github.com/WisadelZ/Clovera-Android
 - 许可证：GPL-3.0-or-later
 
 ## 支持的版本
@@ -17,7 +17,7 @@
 
 ## 报告安全漏洞
 
-**只通过 GitHub Issues 反馈**，不接受 Pull Request：https://github.com/WisadelZ/J2P-Mobile/issues
+**只通过 GitHub Issues 反馈**，不接受 Pull Request：https://github.com/WisadelZ/Clovera-Android/issues
 （本仓库不合并第三方改动，修复由维护者处理。）
 
 - 提交时请说明：影响版本、复现步骤、预期与实际结果、可能的影响范围。
@@ -26,7 +26,7 @@
 
 ## 安全边界（威胁模型）
 
-J2P Mobile 是一个**本地安卓应用**，不是服务端程序，也没有网络服务端口：
+Clovera 是一个**本地安卓应用**，不是服务端程序，也没有网络服务端口：
 
 - 无后端服务、无遥测、无自动更新、无后台常驻进程；不收集、不上传任何用户数据。
 - 所有请求都由用户在本机发起，应用权限等同于安装它的用户所授予的权限。
@@ -99,7 +99,7 @@ J2P Mobile 是一个**本地安卓应用**，不是服务端程序，也没有�
 
 ## 发布包与供应链
 
-- 请从官方渠道获取安装包：Releases 页面 https://github.com/WisadelZ/J2P-Mobile/releases 。
+- 请从官方渠道获取安装包：Releases 页面 https://github.com/WisadelZ/Clovera-Android/releases 。
   不要从第三方站点下载 APK。
 - 预编译 APK 由本仓库源码构建；测试阶段使用调试密钥签名，正式发布前会更换为独立的发布密钥。
 - 依赖清单见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。从源码构建时请使用官方源安装依赖，

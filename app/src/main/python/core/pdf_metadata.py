@@ -102,7 +102,7 @@ def build_docinfo(album, photo):
     docinfo = {
         "title": name,
         "author": ", ".join(authors),
-        "creator": "J2P Mobile %s" % APP_VERSION,
+        "creator": "Clovera %s" % APP_VERSION,
         # keywords 必须是 list，且元素内不能有逗号：img2pdf 内部用逗号拼接
         "keywords": [
             "%s:%s" % (_KEY_ID, str(getattr(photo, "photo_id", "") or "")),
@@ -132,7 +132,7 @@ def album_docinfo(title, author="", tags="", album_id="", pages=0, source=DEFAUL
     docinfo = {
         "title": str(title or "").strip(),
         "author": joined(author),
-        "creator": "J2P Mobile %s" % APP_VERSION,
+        "creator": "Clovera %s" % APP_VERSION,
         "keywords": [
             "%s:%s" % (_KEY_ID, album_id),
             "%s:%d" % (_KEY_PAGES, int(pages)),
@@ -213,7 +213,7 @@ def write_import_metadata(pdf_path, album_id, fallback_title=""):
     title = _text(info.get("/Title")) or str(fallback_title or "").strip()
     docinfo = {
         "title": title,
-        "creator": "J2P Mobile %s" % APP_VERSION,
+        "creator": "Clovera %s" % APP_VERSION,
         "keywords": [
             "%s:%s" % (_KEY_ID, album_id),
             "%s:%d" % (_KEY_PAGES, len(reader.pages)),

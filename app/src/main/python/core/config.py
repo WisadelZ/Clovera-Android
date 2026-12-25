@@ -36,7 +36,7 @@ CONFIG_DIRNAME = "config"
 # 启动时会自动把旧格式升级并写回，用户不必手动改配置。
 CONF_VERSION = 3
 
-CONF_HEADER = """# J2P Mobile 配置文件
+CONF_HEADER = """# Clovera 配置文件
 # 界面中的任何修改都会自动同步保存到本文件；也可手动编辑后重启程序生效。
 # 相对路径基于应用数据目录解析。conf_version 为格式版本，升级时自动更新。
 

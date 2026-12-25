@@ -19,7 +19,7 @@
 属于 Windows/Flet 专有概念，在安卓端由 Compose 主题与窗口系统承担，故不随迁。
 """
 
-APP_NAME = "J2P Mobile"
+APP_NAME = "Clovera"
 APP_VERSION = "v2.6.2"
 
 # 服务端清单地址：全部走 HTTPS（Android 9 起默认禁明文，端上不再放行任何明文域名）。
@@ -33,7 +33,7 @@ RES_VERSION_BASE = 1
 
 # 项目信息（帮助页展示用）
 APP_AUTHOR = "WisadelZ"
-PROJECT_URL = "https://github.com/WisadelZ/J2P-Mobile"
+PROJECT_URL = "https://github.com/WisadelZ/Clovera-Android"
 ISSUES_URL = PROJECT_URL + "/issues"
 LICENSE_NAME = "GPL-3.0-or-later"
 LICENSE_URL = "https://www.gnu.org/licenses/gpl-3.0.html"

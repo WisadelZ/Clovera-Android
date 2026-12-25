@@ -2926,7 +2926,7 @@ def _sync_download_notification():
             if _notification_active:
                 service.update(text, percent, 100)
             else:
-                service.start("J2P Mobile", text, 100)
+                service.start("Clovera", text, 100)
                 _notification_active = True
         except Exception:
             _notification_active = False

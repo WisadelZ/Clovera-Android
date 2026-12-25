@@ -89,7 +89,7 @@ class DownloadService : Service() {
         }
     }
 
-    private var title: String = "J2P Mobile"
+    private var title: String = "Clovera"
     private var text: String = ""
     private var max: Int = 100
     private var progress: Int = 0

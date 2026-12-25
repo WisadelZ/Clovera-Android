@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">J2P Mobile</string>
+    <string name="app_name">Clovera</string>
 
     <!-- 第 4 步：应用外壳（底部导航 + 顶栏） -->
     <string name="nav_explore">Explore</string>
@@ -27,8 +27,8 @@
     <string name="about_title">About</string>
     <string name="about_version_value">v2.6.2</string>
     <string name="about_author_value">WisadelZ</string>
-    <string name="about_project_value">https://github.com/WisadelZ/J2P-Mobile</string>
-    <string name="about_issues_value">https://github.com/WisadelZ/J2P-Mobile/issues</string>
+    <string name="about_project_value">https://github.com/WisadelZ/Clovera-Android</string>
+    <string name="about_issues_value">https://github.com/WisadelZ/Clovera-Android/issues</string>
     <string name="about_license_value">GPL-3.0-or-later</string>
     <string name="help_version">Version</string>
     <string name="help_author">Author</string>
