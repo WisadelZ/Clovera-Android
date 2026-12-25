@@ -27,11 +27,13 @@ import java.io.File
  * 目录语义（替换桌面的「exe 所在目录」）：
  * - 数据根：[rootDir] 取应用外部私有目录（`Android/data/<pkg>/files`），
  *   配置里的相对路径（如 `./download`）都相对它解析；
- * - 配置目录：[configDir] 取应用内部私有目录（`files/config`），放 conf.yml 等；
- * - 回收站：[recycleDir] 取数据根下的 `.trash`（见 [RecycleBin]）。
+ * - 配置目录：[configDir] 取应用内部私有目录（`files/config`），放 conf.yml 等。
  *
  * 对外分享必须走 [FileProvider]（Android 7+ 禁止把 `file://` 暴露给别的应用），
  * 因此这里同时提供 [uriFor] 与 [authority]。
+ *
+ * v2.6.2 起**不再有回收站**：删除一律直接删掉（见 `core.platform_bridge.delete_paths`），
+ * 原来的 `.trash` 目录与软删除实现一并移除。
  */
 object Platform {
 
@@ -51,16 +53,11 @@ object Platform {
 
     fun downloadDir(): File = File(rootDir(), "download")
 
-    fun recycleDir(): File = File(rootDir(), ".trash")
-
     @JvmStatic
     fun rootPath(): String = rootDir().absolutePath
 
     @JvmStatic
     fun downloadPath(): String = downloadDir().absolutePath
-
-    @JvmStatic
-    fun recyclePath(): String = recycleDir().absolutePath
 
     fun authority(): String = ctx().packageName + ".fileprovider"
 

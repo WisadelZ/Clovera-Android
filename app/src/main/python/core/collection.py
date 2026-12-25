@@ -50,6 +50,12 @@ from core.config import config_dir
 
 COLLECTION_FILENAME = "collection.dat"
 COLLECTION_VERSION = 1
+# 来源缺省值：旧 collection.dat 没有 source 字段时按禁漫识别
+DEFAULT_SOURCE = "jm"
+
+
+def _norm_source(source):
+    return str(source or "").strip().lower() or DEFAULT_SOURCE
 
 # 「全部」筛选项的 id（与收藏列表页的 FOLDER_ALL 一致）
 FOLDER_ALL = "0"
@@ -125,14 +131,17 @@ def _normalize(data):
         if not isinstance(row, dict):
             continue
         name = str(row.get("name") or "").strip()
-        if not name or name in seen_tags:
+        source = _norm_source(row.get("source"))
+        key = (source, name)
+        if not name or key in seen_tags:
             continue
-        seen_tags.add(name)
+        seen_tags.add(key)
         tags.append({
             "name": name,
             "folder_id": str(row.get("folder_id") or DEFAULT_FOLDER_ID),
             "created": int(row.get("created") or 0),
             "updated": int(row.get("updated") or 0),
+            "source": source,
         })
     out["tags"] = tags[:TAG_LIMIT]
 
@@ -142,14 +151,17 @@ def _normalize(data):
         if not isinstance(row, dict):
             continue
         album_id = str(row.get("id") or "").strip()
-        if not album_id or album_id in seen_albums:
+        source = _norm_source(row.get("source"))
+        key = (source, album_id)
+        if not album_id or key in seen_albums:
             continue
-        seen_albums.add(album_id)
+        seen_albums.add(key)
         history.append({
             "id": album_id,
             "name": str(row.get("name") or ""),
             "author": str(row.get("author") or ""),
             "created": int(row.get("created") or 0),
+            "source": source,
         })
     out["history"] = history[:HISTORY_LIMIT]
     return out
@@ -229,6 +241,7 @@ def _tag_json(data, tag):
         "name": tag["name"],
         "folder_id": tag["folder_id"],
         "folder_name": _folder_names(data).get(tag["folder_id"], ""),
+        "source": tag.get("source") or DEFAULT_SOURCE,
     }
 
 
@@ -240,32 +253,37 @@ def _resolve_folder(data, folder_id):
 
 
 @_serialized
-def add_tag(name, folder_id=DEFAULT_FOLDER_ID):
+def add_tag(name, folder_id=DEFAULT_FOLDER_ID, source=DEFAULT_SOURCE):
     """收藏一个 tag（重复收藏即更新所属收藏夹并提到最前）。
 
+    去重键为 ``(source, name)``：禁漫与 Pixiv 的同名标签互不覆盖；
     超出 :data:`TAG_LIMIT` 时从尾部丢掉最早的一条（覆盖最早的）。
     """
     name = str(name or "").strip()
     if not name:
         raise ValueError("标签为空")
+    source = _norm_source(source)
     data = _load()
     _ensure_default_folder(data)
     folder_id = _resolve_folder(data, folder_id)
     now = _now()
-    data["tags"] = [tag for tag in data["tags"] if tag["name"] != name]
+    data["tags"] = [tag for tag in data["tags"]
+                    if not (tag["name"] == name and tag.get("source", DEFAULT_SOURCE) == source)]
     data["tags"].insert(0, {"name": name, "folder_id": folder_id,
-                            "created": now, "updated": now})
+                            "created": now, "updated": now, "source": source})
     del data["tags"][TAG_LIMIT:]
     _save(data)
     return True
 
 
 @_serialized
-def remove_tag(name):
-    """取消收藏一个 tag；原本就不存在时返回 False。"""
+def remove_tag(name, source=DEFAULT_SOURCE):
+    """取消收藏一个 tag（按来源定位）；原本就不存在时返回 False。"""
     name = str(name or "")
+    source = _norm_source(source)
     data = _load()
-    remaining = [tag for tag in data["tags"] if tag["name"] != name]
+    remaining = [tag for tag in data["tags"]
+                 if not (tag["name"] == name and tag.get("source", DEFAULT_SOURCE) == source)]
     if len(remaining) == len(data["tags"]):
         return False
     data["tags"] = remaining
@@ -274,14 +292,15 @@ def remove_tag(name):
 
 
 @_serialized
-def move_tag(name, folder_id):
-    """把一个 tag 移到指定收藏夹；替换掉不存在的收藏夹时落到默认收藏夹。"""
+def move_tag(name, folder_id, source=DEFAULT_SOURCE):
+    """把一个 tag 移到指定收藏夹（按来源定位）；收藏夹不存在时落到默认收藏夹。"""
     name = str(name or "")
+    source = _norm_source(source)
     data = _load()
     folder_id = _resolve_folder(data, folder_id)
     changed = False
     for tag in data["tags"]:
-        if tag["name"] == name:
+        if tag["name"] == name and tag.get("source", DEFAULT_SOURCE) == source:
             tag["folder_id"] = folder_id
             tag["updated"] = _now()
             changed = True
@@ -322,18 +341,23 @@ def tag_page(page=1, folder_id=FOLDER_ALL):
 # ---------------------------------------------------------------------------
 
 @_serialized
-def history_add(album_id, name="", author=""):
-    """记录一次本子浏览：已存在就更新信息并提到最前，超出上限丢最早的。"""
+def history_add(album_id, name="", author="", source=DEFAULT_SOURCE):
+    """记录一次本子浏览：同 ``(source, id)`` 已存在就更新信息并提到最前，超出上限丢最早的。"""
     album_id = str(album_id or "").strip()
     if not album_id:
         return False
+    source = _norm_source(source)
     data = _load()
-    previous = next((row for row in data["history"] if row["id"] == album_id), None)
+    previous = next((row for row in data["history"]
+                     if row["id"] == album_id
+                     and row.get("source", DEFAULT_SOURCE) == source), None)
     name = str(name or "").strip() or (previous or {}).get("name", "")
     author = str(author or "").strip() or (previous or {}).get("author", "")
-    data["history"] = [row for row in data["history"] if row["id"] != album_id]
-    data["history"].insert(0, {"id": album_id, "name": name,
-                               "author": author, "created": _now()})
+    data["history"] = [row for row in data["history"]
+                       if not (row["id"] == album_id
+                               and row.get("source", DEFAULT_SOURCE) == source)]
+    data["history"].insert(0, {"id": album_id, "name": name, "author": author,
+                               "created": _now(), "source": source})
     del data["history"][HISTORY_LIMIT:]
     _save(data)
     return True
@@ -438,13 +462,19 @@ def _canon_local(data):
     """本地数据的规范化指纹（判断一次操作后是否真的发生变化）。"""
     return (
         tuple(sorted((f["name"], bool(f.get("default"))) for f in data["tag_folders"])),
-        tuple(sorted((t["name"], t["folder_id"], t["updated"]) for t in data["tags"])),
-        tuple(sorted((h["id"], h["name"], h["author"], h["created"]) for h in data["history"])),
+        tuple(sorted((t["name"], t["folder_id"], t["updated"], t.get("source", DEFAULT_SOURCE))
+                     for t in data["tags"])),
+        tuple(sorted((h["id"], h["name"], h["author"], h["created"],
+                      h.get("source", DEFAULT_SOURCE)) for h in data["history"])),
     )
 
 
 def _to_cloud(data):
-    """本地结构 → 云端结构（收藏夹 id 换成名字）。"""
+    """本地结构 → 云端结构（收藏夹 id 换成名字）。
+
+    云端服务端不识别 ``source`` 字段，因此只同步禁漫（``jm``）的标签与历史，
+    非禁漫条目只在本地保存，不会因为同步而被覆盖或丢失。
+    """
     names = {f["id"]: f["name"] for f in data["tag_folders"]}
     default_name = next((f["name"] for f in data["tag_folders"] if f.get("default")),
                         DEFAULT_FOLDER_NAME)
@@ -455,9 +485,11 @@ def _to_cloud(data):
         "tags": [{"name": t["name"],
                   "folder_name": names.get(t["folder_id"], default_name),
                   "created": int(t["created"] or 0), "updated": int(t["updated"] or 0)}
-                 for t in data["tags"]],
+                 for t in data["tags"]
+                 if t.get("source", DEFAULT_SOURCE) == DEFAULT_SOURCE],
         "history": [{"album_id": h["id"], "name": h["name"], "author": h["author"],
-                     "created": int(h["created"] or 0)} for h in data["history"]],
+                     "created": int(h["created"] or 0)} for h in data["history"]
+                    if h.get("source", DEFAULT_SOURCE) == DEFAULT_SOURCE],
     }
 
 
@@ -553,9 +585,11 @@ def _cloud_to_local(cloud):
     for t in cloud["tags"]:
         folder_id = id_of.get(t["folder_name"], id_of[default_name])
         out["tags"].append({"name": t["name"], "folder_id": folder_id,
-                            "created": t["created"], "updated": t["updated"]})
+                            "created": t["created"], "updated": t["updated"],
+                            "source": DEFAULT_SOURCE})
     out["history"] = [{"id": h["album_id"], "name": h["name"], "author": h["author"],
-                       "created": h["created"]} for h in cloud["history"]]
+                       "created": h["created"], "source": DEFAULT_SOURCE}
+                      for h in cloud["history"]]
     out["tags"].sort(key=lambda t: t["updated"], reverse=True)
     out["history"].sort(key=lambda h: h["created"], reverse=True)
     return _normalize(out)
@@ -585,11 +619,25 @@ def apply_cloud(mode, cloud):
         raise ValueError("本地数据已损坏，已禁止本地操作")
     incoming = _normalize_cloud(cloud)
     before = _canon_local(data)
+    # 云端只认识禁漫数据：本次同步只处理 jm 条目，本地非 jm（Pixiv 等）原样保留
+    keep_tags = [t for t in data["tags"] if t.get("source", DEFAULT_SOURCE) != DEFAULT_SOURCE]
+    keep_history = [h for h in data["history"]
+                    if h.get("source", DEFAULT_SOURCE) != DEFAULT_SOURCE]
+    local_jm = dict(data)
+    local_jm["tags"] = [t for t in data["tags"]
+                        if t.get("source", DEFAULT_SOURCE) == DEFAULT_SOURCE]
+    local_jm["history"] = [h for h in data["history"]
+                           if h.get("source", DEFAULT_SOURCE) == DEFAULT_SOURCE]
     if str(mode or "").strip().lower() == "overwrite":
         merged = incoming
     else:
-        merged = _merge_cloud(_to_cloud(data), incoming)
+        merged = _merge_cloud(_to_cloud(local_jm), incoming)
     out = _cloud_to_local(merged)
+    out["tags"] = sorted(out["tags"] + keep_tags, key=lambda t: t["updated"], reverse=True)
+    out["history"] = sorted(out["history"] + keep_history,
+                            key=lambda h: h["created"], reverse=True)
+    out = _normalize(out)
+    _ensure_default_folder(out)
     _save(out)
     return {"changed": before != _canon_local(out), "counts": _counts(out)}
 

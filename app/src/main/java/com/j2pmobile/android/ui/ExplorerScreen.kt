@@ -24,12 +24,15 @@ import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 import android.util.LruCache
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -63,9 +66,12 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
+import androidx.compose.material3.TriStateCheckbox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -76,10 +82,14 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalViewConfiguration
+import androidx.compose.ui.platform.ViewConfiguration
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -120,6 +130,11 @@ private const val FILTER_ALL = "all"
 private const val FILTER_PDF = "pdf"
 private const val FILTER_FOLDER = "folder"
 
+/** 单/多章节筛选：全部 / 仅单章节 / 仅多章节（多章节 = 带整本资料的主文件夹）。 */
+private const val KIND_ALL = "all"
+private const val KIND_SINGLE = "single"
+private const val KIND_MULTI = "multi"
+
 /** 方格封面：目标宽度与可当封面的图片扩展名。 */
 private const val COVER_TARGET_PX = 240
 private val COVER_IMAGE_EXTS = setOf("jpg", "jpeg", "png", "webp", "bmp", "gif")
@@ -133,6 +148,13 @@ private val COVER_IMAGE_EXTS = setOf("jpg", "jpeg", "png", "webp", "bmp", "gif")
 class ExplorerState {
 
     var dir by mutableStateOf("")
+
+    /** 下载目录根（用于判断当前是不是在「总文件夹」里）。 */
+    var rootDir by mutableStateOf("")
+
+    /** 当前进入的「总文件夹」路径；空串表示在下载目录根。 */
+    var subDir by mutableStateOf("")
+
     var entries by mutableStateOf<List<LibraryEntry>>(emptyList())
     var total by mutableStateOf(0)
     var shown by mutableStateOf(0)
@@ -154,8 +176,45 @@ class ExplorerState {
     /** 全部 / 仅 PDF / 仅文件夹。 */
     var typeFilter by mutableStateOf(FILTER_ALL)
 
-    /** 已勾选的路径（PDF 或图片文件夹）。 */
-    var checked by mutableStateOf<Set<String>>(emptySet())
+    /** 全部 / 仅单章节 / 仅多章节（多章节 = 多章节本子的「主文件夹」）。 */
+    var kindFilter by mutableStateOf(KIND_ALL)
+
+    /** 已勾选的路径。
+     *
+     * 用**可观察的 Map**（而不是 `Set`）保存：读 `selected[path]` 只会订阅**这一个键**，
+     * 于是改动一格只有那一格重组。原来每次点选都换一个新 `Set`，整个网格 / 列表都要
+     * 跟着重组一遍，实测「点了要等半秒才选上」。
+     */
+    val selected = mutableStateMapOf<String, Boolean>()
+
+    /** 某个路径是否已勾选（组合期只读这一个键，粒度最小）。 */
+    fun isChecked(path: String): Boolean = selected[path] == true
+
+    /** 当前勾选的路径列表（供「打开 / 浏览 / 删除」等按钮用）。 */
+    fun checkedPaths(): List<String> = selected.filterValues { it }.keys.toList()
+
+    /** 当前勾选数量。 */
+    fun checkedCount(): Int = selected.count { it.value }
+
+    /** 切换一个路径的勾选状态。 */
+    fun toggleChecked(path: String) {
+        val next = !isChecked(path)
+        if (next) selected[path] = true else selected.remove(path)
+    }
+
+    /** 整体替换勾选集合（全选 / 进入目录后清空等）。 */
+    fun setChecked(paths: Collection<String>) {
+        selected.clear()
+        paths.forEach { selected[it] = true }
+    }
+
+    fun clearChecked() {
+        selected.clear()
+    }
+
+    /** 勾选里的 PDF 路径（用于「元数据」按钮）。 */
+    fun checkedPdfs(): List<String> =
+        checkedPaths().filter { it.lowercase().endsWith(".pdf") }
 
     var statusRes by mutableStateOf(R.string.status_ready)
     var statusArg by mutableStateOf<String?>(null)
@@ -168,16 +227,13 @@ class ExplorerState {
     }
 
     fun isDefaultSort(): Boolean = sortKey == DEFAULT_SORT && !sortDesc
-
-    /** 勾选里的 PDF 路径（用于「元数据」按钮）。 */
-    fun checkedPdfs(): List<String> = checked.filter { it.lowercase().endsWith(".pdf") }
 }
 
 /**
  * 资源管理器：按漫画归组管理下载目录里的 PDF 与图片文件夹。
  *
  * 与桌面版一致：搜索（全部 / 名称 / 作者 / 标签 / 本子 ID）、排序（名称 / 时间 / 大小 / 页数 +
- * 升降序 + 取消排序）、勾选后可打开 / 删除（移入回收站）、PDF 可看漫画元数据。
+ * 升降序 + 取消排序）、勾选后可打开 / 删除（直接删除，无回收站）、PDF 可看漫画元数据。
  *
  * 安卓端的适配：
  * - **元数据改为弹窗**：桌面版是右侧 250dp 侧栏，手机竖屏放不下，改成「元数据」按钮 + 对话框
@@ -203,7 +259,7 @@ fun ExplorerScreen(
     var deleteDialogOpen by remember { mutableStateOf(false) }
     var importing by remember { mutableStateOf(false) }
 
-    /** 扫描 + 过滤 + 排序（沿用当前关键词 / 方式 / 排序）。 */
+    /** 扫描 + 过滤 + 排序（沿用当前关键词 / 方式 / 排序 / 所在目录）。 */
     fun reload() {
         if (state.loading) return
         state.loading = true
@@ -211,10 +267,15 @@ fun ExplorerScreen(
         state.readingMetadata = needsMetadata(state)
         scope.launch {
             when (val result = ApiBridge.libraryList(
-                state.keyword, state.mode, state.sortKey, state.sortDesc,
+                state.keyword, state.mode, state.sortKey, state.sortDesc, state.subDir,
             )) {
                 is ApiResult.Ok -> {
                     state.dir = result.value.dir
+                    // 第一次扫描记下下载目录根；子目录被删/失效时 Python 会退回根目录
+                    if (state.rootDir.isEmpty()) state.rootDir = result.value.dir
+                    if (state.subDir.isNotEmpty() && result.value.dir != state.subDir) {
+                        state.subDir = ""
+                    }
                     state.entries = result.value.entries
                     state.total = result.value.total
                     state.shown = result.value.shown
@@ -223,7 +284,7 @@ fun ExplorerScreen(
                         .flatMap { listOf(it.pdf, it.folder) }
                         .filter { it.isNotEmpty() }
                         .toSet()
-                    state.checked = state.checked.intersect(alive)
+                    state.setChecked(state.checkedPaths().filter { it in alive })
                     state.loaded = true
                 }
 
@@ -241,10 +302,41 @@ fun ExplorerScreen(
         if (!state.loaded && !state.loading) reload()
     }
 
-    /** 打开元数据弹窗（只对单个 PDF 可用）。 */
+    /** 进入「总文件夹」看里面的章节产物（清掉搜索词与勾选，避免带着旧条件看新目录）。 */
+    fun enterFolder(path: String) {
+        state.subDir = path
+        state.clearChecked()
+        state.keyword = ""
+        state.keywordInput = ""
+        state.loaded = false
+        reload()
+    }
+
+    /** 从「总文件夹」返回下载目录根（返回按钮 / 系统返回键）。 */
+    fun exitFolder() {
+        if (state.subDir.isEmpty()) return
+        state.subDir = ""
+        state.clearChecked()
+        state.keyword = ""
+        state.keywordInput = ""
+        state.loaded = false
+        reload()
+    }
+
+    // 在总文件夹里时，系统返回键先退回到下载目录根（顶栏的返回按钮仍交给外壳层）
+    BackHandler(enabled = state.subDir.isNotEmpty()) { exitFolder() }
+
+    /** 「元数据」可用的唯一目标：单个 PDF，或单个总文件夹（读它里面的 album.json）。 */
+    fun metaTarget(): String? {
+        val path = state.checkedPaths().singleOrNull() ?: return null
+        if (path.lowercase().endsWith(".pdf")) return path
+        return if (state.entries.any { it.isBundle && it.folder == path }) path else null
+    }
+
+    /** 打开元数据弹窗（只对单个 PDF / 单个总文件夹可用）。 */
     fun openMeta() {
-        val pdf = state.checkedPdfs().singleOrNull()
-        if (pdf == null) {
+        val target = metaTarget()
+        if (target == null) {
             state.setStatus(R.string.explorer_need_selection, StatusKind.ERR)
             return
         }
@@ -253,7 +345,7 @@ fun ExplorerScreen(
         metaError = null
         metaLoading = true
         scope.launch {
-            when (val result = ApiBridge.libraryPdfMeta(pdf)) {
+            when (val result = ApiBridge.libraryPdfMeta(target)) {
                 is ApiResult.Ok -> meta = result.value
                 is ApiResult.Err -> metaError = result.message
             }
@@ -261,11 +353,14 @@ fun ExplorerScreen(
         }
     }
 
-    /** 浏览选中的 PDF 或图片文件夹；空的图片文件夹只提示，不打开阅读器。 */
-    fun browse() {
-        val path = state.checked.singleOrNull()
-        if (path == null) {
-            state.setStatus(R.string.explorer_need_selection, StatusKind.ERR)
+    /**
+     * 双击条目 / 方格（等同于「浏览」）：**总文件夹**则进入看内部章节，其余直接进阅读器。
+     *
+     * 空的图片文件夹只提示，不打开阅读器。
+     */
+    fun openEntry(path: String, isBundle: Boolean) {
+        if (isBundle) {
+            enterFolder(path)
             return
         }
         scope.launch {
@@ -284,6 +379,16 @@ fun ExplorerScreen(
                 )
             }
         }
+    }
+
+    /** 浏览选中项（按钮）：总文件夹进入，PDF / 图片文件夹交阅读器。 */
+    fun browse() {
+        val path = state.checkedPaths().singleOrNull()
+        if (path == null) {
+            state.setStatus(R.string.explorer_need_selection, StatusKind.ERR)
+            return
+        }
+        openEntry(path, state.entries.any { it.isBundle && it.folder == path })
     }
 
     /**
@@ -324,8 +429,18 @@ fun ExplorerScreen(
             .padding(horizontal = 8.dp, vertical = 6.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        // ---------------- 目录 + 导入 / 刷新 ----------------
+        // ---------------- 目录 + 返回 / 导入 / 刷新 ----------------
         Row(verticalAlignment = Alignment.CenterVertically) {
+            // 在「总文件夹」里时给一个返回上一级的按钮（系统返回键同效）
+            if (state.subDir.isNotEmpty()) {
+                IconButton(onClick = { exitFolder() }, modifier = Modifier.size(32.dp)) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_arrow_back),
+                        contentDescription = stringResource(R.string.btn_back),
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
             Text(
                 text = stringResource(R.string.explorer_dir, state.dir),
                 style = MaterialTheme.typography.labelSmall,
@@ -365,6 +480,8 @@ fun ExplorerScreen(
         ) {
             ModeMenu(state, onPick = {
                 state.mode = it
+                // 换了搜索方式就清空勾选：避免「有几项选着、但不知道是哪几项」导致浏览/删除失灵
+                state.clearChecked()
                 reload()
             })
             TextField(
@@ -417,28 +534,52 @@ fun ExplorerScreen(
             }
         }
 
-        // ---------------- 排序 / 计数 ----------------
-        ExplorerToolbar(state, onReload = { reload() })
+        // ---------------- 列表 / 方格 ----------------
+        // 只留下「当前两组筛选下至少能产出一个格子」的条目：多章节主文件夹只要里面还有
+        // PDF 就会出现在「仅 PDF」里（此前它被当成图片文件夹，只出现在「全部 / 仅文件夹」）
+        //
+        // 「单 / 多章节」筛选**只对下载目录根有效**：进入总文件夹后，里面的各章产物
+        // （PDF / 图片文件夹）都不是「主文件夹」，若继续套用该筛选会一个都匹配不上、
+        // 变成「进去之后什么都看不到」。因此子目录里一律按「全部」处理。
+        val kindFilter = if (state.subDir.isEmpty()) state.kindFilter else KIND_ALL
+        val visible = remember(state.entries, state.typeFilter, kindFilter) {
+            state.entries.filter { entryVisible(it, state.typeFilter, kindFilter) }
+        }
+        // 当前筛选下**可被勾选**的路径（全选框据此算三态、并决定全选内容）
+        val selectable = visible.flatMap { selectablePaths(it, state.typeFilter) }
+        val toggle: (String) -> Unit = { path -> state.toggleChecked(path) }
+
+        // ---------------- 排序 / 全选 / 计数 ----------------
+        ExplorerToolbar(
+            state = state,
+            selectable = selectable,
+            // 在总文件夹里不显示「单 / 多章节」筛选（它对这一层没有意义，见上面的说明）
+            showKind = state.subDir.isEmpty(),
+            onReload = { reload() },
+            onToggleAll = {
+                // 没有任何勾选 → 全选；部分勾选 → 取消选择（用户指定的三态行为）
+                if (state.checkedCount() == 0) state.setChecked(selectable)
+                else state.clearChecked()
+            },
+        )
 
         HorizontalDivider()
 
-        // ---------------- 列表 / 方格 ----------------
-        val visible = remember(state.entries, state.typeFilter) {
-            when (state.typeFilter) {
-                FILTER_PDF -> state.entries.filter { it.pdf.isNotEmpty() }
-                FILTER_FOLDER -> state.entries.filter { it.folder.isNotEmpty() }
-                else -> state.entries
+        // 双击判定窗口收窄到 220ms（默认约 300ms）：单击选中不再有明显等待感
+        // （用户实测「点了要等半秒才选上」）。只作用于本页的列表 / 网格。
+        val baseViewConfig = LocalViewConfiguration.current
+        CompositionLocalProvider(
+            LocalViewConfiguration provides object : ViewConfiguration by baseViewConfig {
+                override val doubleTapTimeoutMillis: Long get() = 220L
             }
-        }
-        val toggle: (String) -> Unit = { path ->
-            state.checked = if (path in state.checked) state.checked - path
-            else state.checked + path
-        }
+        ) {
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             if (visible.isEmpty()) {
                 Text(
                     // 区分「下载目录本来就是空的」与「只是没匹配上搜索/筛选条件」
-                    text = if (state.keyword.isNotEmpty() || state.typeFilter != FILTER_ALL) {
+                    text = if (state.keyword.isNotEmpty() ||
+                        state.typeFilter != FILTER_ALL || state.kindFilter != KIND_ALL
+                    ) {
                         stringResource(R.string.explorer_no_match)
                     } else {
                         stringResource(R.string.explorer_empty)
@@ -448,7 +589,8 @@ fun ExplorerScreen(
                     modifier = Modifier.padding(12.dp),
                 )
             } else if (state.viewMode == VIEW_GRID) {
-                // 方格视图：同一本漫画的图片文件夹与 PDF 各占一格、并排出现
+                // 方格视图：同一本漫画的图片文件夹与 PDF 各占一格、并排出现；
+                // 多章节主文件夹只占一格，角标写「多章节」
                 LazyVerticalGrid(
                     columns = GridCells.Adaptive(112.dp),
                     modifier = Modifier.fillMaxSize(),
@@ -457,27 +599,16 @@ fun ExplorerScreen(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     visible.forEach { entry ->
-                        if (entry.folder.isNotEmpty() && showsKind(state.typeFilter, folder = true)) {
-                            item(key = entry.folder) {
+                        cellsOf(entry, state.typeFilter).forEach { cell ->
+                            item(key = cell.path) {
                                 GridCell(
-                                    path = entry.folder,
+                                    path = cell.path,
                                     title = entry.name,
-                                    typeRes = R.string.explorer_type_folder,
-                                    isFolder = true,
-                                    selected = entry.folder in state.checked,
-                                    onToggle = { toggle(entry.folder) },
-                                )
-                            }
-                        }
-                        if (entry.pdf.isNotEmpty() && showsKind(state.typeFilter, folder = false)) {
-                            item(key = entry.pdf) {
-                                GridCell(
-                                    path = entry.pdf,
-                                    title = entry.name,
-                                    typeRes = R.string.explorer_type_pdf,
-                                    isFolder = false,
-                                    selected = entry.pdf in state.checked,
-                                    onToggle = { toggle(entry.pdf) },
+                                    typeRes = cell.typeRes,
+                                    isFolder = cell.isFolder,
+                                    selected = state.isChecked(cell.path),
+                                    onToggle = { toggle(cell.path) },
+                                    onOpen = { openEntry(cell.path, cell.isBundle) },
                                 )
                             }
                         }
@@ -492,22 +623,24 @@ fun ExplorerScreen(
                     visible.forEach { entry ->
                         item(key = entry.name) {
                             EntryGroup(
-                                entry = entry,
-                                filter = state.typeFilter,
-                                checked = state.checked,
+                                title = entry.name,
+                                cells = cellsOf(entry, state.typeFilter),
+                                isChecked = { path -> state.isChecked(path) },
                                 onToggle = toggle,
+                                onOpen = { path, isBundle -> openEntry(path, isBundle) },
                             )
                         }
                     }
                 }
             }
         }
+        }
 
         // ---------------- 操作（两行两列，手机上四联排太挤） ----------------
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(
                 onClick = {
-                    val paths = state.checked.toList()
+                    val paths = state.checkedPaths()
                     if (paths.isEmpty()) {
                         state.setStatus(R.string.explorer_need_selection, StatusKind.ERR)
                         return@OutlinedButton
@@ -530,14 +663,14 @@ fun ExplorerScreen(
                         }
                     }
                 },
-                enabled = state.checked.size == 1,
+                enabled = state.checkedCount() == 1,
                 modifier = Modifier.weight(1f),
             ) {
                 Text(stringResource(R.string.btn_open_selected), maxLines = 1)
             }
             OutlinedButton(
                 onClick = { browse() },
-                enabled = state.checked.size == 1,
+                enabled = state.checkedCount() == 1,
                 modifier = Modifier.weight(1f),
             ) {
                 Icon(
@@ -552,20 +685,20 @@ fun ExplorerScreen(
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(
                 onClick = { openMeta() },
-                enabled = state.checkedPdfs().size == 1,
+                enabled = metaTarget() != null,
                 modifier = Modifier.weight(1f),
             ) {
                 Text(stringResource(R.string.panel_meta_title), maxLines = 1)
             }
             OutlinedButton(
                 onClick = {
-                    if (state.checked.isEmpty()) {
+                    if (state.checkedCount() == 0) {
                         state.setStatus(R.string.explorer_need_selection, StatusKind.ERR)
                     } else {
                         deleteDialogOpen = true
                     }
                 },
-                enabled = state.checked.isNotEmpty(),
+                enabled = state.checkedCount() > 0,
                 modifier = Modifier.weight(1f),
             ) {
                 Text(stringResource(R.string.btn_delete_selected), maxLines = 1)
@@ -634,7 +767,7 @@ fun ExplorerScreen(
 
     // ---------------- 删除确认 ----------------
     if (deleteDialogOpen) {
-        val paths = state.checked.toList()
+        val paths = state.checkedPaths()
         AlertDialog(
             onDismissRequest = { deleteDialogOpen = false },
             title = { Text(stringResource(R.string.delete_dialog_title)) },
@@ -658,7 +791,7 @@ fun ExplorerScreen(
                                     R.string.status_deleted, StatusKind.OK,
                                     result.value.toString(),
                                 )
-                                state.checked = emptySet()
+                                state.clearChecked()
                                 reload()
                             }
 
@@ -726,135 +859,186 @@ private fun ModeMenu(state: ExplorerState, onPick: (String) -> Unit) {
     }
 }
 
-/** 排序菜单 + 升降序 + 取消排序 + 计数。 */
+/** 排序菜单 + 升降序 + 取消排序 + 视图 / 类型筛选 / 单多章节筛选（第一行）。 */
 @Composable
-private fun ExplorerToolbar(state: ExplorerState, onReload: () -> Unit) {
-    Row(
+private fun ExplorerToolbar(
+    state: ExplorerState,
+    selectable: List<String>,
+    showKind: Boolean,
+    onReload: () -> Unit,
+    onToggleAll: () -> Unit,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    Column(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-        verticalAlignment = Alignment.CenterVertically,
+        verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
-        var expanded by remember { mutableStateOf(false) }
-        Box {
-            ToolBox(onClick = { expanded = true }) {
-                Text(
-                    text = stringResource(explorerSortLabelRes(state.sortKey)),
-                    style = MaterialTheme.typography.labelMedium,
-                    maxLines = 1,
-                )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box {
+                ToolBox(onClick = { expanded = true }) {
+                    Text(
+                        text = stringResource(explorerSortLabelRes(state.sortKey)),
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1,
+                    )
+                    Icon(
+                        painter = painterResource(R.drawable.ic_arrow_drop_down),
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+                DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                    SORT_KEYS.forEach { key ->
+                        DropdownMenuItem(
+                            text = { Text(stringResource(explorerSortLabelRes(key))) },
+                            trailingIcon = {
+                                if (key == state.sortKey) {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_check),
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
+                            },
+                            onClick = {
+                                expanded = false
+                                if (key != state.sortKey) {
+                                    state.sortKey = key
+                                    // 换字段时套用该字段的默认方向（名称升序，其余降序）
+                                    state.sortDesc = SORT_DESC_DEFAULT[key] ?: false
+                                    onReload()
+                                }
+                            },
+                        )
+                    }
+                }
+            }
+            IconButton(
+                onClick = {
+                    state.sortDesc = !state.sortDesc
+                    onReload()
+                },
+                enabled = !state.loading,
+                modifier = Modifier.size(34.dp),
+            ) {
                 Icon(
-                    painter = painterResource(R.drawable.ic_arrow_drop_down),
-                    contentDescription = null,
+                    painter = painterResource(
+                        if (state.sortDesc) R.drawable.ic_arrow_downward else R.drawable.ic_arrow_upward
+                    ),
+                    contentDescription = stringResource(
+                        if (state.sortDesc) R.string.btn_order_to_asc else R.string.btn_order_to_desc
+                    ),
                     modifier = Modifier.size(18.dp),
                 )
             }
-            DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-                SORT_KEYS.forEach { key ->
-                    DropdownMenuItem(
-                        text = { Text(stringResource(explorerSortLabelRes(key))) },
-                        trailingIcon = {
-                            if (key == state.sortKey) {
-                                Icon(
-                                    painter = painterResource(R.drawable.ic_check),
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                            }
-                        },
-                        onClick = {
-                            expanded = false
-                            if (key != state.sortKey) {
-                                state.sortKey = key
-                                // 换字段时套用该字段的默认方向（名称升序，其余降序）
-                                state.sortDesc = SORT_DESC_DEFAULT[key] ?: false
-                                onReload()
-                            }
-                        },
+            IconButton(
+                onClick = {
+                    state.sortKey = DEFAULT_SORT
+                    state.sortDesc = false
+                    onReload()
+                },
+                enabled = !state.loading && !state.isDefaultSort(),
+                modifier = Modifier.size(34.dp),
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_restart),
+                    contentDescription = stringResource(R.string.btn_sort_reset),
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+            // 视图切换：图标展示当前视图（列表 / 方格），点一下切换
+            IconButton(
+                onClick = {
+                    state.viewMode = if (state.viewMode == VIEW_GRID) VIEW_LIST else VIEW_GRID
+                    // 换了视图就清空勾选（勾选框的位置/含义都变了，留着容易误操作）
+                    state.clearChecked()
+                },
+                modifier = Modifier.size(34.dp),
+            ) {
+                Icon(
+                    painter = painterResource(
+                        if (state.viewMode == VIEW_GRID) R.drawable.ic_grid_view
+                        else R.drawable.ic_list
+                    ),
+                    contentDescription = stringResource(
+                        if (state.viewMode == VIEW_GRID) R.string.explorer_view_grid
+                        else R.string.explorer_view_list
+                    ),
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+            // 类型筛选：全部 → 仅 PDF → 仅文件夹 → 全部
+            IconButton(
+                onClick = {
+                    state.typeFilter = when (state.typeFilter) {
+                        FILTER_ALL -> FILTER_PDF
+                        FILTER_PDF -> FILTER_FOLDER
+                        else -> FILTER_ALL
+                    }
+                    // 换了筛选就清空勾选：否则会出现「有选中的项但看不见、浏览/删除都不知道选了谁」
+                    state.clearChecked()
+                },
+                modifier = Modifier.size(34.dp),
+            ) {
+                Icon(
+                    painter = painterResource(filterIconRes(state.typeFilter)),
+                    contentDescription = stringResource(filterLabelRes(state.typeFilter)),
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+            // 单 / 多章节筛选：全部 → 仅单章节 → 仅多章节 → 全部
+            // （按用户要求按钮上直接用文字表示当前状态，不用图形图标；
+            //   只在下载目录根显示，进入总文件夹后该筛选无意义）
+            if (showKind) {
+                ToolBox(onClick = {
+                    state.kindFilter = when (state.kindFilter) {
+                        KIND_ALL -> KIND_SINGLE
+                        KIND_SINGLE -> KIND_MULTI
+                        else -> KIND_ALL
+                    }
+                    // 换了筛选同样清空勾选（与视图 / 类型筛选一致）
+                    state.clearChecked()
+                }) {
+                    Text(
+                        text = stringResource(kindLabelRes(state.kindFilter)),
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1,
                     )
                 }
             }
         }
-        IconButton(
-            onClick = {
-                state.sortDesc = !state.sortDesc
-                onReload()
-            },
-            enabled = !state.loading,
-            modifier = Modifier.size(36.dp),
-        ) {
-            Icon(
-                painter = painterResource(
-                    if (state.sortDesc) R.drawable.ic_arrow_downward else R.drawable.ic_arrow_upward
-                ),
-                contentDescription = stringResource(
-                    if (state.sortDesc) R.string.btn_order_to_asc else R.string.btn_order_to_desc
-                ),
-                modifier = Modifier.size(18.dp),
-            )
-        }
-        IconButton(
-            onClick = {
-                state.sortKey = DEFAULT_SORT
-                state.sortDesc = false
-                onReload()
-            },
-            enabled = !state.loading && !state.isDefaultSort(),
-            modifier = Modifier.size(36.dp),
-        ) {
-            Icon(
-                painter = painterResource(R.drawable.ic_restart),
-                contentDescription = stringResource(R.string.btn_sort_reset),
-                modifier = Modifier.size(18.dp),
-            )
-        }
-        // 视图切换：图标展示当前视图（列表 / 方格），点一下切换
-        IconButton(
-            onClick = {
-                state.viewMode = if (state.viewMode == VIEW_GRID) VIEW_LIST else VIEW_GRID
-            },
-            modifier = Modifier.size(36.dp),
-        ) {
-            Icon(
-                painter = painterResource(
-                    if (state.viewMode == VIEW_GRID) R.drawable.ic_grid_view
-                    else R.drawable.ic_list
-                ),
-                contentDescription = stringResource(
-                    if (state.viewMode == VIEW_GRID) R.string.explorer_view_grid
-                    else R.string.explorer_view_list
-                ),
-                modifier = Modifier.size(18.dp),
-            )
-        }
-        // 类型筛选：全部 → 仅 PDF → 仅文件夹 → 全部
-        IconButton(
-            onClick = {
-                state.typeFilter = when (state.typeFilter) {
-                    FILTER_ALL -> FILTER_PDF
-                    FILTER_PDF -> FILTER_FOLDER
-                    else -> FILTER_ALL
-                }
-            },
-            modifier = Modifier.size(36.dp),
-        ) {
-            Icon(
-                painter = painterResource(filterIconRes(state.typeFilter)),
-                contentDescription = stringResource(filterLabelRes(state.typeFilter)),
-                modifier = Modifier.size(18.dp),
-            )
-        }
 
-        Spacer(Modifier.weight(1f))
-        Text(
-            text = if (state.keyword.isNotEmpty()) {
-                stringResource(R.string.explorer_count_filtered, state.shown, state.total)
-            } else {
-                stringResource(R.string.explorer_count, state.total)
-            },
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 1,
-        )
+        // 计数在最左、全选框贴最右边缘（用户指定：全选框放最右边贴边）
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = if (state.keyword.isNotEmpty()) {
+                    stringResource(R.string.explorer_count_filtered, state.shown, state.total)
+                } else {
+                    stringResource(R.string.explorer_count, state.total)
+                },
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+            )
+            Spacer(Modifier.weight(1f))
+            // 全选 / 取消全选：无选择 → 全选；部分选择 → 取消选择（三态显示：空 / 横线 / 勾）
+            TriStateCheckbox(
+                state = when {
+                    state.checkedCount() == 0 || selectable.isEmpty() -> ToggleableState.Off
+                    selectable.all { state.isChecked(it) } -> ToggleableState.On
+                    else -> ToggleableState.Indeterminate
+                },
+                onClick = onToggleAll,
+                modifier = Modifier.size(36.dp),
+            )
+        }
     }
 }
 
@@ -870,6 +1054,13 @@ private fun filterLabelRes(filter: String): Int = when (filter) {
     FILTER_PDF -> R.string.explorer_filter_pdf
     FILTER_FOLDER -> R.string.explorer_filter_folder
     else -> R.string.explorer_filter_all
+}
+
+/** 单 / 多章节筛选按钮上的文字（按钮直接用文字表示当前状态）。 */
+private fun kindLabelRes(kind: String): Int = when (kind) {
+    KIND_SINGLE -> R.string.explorer_kind_single
+    KIND_MULTI -> R.string.explorer_kind_multi
+    else -> R.string.explorer_kind_all
 }
 
 /** 工具控件的小方框（与探索页 / 任务页一致）。 */
@@ -888,11 +1079,13 @@ private fun ToolBox(onClick: () -> Unit, content: @Composable () -> Unit) {
 }
 
 /**
- * 方格视图的一个格子：封面 + 标题 + 左上角「文件夹 / PDF」角标。
+ * 方格视图的一个格子：封面 + 标题 + 左上角「文件夹 / PDF」角标 + **封面右上角勾选框**。
  *
- * 点一下即选中 / 取消（高亮边框），与列表视图的勾选框等价。
- * 封面直接取本地内容：图片文件夹用第一张图，PDF 用系统 `PdfRenderer` 渲染第一页。
+ * 交互分工（与列表视图一致）：**勾选框（及附近一小圈）单击即勾选**，格子其余部分
+ * **只认双击**（总文件夹则进入）—— 这样单击没有「等双击判定」的延迟，双击也不会误勾选。
+ * 封面直接取本地内容：图片文件夹用第一张图（总文件夹优先用 cover.*），PDF 用系统 `PdfRenderer` 渲染第一页。
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun GridCell(
     path: String,
@@ -901,9 +1094,9 @@ private fun GridCell(
     isFolder: Boolean,
     selected: Boolean,
     onToggle: () -> Unit,
+    onOpen: () -> Unit,
 ) {
     // 封面：命中缓存就**首帧直接显示**（不闪占位底框），未命中才异步解码 / 渲染。
-    // 之前这里是「先空一帧、再异步填」，加上方格视图没有缓存，一滚动 / 一切页就满屏占位底框。
     var cover by remember(path) { mutableStateOf(ExplorerCoverCache.get(path)) }
     LaunchedEffect(path) {
         if (cover == null) {
@@ -925,7 +1118,10 @@ private fun GridCell(
                 else MaterialTheme.colorScheme.outlineVariant,
                 shape = RoundedCornerShape(8.dp),
             )
-            .clickable(onClick = onToggle)
+            // 格子体只接受双击（浏览 / 进入）；单击交给右上角勾选框那一片
+            .pointerInput(path) {
+                detectTapGestures(onDoubleTap = { onOpen() })
+            }
             .padding(6.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
@@ -967,6 +1163,23 @@ private fun GridCell(
                     .background(Color.Black.copy(alpha = 0.72f))
                     .padding(horizontal = 4.dp, vertical = 1.dp),
             )
+            // 右上角勾选框（垫在深色半透明底上，任何封面都看得清）；
+            // 命中区比勾选框本身大一圈，手指更好按。
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(2.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(Color.Black.copy(alpha = 0.55f))
+                    .clickable { onToggle() }
+                    .padding(2.dp),
+            ) {
+                Checkbox(
+                    checked = selected,
+                    onCheckedChange = null,
+                    modifier = Modifier.size(22.dp),
+                )
+            }
         }
         Text(
             text = title,
@@ -1006,13 +1219,18 @@ internal object ExplorerCoverCache {
     }
 }
 
-/** 取封面：图片文件夹用第一张图；PDF 用系统 PdfRenderer 渲染第一页。 */
+/** 取封面：总文件夹优先用内部的 `cover.*`；图片文件夹用第一张图；PDF 用系统 PdfRenderer 渲染第一页。 */
 private fun loadExplorerCover(path: String, isFolder: Boolean): Bitmap? = try {
     val file = File(path)
     if (isFolder) {
-        val first = file.listFiles()
-            ?.sortedBy { it.name }
-            ?.firstOrNull { it.isFile && it.extension.lowercase() in COVER_IMAGE_EXTS }
+        val children = file.listFiles()?.sortedBy { it.name }.orEmpty()
+        val cover = children.firstOrNull {
+            it.isFile && it.name.substringBeforeLast('.').equals("cover", ignoreCase = true) &&
+                it.extension.lowercase() in COVER_IMAGE_EXTS
+        }
+        val first = cover ?: children.firstOrNull {
+            it.isFile && it.extension.lowercase() in COVER_IMAGE_EXTS
+        }
         first?.let { decodeSampledBitmap(it.readBytes(), COVER_TARGET_PX) }
     } else {
         renderPdfFirstPage(file, COVER_TARGET_PX)
@@ -1059,77 +1277,125 @@ private fun decodeSampledBitmap(bytes: ByteArray, targetPx: Int): Bitmap? {
  * 一条扫描结果：同一本漫画可能同时有图片文件夹与 PDF。
  *
  * - 只有一种时直接平铺成一行（桌面版同样不再多套一层折叠菜单）；
- * - 两种都有时给出组标题 + 两条缩进的行（桌面版用折叠菜单，手机上一目了然更重要）。
+ * - 两种都有时给出组标题 + 两条缩进的行（桌面版用折叠菜单，手机上一目了然更重要）；
+ * - 多章节本子的**主文件夹**只占一行，类型写「多章节」而不是「图片文件夹」。
  */
 @Composable
 private fun EntryGroup(
-    entry: LibraryEntry,
-    filter: String,
-    checked: Set<String>,
+    title: String,
+    cells: List<ExploreCell>,
+    /** 用**函数**而不是集合：每一行只读自己那一个键，改一格不会牵动整屏重组。 */
+    isChecked: (String) -> Boolean,
     onToggle: (String) -> Unit,
+    onOpen: (String, Boolean) -> Unit,
 ) {
-    val showFolder = entry.folder.isNotEmpty() && showsKind(filter, folder = true)
-    val showPdf = entry.pdf.isNotEmpty() && showsKind(filter, folder = false)
-    if (showFolder != showPdf) {
+    if (cells.isEmpty()) return
+    if (cells.size == 1) {
         // 只剩一种格式时直接平铺，不再多套一层标题
-        val path = if (showFolder) entry.folder else entry.pdf
+        val cell = cells.first()
         EntryRow(
-            path = path,
-            title = entry.name,
-            typeRes = if (showFolder) R.string.explorer_type_folder else R.string.explorer_type_pdf,
-            iconRes = if (showFolder) R.drawable.ic_folder else R.drawable.ic_file_pdf,
-            checked = path in checked,
-            onToggle = { onToggle(path) },
+            path = cell.path,
+            title = title,
+            typeRes = cell.typeRes,
+            iconRes = if (cell.isFolder) R.drawable.ic_folder else R.drawable.ic_file_pdf,
+            checked = isChecked(cell.path),
+            onToggle = { onToggle(cell.path) },
+            onOpen = { onOpen(cell.path, cell.isBundle) },
             indent = false,
         )
         return
     }
     Column(modifier = Modifier.fillMaxWidth()) {
         Text(
-            text = entry.name,
+            text = title,
             style = MaterialTheme.typography.titleSmall,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.padding(start = 4.dp, top = 6.dp, bottom = 2.dp),
         )
-        if (showFolder) {
+        cells.forEach { cell ->
             EntryRow(
-                path = entry.folder,
-                title = entry.folder.substringAfterLast('/'),
-                typeRes = R.string.explorer_type_folder,
-                iconRes = R.drawable.ic_folder,
-                checked = entry.folder in checked,
-                onToggle = { onToggle(entry.folder) },
-                indent = true,
-            )
-        }
-        if (showPdf) {
-            EntryRow(
-                path = entry.pdf,
-                title = entry.pdf.substringAfterLast('/'),
-                typeRes = R.string.explorer_type_pdf,
-                iconRes = R.drawable.ic_file_pdf,
-                checked = entry.pdf in checked,
-                onToggle = { onToggle(entry.pdf) },
+                path = cell.path,
+                title = cell.path.substringAfterLast('/'),
+                typeRes = cell.typeRes,
+                iconRes = if (cell.isFolder) R.drawable.ic_folder else R.drawable.ic_file_pdf,
+                checked = isChecked(cell.path),
+                onToggle = { onToggle(cell.path) },
+                onOpen = { onOpen(cell.path, cell.isBundle) },
                 indent = true,
             )
         }
     }
 }
 
+/** 资源管理器里的一格 / 一行：路径 + 类型角标 + 形态（是否文件夹、是否多章节主文件夹）。 */
+private data class ExploreCell(
+    val path: String,
+    val typeRes: Int,
+    /** 文件夹形态的格子（封面取内部图片，图标用文件夹）。 */
+    val isFolder: Boolean,
+    /** 多章节本子的「主文件夹」：双击 / 浏览会进入它看内部章节。 */
+    val isBundle: Boolean,
+)
+
 /**
- * 当前筛选下是否显示某一类格式。
+ * 把一个扫描结果在当前**类型筛选**下展开成格子（多章节主文件夹只占一格）。
  *
- * 一本漫画常常 PDF 与图片文件夹都在，「仅 PDF / 仅文件夹」必须落到**单个条目**上，
- * 只按「整本有没有该格式」过滤的话，两种筛选看起来会和「全部」一模一样。
+ * 类型筛选落到单个格子上：一本漫画同时有图片文件夹与 PDF 时，「仅 PDF / 仅文件夹」
+ * 只会留下对应的那一格（否则两种筛选看起来会和「全部」一模一样）。
  */
-private fun showsKind(filter: String, folder: Boolean): Boolean = when (filter) {
-    FILTER_PDF -> !folder
-    FILTER_FOLDER -> folder
+private fun cellsOf(entry: LibraryEntry, filter: String): List<ExploreCell> = buildList {
+    if (entry.isBundle) {
+        if (entry.folder.isNotEmpty()) {
+            add(ExploreCell(entry.folder, R.string.explorer_type_bundle, true, true))
+        }
+        return@buildList
+    }
+    if (entry.folder.isNotEmpty() && filter != FILTER_PDF) {
+        add(ExploreCell(entry.folder, R.string.explorer_type_folder, true, false))
+    }
+    if (entry.pdf.isNotEmpty() && filter != FILTER_FOLDER) {
+        add(ExploreCell(entry.pdf, R.string.explorer_type_pdf, false, false))
+    }
+}
+
+/**
+ * 两组筛选下这个条目要不要出现（等价于「它至少产出一个格子」）。
+ *
+ * 多章节主文件夹**不再被当成图片文件夹**：里面还有 PDF 就会出现在「仅 PDF」里
+ * （「不保留图片」下载出来的主文件夹只剩 PDF，就只出现在「仅 PDF」）。
+ */
+private fun entryVisible(entry: LibraryEntry, filter: String, kind: String): Boolean {
+    if (!kindMatches(entry, kind)) return false
+    if (entry.isBundle) {
+        return when (filter) {
+            FILTER_PDF -> entry.hasPdf
+            FILTER_FOLDER -> entry.hasFolder
+            else -> true
+        }
+    }
+    return cellsOf(entry, filter).isNotEmpty()
+}
+
+/** 单 / 多章节筛选：多章节 = 多章节本子的「主文件夹」（内含整本资料的 album.json）。 */
+private fun kindMatches(entry: LibraryEntry, kind: String): Boolean = when (kind) {
+    KIND_SINGLE -> !entry.isBundle
+    KIND_MULTI -> entry.isBundle
     else -> true
 }
 
-/** 一条可勾选的行：复选框 + 文件名 + 类型。整行可点，点哪都能切勾选。 */
+/** 当前筛选下**可被勾选**的路径（全选框据它算三态、并决定「全选」选哪些）。 */
+private fun selectablePaths(entry: LibraryEntry, filter: String): List<String> =
+    cellsOf(entry, filter).map { it.path }
+
+/**
+ * 一条可勾选的行：**复选框（及其附近一小圈）**单击即勾选，「其余地方」只认双击（浏览）。
+ *
+ * 为什么这样分工：`combinedClickable` 同时带单击与双击时，单击必须等**双击判定窗口**
+ * 过去才敢上报（否则无法区分），用户感受就是「点了要等半秒才选上」。把单击限定在
+ * 复选框附近、其余只保留双击之后，单击是即时的、双击也不会误触勾选。
+ */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun EntryRow(
     path: String,
@@ -1138,17 +1404,30 @@ private fun EntryRow(
     iconRes: Int,
     checked: Boolean,
     onToggle: () -> Unit,
+    onOpen: () -> Unit,
     indent: Boolean,
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(6.dp))
-            .clickable(onClick = onToggle)
+            // 行体只接受双击（打开 / 浏览）；单击交给左边复选框那一片
+            .pointerInput(path) {
+                detectTapGestures(onDoubleTap = { onOpen() })
+            }
             .padding(start = if (indent) 18.dp else 0.dp, end = 6.dp, top = 2.dp, bottom = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Checkbox(checked = checked, onCheckedChange = { onToggle() })
+        // 复选框 + 略微扩大的命中区（手指更好按）；Checkbox 自身不消费点击，
+        // 由外层可点区域统一处理，避免「点复选框同时触发两次切换」。
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(6.dp))
+                .clickable { onToggle() }
+                .padding(horizontal = 4.dp, vertical = 4.dp),
+        ) {
+            Checkbox(checked = checked, onCheckedChange = null)
+        }
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = title,

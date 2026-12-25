@@ -39,7 +39,11 @@ enum class AppRoute(@StringRes val titleRes: Int) {
     ReaderSettings(R.string.reader_settings_title),
     Bookmarks(R.string.reader_bookmarks_title),
     Search(R.string.search_title),
+    PixivSearch(R.string.search_title),
+    PixivSearchResults(R.string.search_title),
     Ranking(R.string.ranking_title),
+    Artist(R.string.artist_title),
+    ArtistWorks(R.string.artist_all_works_title),
     TagFavorite(R.string.tag_favorite_title),
     History(R.string.history_title);
 

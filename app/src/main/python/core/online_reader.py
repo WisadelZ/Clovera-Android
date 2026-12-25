@@ -23,12 +23,40 @@
 """
 
 import threading
+from concurrent.futures import ThreadPoolExecutor
 
 from core import account
 from core.downloader import build_option, fetch_page_image, needs_login_to_view
 
 # 还没取到的页按这个尺寸给个占位比例（竖式列宽、横式等比缩放都靠它先排出布局）
 DEFAULT_PAGE_SIZE = (1000, 1414)
+
+# 取章节标题 / 页数时的并发（每章一次 `check_photo`，串行时几十章要等几十个网络来回；
+# 并发后总耗时≈最慢那一章。并发数不宜过大，避免触发站点的风控与限流）
+CHAPTER_WORKERS = 10
+
+# 章节列表（标题 / 起始页 / 页数）的**进程内缓存**：{本子ID: [行]}。
+#
+# 为什么要有：详情页已经为「补章节标题」逐章取过一次详情，阅读器再取一次就是重复联网
+# （用户反馈「进过详情页，点开阅读器还是要重新加载章节列表，很慢」）。这里让两端共用
+# 同一份结果：详情页算好后写入，阅读器直接命中。
+_rows_cache = {}
+_ROWS_CACHE_MAX = 8
+
+
+def cached_rows(album_id):
+    """取缓存里的章节列表（没有时返回空列表）。"""
+    return list(_rows_cache.get(str(album_id)) or [])
+
+
+def cache_rows(album_id, rows):
+    """把章节列表放进缓存（最多留最近几本）。"""
+    rows = [dict(row) for row in (rows or [])]
+    if not rows:
+        return
+    _rows_cache[str(album_id)] = rows
+    while len(_rows_cache) > _ROWS_CACHE_MAX:
+        _rows_cache.pop(next(iter(_rows_cache)))
 
 
 class OnlineAlbumError(Exception):
@@ -75,23 +103,51 @@ class OnlineAlbum:
         return self.name
 
     def chapters(self):
-        """章节列表：每章的标题、起始全局页号与页数。
+        """章节列表：每章的标题、起始全局页号与页数（另带章节 ID 与序号，供选章下载用）。
 
-        各章页数要先取一次章节详情（``check_photo``）才知道，因此首次调用会联网并
-        逐章取一次（结果缓存在会话里，阅读时本来也会取）；由界面在打开章节弹窗时调用。
+        各章页数要先取一次章节详情（``check_photo``）才知道，因此首次调用会联网；
+        **并发**取（见 :data:`CHAPTER_WORKERS`），结果缓存在会话里，阅读时本来也会取。
+        若详情页已经算好过一份（:func:`cache_rows`），这里直接命中、**零联网**。
         """
+        cached = cached_rows(self.album_id)
+        if cached:
+            return cached
+        total = len(self._album)
+        self._prefetch_chapters(range(total))
         result = []
         offset = 0
-        for index in range(len(self._album)):
+        for index in range(total):
             chapter = self._chapter(index)
             count = len(chapter)
             result.append({
                 "title": str(getattr(chapter, "title", "") or ""),
                 "start": offset,
                 "pages": count,
+                "photo_id": str(getattr(chapter, "photo_id", "") or ""),
+                "index": int(getattr(chapter, "album_index", 0) or 0),
             })
             offset += count
+        cache_rows(self.album_id, result)
         return result
+
+    def _prefetch_chapters(self, indexes):
+        """并发把若干章的详情取回并缓存（已缓存的跳过）；单章失败不影响其余章节。"""
+        pending = []
+        with self._lock:
+            for index in indexes:
+                if index not in self._chapters:
+                    pending.append(index)
+        if not pending:
+            return
+        with ThreadPoolExecutor(max_workers=min(CHAPTER_WORKERS, len(pending))) as pool:
+            list(pool.map(self._try_chapter, pending))
+
+    def _try_chapter(self, index):
+        """取一章详情；失败时静默（后续 :meth:`_chapter` 还会再抛给调用方）。"""
+        try:
+            return self._chapter(index)
+        except Exception:
+            return None
 
     def size(self, index):
         """该页图片的像素尺寸；还没取到该页时先返回占位尺寸。"""

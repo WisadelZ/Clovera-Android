@@ -24,10 +24,16 @@
    没有 WebP 支持，jmcomic 默认的「Pillow 解码 + 分条还原」在安卓上不可用：
    - 关掉 ``download.image.decode`` 并保持原后缀，让下载阶段纯字节落盘、不过 Pillow；
    - 挂一个 ``after_image`` 插件，在每张图落盘后用 Kotlin 原生
-     ``ImageBridge`` 完成「解码 + 解扰 → JPEG」，后续 img2pdf 插件拿到的就是标准
-     JPEG，可正常合成 PDF。
+     ``ImageBridge`` 完成「解码 + 解扰 → JPEG」，**写回同一个文件名**（不改名！），
+     后续 img2pdf 插件按内容识别、照样合成 PDF。
+
+   ⚠️ **不要**把落盘文件改名成 ``.jpg``：jmcomic 的「已下好」判定用**原后缀**算路径
+   （``00001.webp``），一改名缓存就永远命中不了，暂停继续 / 失败重试会整本重下。
 3. **取封面改用 requests** —— 安卓上 ``urllib`` 的 CA 信任链不稳，改用自带
    certifi 的 requests，取不到封面只是降级，不影响主流程。
+4. **网络请求统一走 ``core/net.py``** —— jmcomic 选项注入应用内代理，
+   封面 / 评论探活 / 就绪探测等直连辅助函数统一改用 ``net.make_session``，
+   关闭代理时显式直连，不被系统/环境代理接管。
 """
 
 import copy
@@ -38,11 +44,10 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import jmcomic
-import requests
 import yaml
 
-from core import account, pdf_metadata, platform_bridge, progress_plugin  # noqa: F401  (导入即注册插件)
-from core.config import resolve_path
+from core import account, net, pdf_metadata, platform_bridge, progress_plugin  # noqa: F401  (导入即注册插件)
+from core.config import load_conf, resolve_path
 from utils.helpers import clamp
 
 # 本子网页链接固定使用 18comic.vip：其余镜像域名只支持下载，浏览器直接访问会被拦截
@@ -146,32 +151,163 @@ def cover_url(album_id, size=COVER_SIZE):
     )
 
 
-def fetch_image_bytes(url):
-    """按 URL 取图片字节，供界面控件直接显示（只在内存中，不落盘）；失败返回 None。"""
+def fetch_image_bytes(url, conf=None):
+    """按 URL 取图片字节，供界面控件直接显示（只在内存中，不落盘）；失败返回 None。
+
+    走统一网络层（``core/net.make_session``：应用内代理 + trust_env=False，关闭代理时显式直连）；
+    ``conf`` 为空时读取当前配置。
+    """
     if not url:
         return None
+    session = None
     try:
-        resp = requests.get(url, headers=COVER_HEADERS, timeout=15)
+        if conf is None:
+            conf = load_conf()
+        session = net.make_session(conf, headers=COVER_HEADERS, timeout=15)
+        resp = session.get(url)
         if resp.status_code != 200:
             return None
         # 不存在的资源会返回 200 + 空响应，这里按失败处理
         return resp.content or None
     except Exception:      # 图片只是界面的点缀，任何异常都不应影响主流程
         return None
+    finally:
+        if session is not None:
+            session.close()
 
 
-def fetch_cover(album_id, size=COVER_SIZE):
+def fetch_cover(album_id, size=COVER_SIZE, conf=None):
     """取封面图字节，供界面控件直接显示（只在内存中，不落盘）；失败返回 None。"""
-    return fetch_image_bytes(cover_url(album_id, size))
+    return fetch_image_bytes(cover_url(album_id, size), conf=conf)
 
 
-def fetch_covers(items, workers=COVER_WORKERS):
+# 图片字节的魔数 → 后缀（封面落盘时按真实格式命名，避免扩展名与内容不符）
+_IMAGE_MAGIC = (
+    (b"\xff\xd8\xff", ".jpg"),
+    (b"\x89PNG\r\n\x1a\n", ".png"),
+    (b"GIF8", ".gif"),
+    (b"BM", ".bmp"),
+)
+
+
+def image_suffix(data):
+    """按字节魔数判断图片后缀（认不出时按 JPEG 处理）。"""
+    if not data:
+        return ".jpg"
+    for magic, suffix in _IMAGE_MAGIC:
+        if data.startswith(magic):
+            return suffix
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return ".webp"
+    return ".jpg"
+
+
+def fetch_full_cover(album_id, conf=None):
+    """取**整本**封面图字节（站点完整封面，不是列表用的 3:4 缩略图）；失败返回 None。"""
+    return fetch_image_bytes(cover_url(album_id, size=""), conf=conf)
+
+
+def cover_jpeg_bytes(album_id, quality=NATIVE_JPEG_QUALITY, conf=None):
+    """取整本封面并重编码成 JPEG 字节（站点封面可能是 WebP）；失败返回 None。
+
+    供「合并下载」把封面写进 PDF 第一页与图片文件夹的 ``cover.*`` ——
+    详情页、资源管理器与 PDF 首页因此看到的是**同一张**封面。
+    """
+    data = fetch_full_cover(album_id, conf=conf)
+    if not data:
+        return None
+    return platform_bridge.to_jpeg_bytes(data, quality)
+
+
+# 并发取章节详情时的工作线程数（响应很小，并发只为省网络来回）
+CHAPTER_INFO_WORKERS = 8
+
+# 章节详情（标题 + 页数）的**进程内缓存**：{章节ID: {"title", "pages"}}。
+#
+# 为什么要有：详情页要它补章节标题、阅读器的章节列表要它、合并下载要它算总页数 ——
+# 三处各取一次就是三倍请求。缓存后第二处起零开销（用户反馈「进详情页看过之后，
+# 阅读器里还要重新加载章节列表」正是缺了这个共享缓存）。
+_chapter_info_cache = {}
+_CHAPTER_INFO_CACHE_MAX = 800
+
+
+def cached_chapter_info(photo_id):
+    """读缓存里某一章的标题与页数；没有则返回 None。"""
+    return _chapter_info_cache.get(str(photo_id))
+
+
+def fetch_chapter_infos(photo_ids, workers=CHAPTER_INFO_WORKERS):
+    """并发取若干章节的详情，返回 ``{章节ID: {"title": 章节名, "pages": 页数}}``。
+
+    站点对本子的章节列表**常常只给序号**（真正的章节名要查一次章节详情才有），
+    而合并下载的总页数也要逐章查。这里一次性并发取回，供三处复用：
+
+    - 详情页：把「只有序号」的章节列表补上标题（选章弹窗因此显示章节名）；
+    - 阅读器：章节列表（标题 + 页数）一次取好，之后打开不再联网；
+    - 合并下载：提前算出总页数（进度条因此不会长期「页数未知」）。
+
+    结果**按章节 ID 缓存**（见 :data:`_chapter_info_cache`），重复调用直接命中。
+    取不到的章节跳过，绝不影响主流程。
+    """
+    ids = []
+    for item in (photo_ids or []):
+        key = str(item).strip()
+        if key and key not in ids:
+            ids.append(key)
+    if not ids:
+        return {}
+    cached = {pid: _chapter_info_cache[pid] for pid in ids
+              if pid in _chapter_info_cache}
+    missing = [pid for pid in ids if pid not in cached]
+    if not missing:
+        return cached
+
+    from core import config as config_mod
+    client = build_option(config_mod.load_conf(), with_login=False).new_jm_client()
+
+    def load(photo_id):
+        try:
+            photo = client.get_photo_detail(photo_id, fetch_album=False,
+                                            fetch_scramble_id=False)
+            return photo_id, {
+                "title": str(getattr(photo, "name", "") or ""),
+                "pages": int(len(photo) or 0),
+            }
+        except Exception:
+            return photo_id, None
+
+    infos = dict(cached)
+    with ThreadPoolExecutor(max_workers=max(1, min(workers, len(missing)))) as pool:
+        for photo_id, info in pool.map(load, missing):
+            if info:
+                infos[photo_id] = info
+                _chapter_info_cache[photo_id] = info
+                while len(_chapter_info_cache) > _CHAPTER_INFO_CACHE_MAX:
+                    _chapter_info_cache.pop(next(iter(_chapter_info_cache)))
+    return infos
+
+
+def fetch_full_album(album_id):
+    """按「第一章的章节 ID」重取一次本子详情。
+
+    站点对系列本子的资料是**逐章**返回的：实测查第 1 章标签齐全
+    （``['韩漫','女性向','连载中','中文']``），查第 8 章标签为空。
+    因此要拿「整本」的完整资料（标签 / 作者 / 总页数 / 章节列表）时，
+    必须按第一章的 ID 再查一次。
+    """
+    client = build_option(config.load_conf(), with_login=False).new_jm_client()
+    return client.get_album_detail(str(album_id))
+
+
+def fetch_covers(items, workers=COVER_WORKERS, conf=None):
     """并发给条目列表补上封面字节（只在内存中，不落盘）；取不到的项保持 None。"""
     pending = [item for item in items if not item.get("cover")]
     if not pending:
         return
+    if conf is None:
+        conf = load_conf()
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        covers = list(pool.map(lambda item: fetch_cover(item["id"]), pending))
+        covers = list(pool.map(lambda item: fetch_cover(item["id"], conf=conf), pending))
     for item, cover in zip(pending, covers):
         item["cover"] = cover
 
@@ -246,25 +382,44 @@ def fetch_page_image(client, detail):
 # 原生图片转码插件：下载落盘后立刻把原始图片（含 WebP、且是打乱的）换成标准 JPEG
 # ---------------------------------------------------------------------------
 
+def is_jpeg_page(path):
+    """这一页是不是**已转码好的 JPEG**（下载完整性校验用：完好的页面必定是 JPEG）。"""
+    return _is_jpeg_file(path)
+
+
+def _is_jpeg_file(path):
+    """文件内容是不是 JPEG（只看魔数，读 3 个字节，代价可忽略）。"""
+    try:
+        with open(path, "rb") as file:
+            return file.read(3) == b"\xff\xd8\xff"
+    except OSError:
+        return False
+
+
 def _transcode_downloaded_image(image):
-    """把一张刚下载的图片就地换成「解码 + 解扰」后的 JPEG。
+    """把一张刚下载的图片**就地**换成「解码 + 解扰」后的 JPEG（**文件名保持不变**）。
 
     - 站点图片是横向切条打乱的，切块数由 jmcomic 的 ``get_num_by_detail`` 算出；
-    - 后缀若是 ``.webp`` 等，输出改名为同名 ``.jpg`` 并删掉原文件，
-      这样 img2pdf 插件在章节目录里只会看到标准 JPEG。
+    - 写进同目录的临时文件再原子替换，保证不会留下半个文件。
+
+    【为什么**不能**改成 ``同名 .jpg``】jmcomic 判断「这张图已下好」用的是
+    ``decide_image_filepath``（按**原后缀**算路径，例如 ``00001.webp``）。
+    早前的实现把文件改名成了 ``00001.jpg``，于是下一轮 ``image.exists`` 永远是 False
+    —— 暂停继续 / 失败重试时**整本重新下载**（几千页的漫画尤其致命）。
+    这里保持原文件名、只替换内容：缓存照常命中，img2pdf 也按**内容**识别（已实测：
+    ``.webp`` 名字里装 JPEG，img2pdf 照样正确合成一页）。
     """
     path = getattr(image, "save_path", "") or ""
     if not path or not os.path.isfile(path):
         return False
+    if _is_jpeg_file(path):
+        return True                     # 内容已是 JPEG（含续传时的缓存命中）：不必再转
     num = jmcomic.JmImageTool.get_num_by_detail(image)
-    root, ext = os.path.splitext(path)
-    target = path if ext.lower() in (".jpg", ".jpeg") else root + ".jpg"
-    tmp = root + ".jm2pdf-native.jpg"
+    tmp = path + ".jm2pdf-native"
     if not platform_bridge.transcode_and_descramble(path, tmp, NATIVE_JPEG_QUALITY, num):
+        _remove_quietly(tmp)
         return False
-    if target != path:
-        _remove_quietly(path)
-    os.replace(tmp, target)
+    os.replace(tmp, path)               # 同名替换：路径不变，缓存因此仍然有效
     return True
 
 
@@ -293,6 +448,112 @@ class _NativeImagePlugin(jmcomic.JmOptionPlugin):
 jmcomic.JmModuleConfig.register_plugin(_NativeImagePlugin)
 
 
+# ---------------------------------------------------------------------------
+# 章节级下载（v2.6.2 起）：本子可以只下选中的章节，产物先落「暂存目录」再整理
+# ---------------------------------------------------------------------------
+
+# 任务下载统一使用的目录规则：一章节一文件夹（天然布局，便于下载完成后统一改名 / 合并）
+JOB_DIR_RULE = "Bd_Pname"
+
+# 暂存目录前缀（点号开头：资源管理器扫描时跳过，不打扰用户）
+STAGE_PREFIX = ".jm2pdf-stage-"
+
+
+class SelectiveAlbumDownloader(jmcomic.JmDownloader):
+    """只下载本子里被选中的章节。
+
+    jmcomic 默认会把整个本子的章节都走一遍（未选中的章节也会各打一次章节详情接口）。
+    这里重写 ``do_filter``：章节仍按 ``thread_photo`` 并发下载，但只对选中的章节开跑，
+    既省请求也不改变并发策略。
+    """
+
+    def __init__(self, option, photo_ids=None):
+        super().__init__(option)
+        self._selected = {str(item) for item in (photo_ids or [])}
+
+    def do_filter(self, detail):
+        if not self._selected or not detail.is_album():
+            return detail
+        return [photo for photo in detail if str(photo.photo_id) in self._selected]
+
+    def download_by_album_detail(self, album):
+        album.save_path = self.option.dir_rule.decide_album_root_dir(album)
+        self.before_album(album)
+        if album.skip:
+            return
+        self.execute_on_condition(
+            iter_objs=album,
+            apply=self.download_by_photo_detail,
+            count_batch=self.option.decide_photo_batch_count(album),
+        )
+        self.after_album(album)
+
+
+def download_chapters(album_id, option, photo_ids=None):
+    """按「先整本取详情、再只下选中章节」的方式下载，返回 ``(album, downloader)``。
+
+    ``photo_ids`` 为空表示整本都要。这条路径与 ``jmcomic.download_album`` 等价，
+    只是把章节过滤交给 :class:`SelectiveAlbumDownloader`。
+
+    **不在这里抛「部分失败」异常**（官方 ``api.download_album`` 会抛）：失败清单要留给
+    调用方先取出、清掉那几张半成品，再决定怎么报错 —— 这样「重试」只会重新下载失败的
+    那几张，而不是整本重来。
+    """
+    downloader = SelectiveAlbumDownloader(option, photo_ids)
+    album = downloader.download_album(str(album_id))
+    return album, downloader
+
+
+def download_one_chapter(photo_id, option):
+    """下载单个章节，返回 ``(photo, downloader)``（单独下载时一个任务就一个章节）。
+
+    这里把官方的 ``check_exception`` 关掉：同样是为了先拿到 ``download_failed_image``
+    （失败的那几张图片），清掉它们的半成品文件后再由任务队列统一报错。
+    """
+    result = option.download_photo(str(photo_id), check_exception=False)
+    return result.detail, result.downloader
+
+
+def download_failures(downloader):
+    """汇总本轮下载的失败：``(失败图片的落盘路径, 失败章节的展示名)``。
+
+    jmcomic 把失败记在两个清单里：
+    - ``download_failed_image``：单张图片失败（多半留下一个写坏的残file）；
+    - ``download_failed_photo``：整章失败（章节详情取不到等），这一章一页都没下。
+
+    **两个都要报**：只报图片会漏掉整章失败，任务就可能「看似成功、实则整章缺页」。
+    """
+    images, chapters = [], []
+    try:
+        for item in (getattr(downloader, "download_failed_image", None) or []):
+            image = item[0] if isinstance(item, (tuple, list)) else item
+            path = str(getattr(image, "save_path", "") or "")
+            if path and os.path.isfile(path) and path not in images:
+                images.append(path)
+    except Exception:
+        pass
+    try:
+        for item in (getattr(downloader, "download_failed_photo", None) or []):
+            photo = item[0] if isinstance(item, (tuple, list)) else item
+            label = str(getattr(photo, "name", "") or getattr(photo, "photo_id", "") or "?")
+            if label not in chapters:
+                chapters.append(label)
+    except Exception:
+        pass
+    return images, chapters
+
+
+def failed_image_paths(downloader):
+    """只取「本轮失败图片」的落盘路径（``download_failures`` 的简化版）。"""
+    return download_failures(downloader)[0]
+
+
+def stage_pdf_path(folder):
+    """章节暂存目录对应的 PDF 路径（插件把 PDF 写在图片文件夹的同级、同名）。"""
+    folder = str(folder or "")
+    return os.path.join(os.path.dirname(folder), os.path.basename(folder) + ".pdf")
+
+
 def pdf_filename_rule(dir_rule_dsl):
     """由下载目录规则推导 PDF 文件名规则，取目录规则的最后一段。
 
@@ -306,7 +567,8 @@ def pdf_filename_rule(dir_rule_dsl):
     return segments[-1]
 
 
-def build_option(conf, with_login=True, progress=False, impl=None):
+def build_option(conf, with_login=True, progress=False, impl=None,
+                 save_dir=None, dir_rule_dsl=None, to_pdf=None):
     """根据界面配置构建 jmcomic Option。
 
     app 段的下载目录、并发数、是否生成 PDF 会覆盖 option 段中的同名项；
@@ -321,9 +583,17 @@ def build_option(conf, with_login=True, progress=False, impl=None):
 
     ``impl`` 指定客户端实现（``api`` / ``html``）；为 None 时沿用配置里的默认值。
     发布评论等只有网页端实现支持的接口需要传 ``"html"``。
+
+    下面三个参数供**下载任务**按任务覆盖（不改用户配置，只影响这一次调用）：
+
+    - ``save_dir``：图片与 PDF 的落盘根目录（任务用「暂存目录」，下载完再整理到最终位置）；
+    - ``dir_rule_dsl``：强制目录规则（任务固定用 ``Bd_Pname``，保证「一章节一文件夹」的
+      天然布局，便于下载完成后统一改名 / 合并）；
+    - ``to_pdf``：是否生成 PDF（按任务入队时的开关快照走，而不是运行时再读配置）。
     """
     app_conf = conf.get("app") or {}
-    download_dir = resolve_path(app_conf.get("download_dir"))
+    download_dir = os.path.normpath(save_dir) if save_dir else \
+        resolve_path(app_conf.get("download_dir"))
     data = copy.deepcopy(conf.get("option") or {})
 
     # 安卓端固定 requests 后端（没有可用的 curl_cffi）
@@ -332,8 +602,16 @@ def build_option(conf, with_login=True, progress=False, impl=None):
         data.setdefault("client", {})["impl"] = impl
 
     # 所有 jmcomic 请求都必须带上超时，否则一旦连接被静默丢弃就会永久挂住（见 REQUEST_TIMEOUT）
-    data.setdefault("client", {}).setdefault("postman", {}).setdefault(
-        "meta_data", {}).setdefault("timeout", REQUEST_TIMEOUT)
+    meta_data = data.setdefault("client", {}).setdefault("postman", {}).setdefault("meta_data", {})
+    meta_data.setdefault("timeout", REQUEST_TIMEOUT)
+
+    # 应用内代理（core/net.py）：启用时让 jmcomic 的请求走指定代理（http:// 或 socks5h://）；
+    # 关闭时写显式直连策略，覆盖 jmcomic 默认探测到的系统代理（ProxyBuilder.system_proxy()）。
+    # 配置非法时同样退回直连，避免把坏代理传进 jmcomic（设置页保存前会先校验并拒绝）。
+    try:
+        proxies = net.proxy_for_requests(conf)
+    except ValueError:
+        proxies = dict(net.DIRECT_PROXIES)
 
     download_conf = data.setdefault("download", {})
     threading_conf = download_conf.setdefault("threading", {})
@@ -347,6 +625,8 @@ def build_option(conf, with_login=True, progress=False, impl=None):
 
     dir_rule = data.setdefault("dir_rule", {})
     dir_rule["base_dir"] = download_dir
+    if dir_rule_dsl:
+        dir_rule["rule"] = dir_rule_dsl
     # PDF 文件名跟随图片文件夹名（取 dir_rule 最后一段），便于按名称归在一起
     filename_rule = pdf_filename_rule(dir_rule.get("rule"))
 
@@ -367,8 +647,9 @@ def build_option(conf, with_login=True, progress=False, impl=None):
             "kwargs": {"username": username, "password": password},
         })
 
+    want_pdf = app_conf.get("to_pdf", True) if to_pdf is None else bool(to_pdf)
     after_photo = plugins.setdefault("after_photo", [])
-    if app_conf.get("to_pdf", True):
+    if want_pdf:
         for item in after_photo:
             if isinstance(item, dict) and item.get("plugin") in PDF_PLUGIN_KEYS:
                 # 旧配置里的 img2pdf 一并改写成带元数据的插件
@@ -387,7 +668,12 @@ def build_option(conf, with_login=True, progress=False, impl=None):
             item for item in after_photo
             if not (isinstance(item, dict) and item.get("plugin") in PDF_PLUGIN_KEYS)
         ]
-    return jmcomic.create_option_by_str(yaml.safe_dump(data, allow_unicode=True))
+    option = jmcomic.create_option_by_str(yaml.safe_dump(data, allow_unicode=True))
+    # 注意：jmcomic 的 merge_default_dict 会把 dict 型 proxies 就地合并进全局
+    # JmModuleConfig.DEFAULT_PROXIES，之后创建/使用的 option 会共享同一个字典并互相覆盖代理设置。
+    # 这里不把 proxies 放进 YAML，而是在创建后给每个 option 挂一份独立副本。
+    option.client.postman.meta_data["proxies"] = dict(proxies)
+    return option
 
 
 # ---------------------------------------------------------------------------
@@ -536,12 +822,17 @@ def _web_candidates(conf):
         return list(_web_candidates_cache)
 
     domains = []
+    session = None
     try:
-        resp = requests.get(_PUB_URL, headers=_PUB_HEADERS, timeout=REQUEST_TIMEOUT)
+        session = net.make_session(conf, headers=_PUB_HEADERS, timeout=REQUEST_TIMEOUT)
+        resp = session.get(_PUB_URL)
         from jmcomic.jm_toolkit import JmcomicText
         domains.extend(JmcomicText.analyse_jm_pub_html(resp.text))
     except Exception:
         pass
+    finally:
+        if session is not None:
+            session.close()
     # 兜底：发布页取不到（或一个域名都没解析出来）时，才试一次 jmcomic 的永久网域解析。
     # 它依赖 jm365.work 的重定向，实测既不稳（连接重置）又可能给出无关域名（曾解析成
     # google.com），所以只在没有候选时才走它，别让它拖慢正常路径。
@@ -568,7 +859,7 @@ def _web_candidates(conf):
     return list(cleaned)
 
 
-def _probe_web_domain(domain):
+def _probe_web_domain(domain, conf=None):
     """这个网页域名是否真的**能发评论**：用空数据打一次 ``/ajax/album_comment``。
 
     为什么探评论接口而不是探 ``/login``：实测 ``/login`` 能通的域名
@@ -576,12 +867,14 @@ def _probe_web_domain(domain):
     只探 ``/login`` 会挑出一个「登录得了、评论发不出去」的域名。
     未登录 + 不存在的本子，服务端只会回「请先登录 / 参数错误」这类 JSON，没有任何副作用。
     """
+    session = None
     try:
-        resp = requests.post(
+        if conf is None:
+            conf = load_conf()
+        session = net.make_session(conf, headers=_PUB_HEADERS, timeout=_PROBE_TIMEOUT)
+        resp = session.post(
             "https://%s%s" % (domain, _COMMENT_PATH),
             data=_COMMENT_PROBE_DATA,
-            headers=_PUB_HEADERS,
-            timeout=_PROBE_TIMEOUT,
             allow_redirects=False,
         )
         if resp.status_code != 200:
@@ -590,6 +883,9 @@ def _probe_web_domain(domain):
         return isinstance(payload, dict) and "status" in payload
     except Exception:
         return False
+    finally:
+        if session is not None:
+            session.close()
 
 
 def _usable_web_domains(conf):
@@ -606,7 +902,7 @@ def _usable_web_domains(conf):
     if not domains:
         raise jmcomic.JmcomicException("找不到可用的禁漫网页域名，请稍后重试", {})
     with ThreadPoolExecutor(max_workers=min(8, len(domains))) as pool:
-        flags = list(pool.map(_probe_web_domain, domains))
+        flags = list(pool.map(lambda domain: _probe_web_domain(domain, conf), domains))
     usable = [domain for domain, ok in zip(domains, flags) if ok]
     if not usable:
         raise jmcomic.JmcomicException("禁漫网页域名都不可用，请检查网络后重试", {})

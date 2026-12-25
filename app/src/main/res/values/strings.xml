@@ -25,7 +25,7 @@
 
     <!-- 设置底部：关于（由原帮助页并入） -->
     <string name="about_title">About</string>
-    <string name="about_version_value">v2.6.1</string>
+    <string name="about_version_value">v2.6.2</string>
     <string name="about_author_value">WisadelZ</string>
     <string name="about_project_value">https://github.com/WisadelZ/J2P-Mobile</string>
     <string name="about_issues_value">https://github.com/WisadelZ/J2P-Mobile/issues</string>
@@ -91,11 +91,16 @@
     <string name="label_search_id">Search ID</string>
     <string name="btn_add">Add</string>
     <string name="switch_to_pdf">Generate PDF</string>
+    <string name="switch_discard_images">Don\x27t keep images</string>
     <string name="btn_start">Start Download</string>
     <string name="tile_download_options">Download Options</string>
     <string name="label_thread_image">Image Threads</string>
     <string name="label_thread_photo">Chapter Threads</string>
     <string name="label_task_concurrency">Comics at once</string>
+    <string name="btn_save_options">Save</string>
+    <string name="status_options_saved">Download options saved; concurrency takes effect immediately</string>
+    <string name="status_chapters_not_ready">Chapter list is not ready yet; reloading — please tap download again in a moment</string>
+    <string name="status_pick_chapters_first">Please select the chapters to download first</string>
     <string name="tile_mail">Email Notification</string>
     <string name="switch_mail_enable">Enable Email Notification</string>
     <string name="label_mail_server">SMTP Server</string>
@@ -160,9 +165,11 @@
     <string name="btn_open_folder">Open folder</string>
     <string name="btn_pause_all">Pause all</string>
     <string name="btn_resume_all">Resume all</string>
+    <string name="btn_cancel_all">Cancel all</string>
     <string name="btn_clear_done">Clear finished</string>
+    <string name="task_select_all">Select all</string>
     <string name="task_confirm_cancel_title">Cancel task</string>
-    <string name="task_confirm_cancel_body">Canceling removes the images and PDFs downloaded in this run (they are moved to the Recycle Bin). Cancel comic %1$s?</string>
+    <string name="task_confirm_cancel_body">Canceling permanently deletes the images and PDFs downloaded in this run. Cancel comic %1$s?</string>
     <string name="status_task_enqueued">Added to queue: %1$s task(s)</string>
     <string name="status_task_duplicated">%1$s already queued</string>
     <string name="status_queue_paused">Queue paused: downloading tasks stop after the current page</string>
@@ -173,6 +180,12 @@
     <string name="status_task_canceled">Canceled comic %1$s</string>
     <string name="status_task_removed">Removed comic %1$s</string>
     <string name="status_task_removed_count">Cleared %1$s record(s)</string>
+    <string name="status_tasks_paused">Paused %1$s selected task(s)</string>
+    <string name="status_tasks_resumed">Resumed %1$s selected task(s)</string>
+    <string name="status_tasks_canceled">Canceled %1$s selected task(s)</string>
+    <string name="status_tasks_canceled_all">Canceled all unfinished tasks (%1$s)</string>
+    <string name="status_tasks_cancel_all_none">No unfinished task to cancel</string>
+    <string name="task_bytes_done">Downloaded %1$s</string>
 
     <!-- 本子详情页（第 4 步切片 3） -->
     <string name="album_loading">Loading comic details...</string>
@@ -346,6 +359,10 @@
     <string name="explorer_scan_failed">Failed to scan the download directory: %1$s</string>
     <string name="explorer_type_folder">Image folder</string>
     <string name="explorer_type_pdf">PDF</string>
+    <string name="explorer_type_bundle">Multi-chapter</string>
+    <string name="explorer_kind_all">All</string>
+    <string name="explorer_kind_single">Single</string>
+    <string name="explorer_kind_multi">Multi-ch.</string>
     <string name="explorer_search_hint">Enter keyword</string>
     <string name="explorer_mode_all">All</string>
     <string name="explorer_mode_name">Name</string>
@@ -368,10 +385,10 @@
     <string name="panel_meta_none">This PDF has no metadata (likely created by an older version)</string>
     <string name="panel_meta_failed">Failed to read metadata: %1$s</string>
     <string name="delete_dialog_title">Confirm deletion</string>
-    <string name="delete_dialog_body">The following %1$d item(s) will be moved to the Recycle Bin (recoverable from there):\n%2$s</string>
+    <string name="delete_dialog_body">The following %1$d item(s) will be permanently deleted (not recoverable):\n%2$s</string>
     <string name="btn_confirm_delete">Delete</string>
     <string name="status_opened">Opened %1$s</string>
-    <string name="status_deleted">Deleted %1$s item(s), recoverable from the Recycle Bin</string>
+    <string name="status_deleted">Deleted %1$s item(s)</string>
     <string name="status_delete_failed">Failed to delete: %1$s</string>
     <string name="explorer_import_pdf">Import PDF</string>
     <string name="status_importing">Importing the PDF...</string>
@@ -610,4 +627,114 @@
     <string name="sync_reset_success">Password reset, please sign in again</string>
     <string name="sync_auth_need_input">Please fill in all fields</string>
     <string name="sync_password_mismatch">The two passwords do not match</string>
+
+    <!-- v2.6.2：合并所有章节 / 选章下载 / 合并失败处理 -->
+    <string name="switch_merge_chapters">Merge all chapters</string>
+    <string name="download_chapters_title">Choose chapters to download</string>
+    <string name="download_chapters_loading">Loading chapters…</string>
+    <string name="download_chapters_failed">Failed to load chapters: %1$s</string>
+    <string name="download_chapters_empty">This comic has no downloadable chapter</string>
+    <string name="download_chapters_hint">"Merge" combines the selected chapters into one PDF / one image folder; "Separate" keeps them chapter by chapter.</string>
+    <string name="download_chapters_title_loading">fetching chapter name...</string>
+    <string name="download_chapters_select_all">All</string>
+    <string name="btn_download_merge">Merge</string>
+    <string name="btn_download_separate">Separate</string>
+    <string name="task_status_merge_failed">Merge failed</string>
+    <string name="task_merge_failed_title">PDF merge failed</string>
+    <string name="task_merge_failed_detail">Merge failed: %1$s</string>
+    <string name="task_merge_failed_hint">Retry re-runs the merge only (no re-download); Skip keeps each chapter\'s own output.</string>
+    <string name="btn_merge_retry">Retry merge</string>
+    <string name="btn_merge_skip">Skip merge</string>
+    <string name="status_merge_retried">Merging again</string>
+    <string name="status_merge_skipped">Merge skipped; chapter outputs kept</string>
+    <!-- 探索页来源壳与 Pixiv 三分类主页 -->
+    <string name="source_name_jm">JM</string>
+    <string name="source_name_pixiv">Pixiv</string>
+    <string name="pixiv_seg_illust">Illustrations</string>
+    <string name="pixiv_seg_manga">Manga</string>
+    <string name="pixiv_seg_novel">Novels</string>
+    <string name="pixiv_home_ranking">Ranking</string>
+    <string name="pixiv_home_more">View more ›</string>
+    <string name="pixiv_home_recommend">For you</string>
+    <string name="pixiv_home_refresh">Refresh</string>
+    <string name="pixiv_home_hot_tags">Popular tags</string>
+    <string name="pixiv_home_categories">Categories</string>
+    <string name="pixiv_home_editor">Editor\'s picks</string>
+    <string name="pixiv_home_new">New works</string>
+    <string name="pixiv_home_empty_section">No content yet</string>
+    <string name="pixiv_home_load_failed">Failed to load: %1$s</string>
+    <string name="pixiv_home_refresh_failed">Refresh failed: %1$s</string>
+    <string name="pixiv_work_pages">%1$dP</string>
+    <string name="pixiv_work_heart">♥ %1$s</string>
+    <string name="pixiv_novel_badge">Novel</string>
+    <string name="pixiv_novel_words_label">%1$s chars</string>
+    <string name="pixiv_novel_reading">%1$d min read</string>
+    <string name="pixiv_novel_meta">%1$s chars · %2$d min read</string>
+    <string name="pixiv_novel_by">by %1$s</string>
+    <string name="pixiv_novel_word_chip">%1$s chars</string>
+    <!-- Pixiv 搜索体验 -->
+    <string name="pixiv_search_hint">Search illustrations / manga / novels…</string>
+    <string name="pixiv_search_suggestions">Search suggestions</string>
+    <string name="pixiv_search_related_tags">Related tags</string>
+    <string name="pixiv_search_history">Search history</string>
+    <string name="pixiv_search_history_clear">Clear</string>
+    <string name="pixiv_search_history_empty">No search history yet</string>
+    <string name="pixiv_search_recommend">Recommended works</string>
+    <string name="pixiv_search_go">Search \"%1$s\"</string>
+    <string name="pixiv_search_sort_latest">Latest</string>
+    <string name="pixiv_search_sort_popular">Popular</string>
+    <string name="pixiv_search_filter">Tag filters ▾</string>
+    <string name="pixiv_search_filter_mode">Match mode</string>
+    <string name="pixiv_search_mode_tag">Tag</string>
+    <string name="pixiv_search_mode_title">Title</string>
+    <string name="pixiv_search_filter_time">Time range</string>
+    <string name="pixiv_search_time_day">Past day</string>
+    <string name="pixiv_search_time_week">Past week</string>
+    <string name="pixiv_search_time_month">Past month</string>
+    <string name="pixiv_search_time_all">Any time</string>
+    <string name="pixiv_search_cap_notice">Pixiv only returns the first %1$d results</string>
+    <string name="pixiv_search_empty">No results found</string>
+    <string name="pixiv_search_load_more">Load more</string>
+    <string name="pixiv_search_loading_more">Loading…</string>
+    <!-- Pixiv 排行榜 -->
+    <string name="ranking_rookie">Rookie</string>
+    <string name="ranking_original">Original</string>
+    <string name="ranking_rookie_title">Rookie ranking</string>
+    <string name="ranking_original_title">Original ranking</string>
+    <string name="ranking_content_illust">Illustration ranking</string>
+    <string name="ranking_content_manga">Manga ranking</string>
+    <string name="ranking_content_novel">Novel ranking</string>
+    <string name="ranking_auth_required">This ranking requires login or verification</string>
+    <string name="ranking_empty_pixiv">No works in this ranking</string>
+    <string name="ranking_load_more">Load more</string>
+    <string name="ranking_loading_more">Loading…</string>
+    <!-- Pixiv 作品详情 -->
+    <string name="pixiv_detail_loading">Loading…</string>
+    <string name="pixiv_detail_download">Download</string>
+    <string name="pixiv_detail_official">Official</string>
+    <string name="pixiv_detail_views_label">Views</string>
+    <string name="pixiv_detail_likes_label">Likes</string>
+    <string name="pixiv_detail_comments_label">Comments</string>
+    <string name="pixiv_detail_related">Related works</string>
+    <string name="pixiv_detail_profile">View profile</string>
+    <string name="pixiv_detail_expand">Expand details</string>
+    <string name="pixiv_detail_collapse">Collapse details</string>
+    <string name="pixiv_detail_comments_pending">Comments will be available in a later update</string>
+    <!-- Pixiv 画师主页 -->
+    <string name="artist_title">Artist</string>
+    <string name="artist_all_works_title">All works</string>
+    <string name="artist_tab_home">Home</string>
+    <string name="artist_follow">Follow</string>
+    <string name="artist_following">%1$s Following</string>
+    <string name="artist_profile">View profile</string>
+    <string name="artist_works_section">Illustrations &amp; Manga</string>
+    <string name="artist_view_all">View all</string>
+    <string name="artist_empty">No works yet</string>
+    <string name="artist_login_required">Sign in to follow this artist</string>
+    <string name="artist_premium">premium</string>
+    <string name="artist_profile_gender">Gender</string>
+    <string name="artist_profile_birthday">Birthday</string>
+    <string name="artist_profile_region">Region</string>
+    <string name="artist_profile_job">Occupation</string>
+    <string name="artist_profile_links">Links</string>
 </resources>

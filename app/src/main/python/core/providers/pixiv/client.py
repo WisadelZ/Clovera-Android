@@ -1,0 +1,1319 @@
+# -*- coding: utf-8 -*-
+# Copyright (C) 2026 WisadelZ
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+"""Pixiv 网页端 AJAX 客户端（匿名只读能力 + 登录态扩展点）。
+
+接口契约来自调研方案 §3、§11.3 与附录 A（2026-12-24 实测）；所有请求：
+Chrome UA（``core.net`` 统一注入）+ ``Referer: https://www.pixiv.net/`` +
+``Accept: application/json`` + ``Accept-Language``；经 ``core.net`` 会话挂应用内代理、
+每源限流、429/5xx 重试与统一错误分类。
+
+约定：
+
+- 成功响应统一是 ``{"error": false, "body": ...}``；``error: true`` 映射为
+  :class:`ProviderError`（登录门禁 → ``auth_required``、不存在 → ``not_found``、其余 → ``network``）。
+- Cookie 只在登录请求（``auth=True``）时附带，图片 CDN（``i.pximg.net``）永远不带 Cookie；
+  默认匿名访问（Cookie 为空）。
+- ``post`` 与 ``_headers`` 预留 CSRF / ``x-user-id`` 扩展点（Batch 3 登录写操作使用）。
+- 分页类接口统一返回 :class:`SearchPage`（``extra`` 放页面级附加信息，如榜单日期）。
+"""
+
+import re
+import urllib.parse
+from dataclasses import replace
+
+from core import config as config_mod
+from core import net
+from core.net import (
+    KIND_AUTH,
+    KIND_NETWORK,
+    KIND_NOT_FOUND,
+    KIND_UNSUPPORTED,
+    ProviderError,
+)
+from core.providers.base import (
+    KIND_ILLUST,
+    KIND_MANGA,
+    KIND_NOVEL,
+    NovelDetail,
+    SearchPage,
+    Tag,
+    UserProfile,
+    WorkItem,
+)
+
+BASE_URL = "https://www.pixiv.net"
+REFERER = net.PIXIV_REFERER
+ACCEPT_LANGUAGE = "zh-CN,zh;q=0.9"
+
+# 各分页接口的每页条数（实测）
+SEARCH_PAGE_SIZE = 60          # 插画/漫画搜索（artworks / manga）
+NOVEL_SEARCH_PAGE_SIZE = 30    # 小说搜索
+RANKING_PAGE_SIZE = 50         # 榜单（ranking.php 与 ajax/ranking/novel）
+SEARCH_MAX_PAGES = 10          # 单关键词最多翻 10 页（插画/漫画 600 条、小说 300 条）
+USER_WORKS_PAGE_SIZE = 48      # 画师作品分页（illustmanga/tag 等）
+
+# 图片请求不共用 AJAX 的串行限流桶（阅读器预取是并发的，由配置的图片并发数约束）
+_IMAGE_LIMITER = net.RateLimiter(0)
+
+_ID_RE = re.compile(r"^\d+$")
+_BR_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
+# 正文标记：`[pixivimage:ID]`（旧版引插画）/ `[uploadedimage:ID]`（新版上传图）/ `[newpage]`（分页）
+_NOVEL_MARK_RE = re.compile(r"\[(pixivimage|uploadedimage):(\d+)\]|\[newpage\]", re.IGNORECASE)
+
+
+# ---------------------------------------------------------------------------
+# 基础工具
+# ---------------------------------------------------------------------------
+
+def _require_id(value, label="作品 ID"):
+    text = str(value if value is not None else "").strip()
+    if not text:
+        raise ValueError("%s为空" % label)
+    if not _ID_RE.match(text):
+        raise ValueError("%s不合法：%s" % (label, text))
+    return text
+
+
+def _int(value, default=0):
+    try:
+        if value is None or value == "":
+            return default
+        return int(value)
+    except (TypeError, ValueError):
+        try:
+            return int(float(value))
+        except (TypeError, ValueError):
+            return default
+
+
+def _translated(translation):
+    """标签译名：优先中文，其次英文，再取第一个非空值。"""
+    if not isinstance(translation, dict):
+        return ""
+    for key in ("zh", "zh_tw", "en", "ja"):
+        text = str(translation.get(key) or "").strip()
+        if text:
+            return text
+    for value in translation.values():
+        text = str(value or "").strip()
+        if text:
+            return text
+    return ""
+
+
+def _tag_names(raw):
+    """标签名列表：兼容搜索条目的 ``[str]`` 与详情的 ``{tags: [{tag, translation}]}``。"""
+    rows = raw.get("tags") if isinstance(raw, dict) else raw
+    names = []
+    for row in (rows or []):
+        if isinstance(row, dict):
+            name = str(row.get("tag") or "").strip()
+        else:
+            name = str(row or "").strip()
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
+def _tags_from_detail(raw):
+    """详情里的 ``tags`` 对象 → ``[Tag]``（含译名）。"""
+    rows = raw.get("tags") if isinstance(raw, dict) else raw
+    out = []
+    seen = set()
+    for row in (rows or []):
+        if isinstance(row, dict):
+            name = str(row.get("tag") or "").strip()
+            translated = _translated(row.get("translation"))
+        else:
+            name = str(row or "").strip()
+            translated = ""
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        out.append(Tag(name=name, translated=translated))
+    return out
+
+
+def _iter_works(raw):
+    """兼容列表与 ``{id: work}`` 字典两种作品集合形态（保持响应顺序）。"""
+    if isinstance(raw, list):
+        return [row for row in raw if isinstance(row, dict)]
+    if isinstance(raw, dict):
+        return [row for row in raw.values() if isinstance(row, dict)]
+    return []
+
+
+def _profile_image(row):
+    return str(row.get("profileImageUrl") or row.get("profile_img") or "")
+
+
+def _illust_item(row, source="pixiv"):
+    """插画/漫画条目（搜索、发现、画师作品、相关推荐、top 缩略图等共用）。"""
+    illust_type = _int(row.get("illustType"), 0)
+    kind = KIND_MANGA if illust_type == 1 else KIND_ILLUST
+    bookmark_data = row.get("bookmarkData")
+    bookmarked = bool(bookmark_data.get("isBookmarked")) if isinstance(bookmark_data, dict) else bool(bookmark_data)
+    extra = {
+        "page_count": _int(row.get("pageCount")),
+        "width": _int(row.get("width")),
+        "height": _int(row.get("height")),
+        "create_date": str(row.get("createDate") or ""),
+        "update_date": str(row.get("updateDate") or ""),
+        "ai_type": row.get("aiType"),
+        "is_original": bool(row.get("isOriginal")),
+        "pixiv_id": str(row.get("pixivId") or ""),
+        "profile_image_url": _profile_image(row),
+        "description": str(row.get("description") or ""),
+        "is_bookmarked": bookmarked,
+    }
+    if "bookmarkCount" in row:
+        extra["bookmark_count"] = _int(row.get("bookmarkCount"))
+    return WorkItem(
+        source=source,
+        id=str(row.get("id") or ""),
+        kind=kind,
+        title=str(row.get("title") or ""),
+        author=str(row.get("userName") or ""),
+        author_id=str(row.get("userId") or ""),
+        cover_url=str(row.get("url") or ""),
+        tags=_tag_names(row.get("tags")),
+        illust_type=illust_type,
+        r18=_int(row.get("xRestrict")) > 0,
+        extra=extra,
+    )
+
+
+def _novel_item(row, source="pixiv"):
+    """小说条目（搜索、发现、top 缩略图、相关小说等共用）。"""
+    bookmark_data = row.get("bookmarkData")
+    bookmarked = bool(bookmark_data.get("isBookmarked")) if isinstance(bookmark_data, dict) else bool(bookmark_data)
+    text_count = _int(row.get("textCount"))
+    if not text_count:
+        text_count = _int(row.get("characterCount"))
+    extra = {
+        "page_count": _int(row.get("pageCount")),
+        "text_count": text_count,
+        "word_count": _int(row.get("wordCount")),
+        "reading_time": _int(row.get("readingTime")),
+        "create_date": str(row.get("createDate") or ""),
+        "update_date": str(row.get("updateDate") or ""),
+        "ai_type": row.get("aiType"),
+        "is_original": bool(row.get("isOriginal")),
+        "genre": str(row.get("genre") or ""),
+        "pixiv_id": str(row.get("pixivId") or ""),
+        "profile_image_url": _profile_image(row),
+        "description": str(row.get("description") or ""),
+        "is_bookmarked": bookmarked,
+        "bookmark_count": _int(row.get("bookmarkCount")),
+        "series_id": str(row.get("seriesId") or ""),
+        "series_title": str(row.get("seriesTitle") or ""),
+    }
+    return WorkItem(
+        source=source,
+        id=str(row.get("id") or ""),
+        kind=KIND_NOVEL,
+        title=str(row.get("title") or ""),
+        author=str(row.get("userName") or ""),
+        author_id=str(row.get("userId") or ""),
+        cover_url=str(row.get("url") or row.get("coverUrl") or ""),
+        tags=_tag_names(row.get("tags")),
+        illust_type=None,
+        r18=_int(row.get("xRestrict")) > 0,
+        extra=extra,
+    )
+
+
+def _ranking_illust_item(row):
+    """``ranking.php?format=json`` 的条目 → WorkItem。
+
+    注意：``illust_content_type.sexual`` 是「敏感内容」标记（大量普通 SFW 榜单项也为 1），
+    不等同于 R18；R18 以 ``r18`` 标志为准（匿名榜不返回 R18 条目）。
+    """
+    illust_type = _int(row.get("illust_type"), 0)
+    content_type = row.get("illust_content_type") if isinstance(row.get("illust_content_type"), dict) else {}
+    series = row.get("illust_series") if isinstance(row.get("illust_series"), dict) else None
+    upload_ts = _int(row.get("illust_upload_timestamp"))
+    extra = {
+        "rank": _int(row.get("rank")),
+        "yes_rank": _int(row.get("yes_rank")),
+        "page_count": _int(row.get("illust_page_count")),
+        "width": _int(row.get("width")),
+        "height": _int(row.get("height")),
+        "view_count": _int(row.get("view_count")),
+        "bookmark_count": _int(row.get("bookmark_count")),
+        "rating_count": _int(row.get("rating_count")),
+        "upload_timestamp": upload_ts,
+        "date_text": str(row.get("date") or ""),
+        "profile_image_url": str(row.get("profile_img") or ""),
+        "series_title": str(series.get("illust_series_title") or "") if series else "",
+    }
+    return WorkItem(
+        source="pixiv",
+        id=str(row.get("illust_id") or ""),
+        kind=KIND_MANGA if illust_type == 1 else KIND_ILLUST,
+        title=str(row.get("title") or ""),
+        author=str(row.get("user_name") or ""),
+        author_id=str(row.get("user_id") or ""),
+        cover_url=str(row.get("url") or ""),
+        tags=_tag_names(row.get("tags")),
+        illust_type=illust_type,
+        r18=bool(content_type.get("r18")),
+        extra=extra,
+    )
+
+
+def _ranking_novel_item(row):
+    """``/ajax/ranking/novel`` 的条目 → WorkItem（小说）。"""
+    extra = {
+        "rank": _int(row.get("rank")),
+        "page_count": 0,
+        "text_count": _int(row.get("character_count")),
+        "word_count": _int(row.get("word_count")),
+        "reading_time": _int(row.get("reading_time")),
+        "bookmark_count": _int(row.get("bookmark_count")),
+        "create_date": str(row.get("create_date") or ""),
+        "ai_type": row.get("ai_type"),
+        "is_original": str(row.get("is_original") or "") in ("1", "True", "true"),
+        "genre": str(row.get("genre") or ""),
+        "pixiv_id": str(row.get("pixiv_id") or ""),
+        "profile_image_url": str(row.get("profile_img") or ""),
+        "description": str(row.get("comment") or ""),
+        "language": str(row.get("language") or ""),
+        "series_id": str(row.get("series_id") or ""),
+        "series_title": str(row.get("series_title") or ""),
+    }
+    return WorkItem(
+        source="pixiv",
+        id=str(row.get("id") or ""),
+        kind=KIND_NOVEL,
+        title=str(row.get("title") or ""),
+        author=str(row.get("user_name") or ""),
+        author_id=str(row.get("user_id") or ""),
+        cover_url=str(row.get("url") or ""),
+        tags=_tag_names(row.get("tag_a")),
+        illust_type=None,
+        r18=_int(row.get("x_restrict")) > 0,
+        extra=extra,
+    )
+
+
+def _normalize_rank_rows(raw):
+    """小说榜 ``rank_a`` 可能是列表，也可能是按名次键排序的字典（如 rookie 榜缺号时）。"""
+    if isinstance(raw, list):
+        return [row for row in raw if isinstance(row, dict)]
+    if isinstance(raw, dict):
+        def _key(pair):
+            try:
+                return (0, int(pair[0]))
+            except (TypeError, ValueError):
+                return (1, str(pair[0]))
+        return [row for _, row in sorted(raw.items(), key=_key) if isinstance(row, dict)]
+    return []
+
+
+def _search_page(block, page, page_size, item_fn, source="pixiv"):
+    """把搜索响应里的 ``{data, total, lastPage}`` 块转成统一 :class:`SearchPage`。
+
+    超出源侧可翻页上限（``lastPage``，如插画搜索 600 条）时返回空页并置 ``capped=True``，
+    由界面给出上限提示；``accessible_total`` 为实际可达条数。
+    """
+    block = block if isinstance(block, dict) else {}
+    rows = block.get("data") if isinstance(block.get("data"), list) else []
+    total = _int(block.get("total"))
+    last_page = _int(block.get("lastPage"))
+    accessible = last_page * page_size if last_page > 0 else None
+    capped = bool(last_page > 0 and total > accessible)
+    if last_page > 0 and page > last_page:
+        return SearchPage(items=[], total=total, page=page, page_size=page_size,
+                          last_page=last_page, accessible_total=accessible,
+                          has_more=False, capped=True,
+                          extra={"over_limit": True, "max_pages": last_page})
+    items = [item_fn(row, source) for row in rows if isinstance(row, dict)]
+    if last_page > 0:
+        has_more = page < last_page
+    else:
+        has_more = len(items) >= page_size
+    return SearchPage(items=items, total=total, page=page, page_size=page_size,
+                      last_page=last_page, accessible_total=accessible,
+                      has_more=has_more, capped=capped,
+                      extra={"max_pages": last_page or None})
+
+
+def _embedded_image_url(info):
+    """从 ``textEmbeddedImages`` 条目里挑图片地址（上传图/插画嵌图共用优先级）。"""
+    if not isinstance(info, dict):
+        return ""
+    urls = info.get("urls") if isinstance(info.get("urls"), dict) else {}
+    for key in ("original", "1200x1200", "regular", "480mw", "small", "240mw", "128x128", "thumb_mini"):
+        text = str(urls.get(key) or "").strip()
+        if text:
+            return text
+    return str(info.get("url") or "").strip()
+
+
+def parse_novel_content(content, embedded_images=None):
+    """把小说正文（纯文本 + 换行 / ``<br />`` / 嵌图与分页标记）解析为渲染块。
+
+    正文里实际出现过的标记（2026-12-24 实测）：``[uploadedimage:ID]``（作者上传图片，
+    地址取自 ``textEmbeddedImages[ID]``）、``[newpage]``（分页）；同时兼容旧版
+    ``[pixivimage:ID]`` 与历史 ``<br />``。
+
+    返回块列表：
+
+    - ``{"type": "text", "text": ...}``（空行保留为空串，供阅读器做段落间距）
+    - ``{"type": "image", "id", "source": "uploadedimage"|"pixivimage", "illust_id", "url"}``
+    - ``{"type": "page_break"}``（``[newpage]``）
+    """
+    images = embedded_images if isinstance(embedded_images, dict) else {}
+    text = str(content or "")
+    blocks = []
+    for raw_line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        parts = _BR_RE.split(raw_line)
+        for part in parts:
+            if not part:
+                blocks.append({"type": "text", "text": ""})
+                continue
+            matches = list(_NOVEL_MARK_RE.finditer(part))
+            if not matches:
+                blocks.append({"type": "text", "text": part})
+                continue
+            pos = 0
+            for match in matches:
+                before = part[pos:match.start()]
+                if before:
+                    blocks.append({"type": "text", "text": before})
+                kind = (match.group(1) or "").lower()
+                if not kind:
+                    blocks.append({"type": "page_break"})
+                else:
+                    image_id = match.group(2)
+                    info = images.get(image_id) if isinstance(images.get(image_id), dict) else {}
+                    blocks.append({
+                        "type": "image",
+                        "id": image_id,
+                        "source": kind,
+                        "illust_id": str(info.get("illustId") or ""),
+                        "url": _embedded_image_url(info),
+                    })
+                pos = match.end()
+            tail = part[pos:]
+            if tail:
+                blocks.append({"type": "text", "text": tail})
+    return blocks
+
+
+def fetch_image_bytes(conf, url, timeout=net.DEFAULT_TIMEOUT):
+    """取 Pixiv 图片 / 压缩包字节（独立会话：UA + Referer + 应用内代理，不带 Cookie）。
+
+    403（缺 Referer）、404、5xx/连接错误经 :func:`core.net.request_with_retry` 与
+    :func:`core.net.classify_error` 统一分类；图片请求不共用 AJAX 的串行限流桶。
+    """
+    target = str(url or "").strip()
+    if not target:
+        raise ValueError("图片地址为空")
+    headers = {
+        "Referer": REFERER,
+        "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+    }
+    session = net.make_session(conf, headers=headers, timeout=timeout)
+    try:
+        resp = net.request_with_retry(session, "GET", target, source="pixiv", conf=conf,
+                                      limiter=_IMAGE_LIMITER)
+        return resp.content
+    finally:
+        try:
+            session.close()
+        except Exception:
+            pass
+
+
+class PixivClient(object):
+    """Pixiv 网页端 AJAX 客户端（默认匿名；Cookie/CSRF 为登录态扩展点）。"""
+
+    def __init__(self, conf=None, cookie_header="", csrf_token="", user_id=""):
+        self._conf = conf
+        self.cookie_header = str(cookie_header or "")
+        self.csrf_token = str(csrf_token or "")
+        self.user_id = str(user_id or "")
+        self._session = None
+
+    # ---- 会话与统一出口 ----
+    def conf(self):
+        if self._conf is None:
+            self._conf = config_mod.load_conf()
+        return self._conf
+
+    def _session_or_create(self):
+        if self._session is None:
+            self._session = net.make_session(self.conf(), headers={
+                "Referer": REFERER,
+                "Accept": "application/json",
+                "Accept-Language": ACCEPT_LANGUAGE,
+            })
+        return self._session
+
+    def close(self):
+        if self._session is not None:
+            try:
+                self._session.close()
+            finally:
+                self._session = None
+
+    def _headers(self, auth=False):
+        """每次请求附带的头：``auth=True`` 且已挂 Cookie 时带 ``Cookie``；
+        已设置 CSRF/用户 ID 时附带对应扩展头（登录写操作）。"""
+        headers = {}
+        if auth and self.cookie_header:
+            headers["Cookie"] = self.cookie_header
+        if self.csrf_token:
+            headers["x-csrf-token"] = self.csrf_token
+            headers["x-pixiv-next"] = "1"
+        if self.user_id:
+            headers["x-user-id"] = self.user_id
+        return headers
+
+    def _url(self, path):
+        text = str(path or "")
+        if text.startswith("http://") or text.startswith("https://"):
+            return text
+        return BASE_URL + (text if text.startswith("/") else "/" + text)
+
+    def _request_json(self, method, path, params=None, data=None, json_body=None,
+                      auth=False, error_kind=None):
+        method_up = str(method or "GET").upper()
+        kwargs = {"params": params, "headers": self._headers(auth=auth)}
+        if json_body is not None:
+            kwargs["json"] = json_body
+        if data is not None:
+            kwargs["data"] = data
+        session = self._session_or_create()
+        resp = net.request_with_retry(session, method_up, self._url(path), source="pixiv",
+                                      conf=self.conf(), **kwargs)
+        try:
+            payload = resp.json()
+        except Exception:
+            raise ProviderError(KIND_NETWORK, "Pixiv 返回内容无法解析（不是有效 JSON）", status=resp.status_code)
+        if not isinstance(payload, dict):
+            raise ProviderError(KIND_NETWORK, "Pixiv 返回结构异常", status=resp.status_code)
+        if payload.get("error") is True:
+            message = str(payload.get("message") or "").strip()
+            lower = message.lower()
+            kind = error_kind
+            if not kind:
+                if ("登录" in message) or ("login" in lower) or ("ログイン" in message):
+                    kind = KIND_AUTH
+                elif ("不存在" in message) or ("not found" in lower) or ("不是动图" in message):
+                    kind = KIND_NOT_FOUND
+                else:
+                    kind = KIND_NETWORK
+            raise ProviderError(kind, "Pixiv：%s" % (message or "请求失败"), status=resp.status_code)
+        return payload
+
+    def get(self, path, params=None, auth=False, error_kind=None):
+        """GET 统一出口（自动限流/重试/错误分类/JSON 外壳校验）。"""
+        return self._request_json("GET", path, params=params, auth=auth, error_kind=error_kind)
+
+    def post(self, path, data=None, json_body=None, params=None, auth=True, error_kind=None):
+        """POST 统一出口（预留 CSRF 头；登录写操作接入后使用）。"""
+        return self._request_json("POST", path, params=params, data=data, json_body=json_body,
+                                  auth=auth, error_kind=error_kind)
+
+    # ------------------------------------------------------------------
+    # 2.1 作品详情 / 原图列表 / 动图
+    # ------------------------------------------------------------------
+    def illust_detail(self, work_id, lang="zh"):
+        wid = _require_id(work_id, "作品 ID")
+        payload = self.get("/ajax/illust/%s" % wid, params={"lang": lang},
+                           error_kind=KIND_NOT_FOUND)
+        body = payload.get("body")
+        if not isinstance(body, dict) or not body:
+            raise ProviderError(KIND_NOT_FOUND, "作品不存在：%s" % wid)
+        return body
+
+    def illust_pages(self, work_id, lang="zh"):
+        wid = _require_id(work_id, "作品 ID")
+        payload = self.get("/ajax/illust/%s/pages" % wid, params={"lang": lang})
+        body = payload.get("body")
+        if not isinstance(body, list):
+            raise ProviderError(KIND_NOT_FOUND, "作品页面列表不存在：%s" % wid)
+        return [page for page in body if isinstance(page, dict)]
+
+    def ugoira_meta(self, work_id, lang="zh"):
+        """动图元数据（``/ajax/illust/{id}/ugoira_meta``）：src / originalSrc / frames。"""
+        wid = _require_id(work_id, "动图 ID")
+        payload = self.get("/ajax/illust/%s/ugoira_meta" % wid, params={"lang": lang},
+                           error_kind=KIND_NOT_FOUND)
+        body = payload.get("body")
+        if not isinstance(body, dict):
+            raise ProviderError(KIND_NOT_FOUND, "动图元数据不存在：%s" % wid)
+        frames = []
+        for row in (body.get("frames") or []):
+            if not isinstance(row, dict):
+                continue
+            frames.append({
+                "file": str(row.get("file") or ""),
+                "delay": _int(row.get("delay")),
+            })
+        return {
+            "src": str(body.get("src") or ""),
+            "original_src": str(body.get("originalSrc") or body.get("src") or ""),
+            "mime_type": str(body.get("mime_type") or "image/jpeg"),
+            "frames": frames,
+        }
+
+    def illust_recommend_init(self, work_id, limit=10, lang="zh"):
+        wid = _require_id(work_id, "作品 ID")
+        payload = self.get("/ajax/illust/%s/recommend/init" % wid,
+                           params={"limit": max(1, int(limit)), "lang": lang})
+        body = payload.get("body") if isinstance(payload.get("body"), dict) else {}
+        items = [_illust_item(row) for row in (body.get("illusts") or []) if isinstance(row, dict)]
+        return {
+            "items": items,
+            "next_ids": [str(x) for x in (body.get("nextIds") or [])],
+            "details": body.get("details") if isinstance(body.get("details"), dict) else {},
+        }
+
+    def illust_recommend_batch(self, illust_ids, lang="zh"):
+        ids = [str(x).strip() for x in (illust_ids or []) if str(x or "").strip()]
+        if not ids:
+            return []
+        params = [("illust_ids[]", _require_id(x, "作品 ID")) for x in ids]
+        params.append(("lang", lang))
+        payload = self.get("/ajax/illust/recommend/illusts", params=params)
+        body = payload.get("body") if isinstance(payload.get("body"), dict) else {}
+        raw = body.get("illusts")
+        rows = _iter_works(raw)
+        by_id = {}
+        if isinstance(raw, dict):
+            by_id = {str(k): v for k, v in raw.items() if isinstance(v, dict)}
+        elif isinstance(rows, list):
+            by_id = {str(row.get("id") or ""): row for row in rows}
+        out = []
+        for wid in ids:
+            row = by_id.get(wid)
+            if isinstance(row, dict):
+                out.append(_illust_item(row))
+        return out
+
+    # ------------------------------------------------------------------
+    # 2.2 搜索（分类端点 + 落地页/标签页头/联想）
+    # ------------------------------------------------------------------
+    def _search_params(self, word, order, mode, p, s_mode, lang, scd=None, ecd=None,
+                       ai_type=None, type_value=None):
+        params = {
+            "word": word,
+            "order": order,
+            "mode": mode,
+            "p": max(1, int(p)),
+            "s_mode": s_mode,
+            "lang": lang,
+        }
+        if type_value is not None:
+            params["type"] = type_value
+        if scd:
+            params["scd"] = scd
+        if ecd:
+            params["ecd"] = ecd
+        if ai_type is not None:
+            params["ai_type"] = ai_type
+        return params
+
+    def search_artworks(self, word, order="date_d", mode="all", p=1, s_mode="s_tag",
+                        type="all", scd=None, ecd=None, ai_type=None, lang="zh"):
+        """关键词/标签搜索（插画+漫画+动图混合，60/页，最多 10 页）。"""
+        params = self._search_params(word, order, mode, p, s_mode, lang, scd, ecd, ai_type,
+                                     type_value=type)
+        payload = self.get("/ajax/search/artworks/%s" % urllib.parse.quote(str(word or "")),
+                           params=params)
+        body = payload.get("body") if isinstance(payload.get("body"), dict) else {}
+        return _search_page(body.get("illustManga"), max(1, int(p)), SEARCH_PAGE_SIZE, _illust_item)
+
+    def search_manga(self, word, order="date_d", mode="all", p=1, s_mode="s_tag",
+                     scd=None, ecd=None, ai_type=None, lang="zh"):
+        """漫画专属搜索（仅 illustType=1，60/页，最多 10 页）。"""
+        params = self._search_params(word, order, mode, p, s_mode, lang, scd, ecd, ai_type)
+        payload = self.get("/ajax/search/manga/%s" % urllib.parse.quote(str(word or "")),
+                           params=params)
+        body = payload.get("body") if isinstance(payload.get("body"), dict) else {}
+        return _search_page(body.get("manga"), max(1, int(p)), SEARCH_PAGE_SIZE, _illust_item)
+
+    def search_novels(self, word, order="date_d", mode="all", p=1, s_mode="s_tag",
+                      scd=None, ecd=None, ai_type=None, lang="zh"):
+        """小说专属搜索（30/页，最多 10 页 → 300 条）。"""
+        params = self._search_params(word, order, mode, p, s_mode, lang, scd, ecd, ai_type)
+        payload = self.get("/ajax/search/novels/%s" % urllib.parse.quote(str(word or "")),
+                           params=params)
+        body = payload.get("body") if isinstance(payload.get("body"), dict) else {}
+        return _search_page(body.get("novel"), max(1, int(p)), NOVEL_SEARCH_PAGE_SIZE, _novel_item)
+
+    def search_top(self, word, lang="zh"):
+        """搜索落地页：``/ajax/search/top/{word}``（插画/漫画/小说头部结果 + 热门/相关标签）。"""
+        payload = self.get("/ajax/search/top/%s" % urllib.parse.quote(str(word or "")),
+                           params={"lang": lang})
+        body = payload.get("body") if isinstance(payload.get("body"), dict) else {}
+
+        def _block(key, item_fn):
+            block = body.get(key) if isinstance(body.get(key), dict) else {}
+            rows = block.get("data") if isinstance(block.get("data"), list) else []
+            return {
+                "items": [item_fn(row) for row in rows if isinstance(row, dict)],
+                "total": _int(block.get("total")),
+            }
+
+        popular = body.get("popular") if isinstance(body.get("popular"), dict) else {}
+        return {
+            "illust": _block("illust", _illust_item),
+            "manga": _block("manga", _illust_item),
+            "novel": _block("novel", _novel_item),
+            "popular": {
+                "recent": [_illust_item(row) for row in (popular.get("recent") or []) if isinstance(row, dict)],
+                "permanent": [_illust_item(row) for row in (popular.get("permanent") or []) if isinstance(row, dict)],
+            },
+            "related_tags": [str(tag) for tag in (body.get("relatedTags") or []) if str(tag or "").strip()],
+            "tag_translation": body.get("tagTranslation") if isinstance(body.get("tagTranslation"), dict) else {},
+        }
+
+    def search_tags(self, tag, lang="zh"):
+        """标签页头：简介 / 面包屑 / 子标签。"""
+        payload = self.get("/ajax/search/tags/%s" % urllib.parse.quote(str(tag or "")),
+                           params={"lang": lang})
+        body = payload.get("body") if isinstance(payload.get("body"), dict) else {}
+        pixpedia = body.get("pixpedia") if isinstance(body.get("pixpedia"), dict) else None
+        breadcrumbs = body.get("breadcrumbs") if isinstance(body.get("breadcrumbs"), dict) else {}
+
+        def _crumbs(key):
+            out = []
+            for row in (breadcrumbs.get(key) or []):
+                if not isinstance(row, dict):
+                    continue
+                out.append({
+                    "tag": str(row.get("tag") or ""),
+                    "translated": _translated(row.get("translation")),
+                })
+            return out
+
+        return {
+            "tag": str(body.get("tag") or tag or ""),
+            "word": str(body.get("word") or ""),
+            "pixpedia": {
+                "abstract": str(pixpedia.get("abstract") or ""),
+                "image": str(pixpedia.get("image") or ""),
+                "id": pixpedia.get("id"),
+                "yomigana": str(pixpedia.get("yomigana") or ""),
+                "parent_tag": str(pixpedia.get("parentTag") or ""),
+                "siblings_tags": [str(x) for x in (pixpedia.get("siblingsTags") or [])],
+                "children_tags": [str(x) for x in (pixpedia.get("childrenTags") or [])],
+                "tag": str(pixpedia.get("tag") or ""),
+            } if pixpedia else None,
+            "breadcrumbs": {"successor": _crumbs("successor"), "current": _crumbs("current")},
+            "favorite_tags": [str(x) for x in (body.get("myFavoriteTags") or [])],
+            "tag_translation": body.get("tagTranslation") if isinstance(body.get("tagTranslation"), dict) else {},
+        }
+
+    def search_suggestion(self, word="", lang="zh"):
+        """搜索联想：热门标签 / 推荐标签 / 推荐作品 / 缩略图表。"""
+        payload = self.get("/ajax/search/suggestion", params={"word": str(word or ""), "lang": lang})
+        body = payload.get("body") if isinstance(payload.get("body"), dict) else {}
+
+        def _tag_groups(key):
+            block = body.get(key) if isinstance(body.get(key), dict) else {}
+            out = {}
+            for media in ("illust", "novel"):
+                rows = block.get(media) if isinstance(block.get(media), list) else []
+                out[media] = [{
+                    "tag": str(row.get("tag") or ""),
+                    "ids": [str(x) for x in (row.get("ids") or [])],
+                } for row in rows if isinstance(row, dict)]
+            return out
+
+        thumbnails = [_illust_item(row) for row in (body.get("thumbnails") or [])
+                      if isinstance(row, dict)]
+        by_id = {item.id: item for item in thumbnails}
+        recommended = body.get("recommendedIllusts") if isinstance(body.get("recommendedIllusts"), dict) else {}
+        rec_ids = [str(x) for x in (recommended.get("ids") or [])]
+        rec_items = [by_id[wid] for wid in rec_ids if wid in by_id]
+        return {
+            "popular_tags": _tag_groups("popularTags"),
+            "recommend_tags": _tag_groups("recommendTags"),
+            "recommend_by_tags": _tag_groups("recommendByTags"),
+            "recommended_illusts": {"ids": rec_ids, "items": rec_items},
+            "favorite_tags": [str(x) for x in (body.get("myFavoriteTags") or [])],
+            "tag_translation": body.get("tagTranslation") if isinstance(body.get("tagTranslation"), dict) else {},
+            "thumbnails": thumbnails,
+        }
+
+    # ------------------------------------------------------------------
+    # 2.3 榜单与主页数据
+    # ------------------------------------------------------------------
+    def ranking(self, content="illust", mode="daily", p=1, date=None, lang="zh"):
+        """插画/漫画榜单：``/ranking.php?format=json``（50/页）。
+
+        ``content``：``illust`` / ``manga``；``mode``：``daily|weekly|monthly|rookie|original``；
+        ``date``（可选，``YYYYMMDD``）用于往期榜（Phase 4）。``original``（原创榜）为
+        插画+漫画混合，始终按 ``content=all`` 请求。
+        """
+        content = str(content or "illust").strip().lower()
+        if content not in ("illust", "manga"):
+            raise ValueError("不支持的榜单类别：%s" % content)
+        mode = str(mode or "daily").strip().lower()
+        if mode not in ("daily", "weekly", "monthly", "rookie", "original"):
+            raise ValueError("不支持的榜单周期：%s" % mode)
+        page = max(1, int(p))
+        # 实测：mode=original 时服务端只接受 content=all（传 illust/manga 会 404），
+        # 且原创榜本身就是插画+漫画混合（50/页，rank_total=300）。
+        params_content = "all" if mode == "original" else content
+        params = {"mode": mode, "format": "json", "p": page, "lang": lang, "content": params_content}
+        if date:
+            params["date"] = str(date).strip()
+        payload = self.get("/ranking.php", params=params)
+        rows = payload.get("contents") if isinstance(payload.get("contents"), list) else []
+        items = [_ranking_illust_item(row) for row in rows if isinstance(row, dict)]
+        rank_total = _int(payload.get("rank_total"))
+        last_page = (rank_total + RANKING_PAGE_SIZE - 1) // RANKING_PAGE_SIZE if rank_total else 0
+        next_page = payload.get("next")
+        has_more = bool(next_page)
+        title = ""
+        extra = {
+            "content": str(payload.get("content") or content),
+            "mode": str(payload.get("mode") or mode),
+            "date": str(payload.get("date") or ""),
+            "prev_date": str(payload.get("prev_date") or ""),
+            "next_date": str(payload.get("next_date") or ""),
+            "date_range_text": str(payload.get("date_range_text") or ""),
+            "rank_total": rank_total,
+            "prev": payload.get("prev") if payload.get("prev") is not False else None,
+            "next": next_page if next_page is not False else None,
+        }
+        return SearchPage(items=items, total=rank_total, page=page, page_size=RANKING_PAGE_SIZE,
+                          last_page=last_page, accessible_total=rank_total or None,
+                          has_more=has_more, capped=False, extra=extra)
+
+    def novel_ranking(self, mode="daily", p=1, date=None, lang="zh"):
+        """小说榜单：``/ajax/ranking/novel``（50/页，日/周/月/新人）。"""
+        mode = str(mode or "daily").strip().lower()
+        if mode not in ("daily", "weekly", "monthly", "rookie"):
+            raise ValueError("不支持的小说榜单周期：%s" % mode)
+        page = max(1, int(p))
+        params = {"mode": mode, "p": page, "lang": lang}
+        if date:
+            params["date"] = str(date).strip()
+        payload = self.get("/ajax/ranking/novel", params=params)
+        body = payload.get("body") if isinstance(payload.get("body"), dict) else {}
+        display = body.get("display_a") if isinstance(body.get("display_a"), dict) else {}
+        if not display and isinstance(body.get("display_b"), dict):
+            display = body.get("display_b")
+        rows = _normalize_rank_rows(display.get("rank_a"))
+        if not rows:
+            rows = _normalize_rank_rows(display.get("rank_b"))
+        items = [_ranking_novel_item(row) for row in rows]
+        next_page = display.get("next")
+        has_more = bool(next_page)
+        extra = {
+            "content": "novel",
+            "mode": str(display.get("mode") or mode),
+            "date": str(body.get("date") or ""),
+            "start": str(body.get("start") or ""),
+            "end": str(body.get("end") or ""),
+            "h_title": str(body.get("h_title") or ""),
+            "title": str(display.get("title") or ""),
+            "prev_date": str(display.get("prev_date") or ""),
+            "next_date": str(display.get("next_date") or ""),
+            "next": next_page if next_page else None,
+        }
+        return SearchPage(items=items, total=0, page=page, page_size=RANKING_PAGE_SIZE,
+                          last_page=0, accessible_total=None,
+                          has_more=has_more, capped=False, extra=extra)
+
+    def top_manga(self, mode="all", lang="zh"):
+        """漫画主页：``/ajax/top/manga`` 的 ranking/tags/genreTags/editorRecommend 等。"""
+        payload = self.get("/ajax/top/manga", params={"mode": mode, "lang": lang})
+        body = payload.get("body") if isinstance(payload.get("body"), dict) else {}
+        page = body.get("page") if isinstance(body.get("page"), dict) else {}
+        thumbs = body.get("thumbnails") if isinstance(body.get("thumbnails"), dict) else {}
+        illust_rows = _iter_works(thumbs.get("illust"))
+        by_id = {}
+        for row in illust_rows:
+            item = _illust_item(row)
+            if item.id:
+                by_id[item.id] = item
+
+        def _resolve(ref_id, rank=None):
+            item = by_id.get(str(ref_id or ""))
+            if item is not None and rank is not None:
+                extra = dict(item.extra or {})
+                extra["rank"] = _int(rank)
+                item = replace(item, extra=extra)
+            return item
+
+        ranking = page.get("ranking") if isinstance(page.get("ranking"), dict) else {}
+        rank_items = []
+        for ref in (ranking.get("items") or []):
+            if not isinstance(ref, dict):
+                continue
+            wid = str(ref.get("id") or "")
+            item = _resolve(wid, ref.get("rank"))
+            if item is not None:
+                rank_items.append(item)
+            elif wid:
+                rank_items.append(WorkItem(source="pixiv", id=wid, kind=KIND_MANGA,
+                                           extra={"rank": _int(ref.get("rank"))}))
+
+        tags = []
+        for row in (page.get("tags") or []):
+            if not isinstance(row, dict):
+                continue
+            ids = [str(x) for x in (row.get("ids") or [])]
+            resolved = [item for item in (_resolve(wid) for wid in ids) if item is not None]
+            tags.append({"tag": str(row.get("tag") or ""), "ids": ids, "items": resolved})
+
+        genre_tags = []
+        for row in (page.get("genreTags") or []):
+            if not isinstance(row, dict):
+                continue
+            genre_tags.append({
+                "primary": str(row.get("primary") or ""),
+                "secondary": str(row.get("secondary") or ""),
+                "word": str(row.get("word") or ""),
+                "class": str(row.get("class") or ""),
+            })
+
+        editor = []
+        for row in (page.get("editorRecommend") or []):
+            if not isinstance(row, dict):
+                continue
+            wid = str(row.get("illustId") or "")
+            editor.append({
+                "work": _resolve(wid),
+                "illust_id": wid,
+                "comment": str(row.get("comment") or ""),
+            })
+
+        def _plain_list(key):
+            out = []
+            for row in (page.get(key) or []):
+                if isinstance(row, dict) and ("illustType" in row or "pageCount" in row):
+                    out.append(_illust_item(row))
+                elif isinstance(row, dict) and row.get("id"):
+                    item = _resolve(row.get("id"))
+                    if item is not None:
+                        out.append(item)
+                elif isinstance(row, (str, int)):
+                    item = _resolve(row)
+                    if item is not None:
+                        out.append(item)
+            return out
+
+        return {
+            "ranking": {"date": str(ranking.get("date") or ""), "items": rank_items},
+            "tags": tags,
+            "genre_tags": genre_tags,
+            "editor_recommend": editor,
+            "recommend": _plain_list("recommend"),
+            "follow": _plain_list("follow"),
+            "mypixiv": _plain_list("mypixiv"),
+        }
+
+    def top_novel(self, mode="all", lang="zh"):
+        """小说主页：``/ajax/top/novel`` 的 ranking/recommend/newNovels/tagList 等。"""
+        payload = self.get("/ajax/top/novel", params={"mode": mode, "lang": lang})
+        body = payload.get("body") if isinstance(payload.get("body"), dict) else {}
+        page = body.get("page") if isinstance(body.get("page"), dict) else {}
+        thumbs = body.get("thumbnails") if isinstance(body.get("thumbnails"), dict) else {}
+        by_id = {}
+        for row in _iter_works(thumbs.get("novel")):
+            item = _novel_item(row)
+            if item.id:
+                by_id[item.id] = item
+
+        def _resolve(ref_id, rank=None):
+            wid = str(ref_id or "")
+            item = by_id.get(wid)
+            if item is None and wid:
+                item = WorkItem(source="pixiv", id=wid, kind=KIND_NOVEL)
+            if item is not None and rank is not None:
+                extra = dict(item.extra or {})
+                extra["rank"] = _int(rank)
+                item = replace(item, extra=extra)
+            return item
+
+        ranking = page.get("ranking") if isinstance(page.get("ranking"), dict) else {}
+        rank_items = []
+        for ref in (ranking.get("items") or []):
+            if not isinstance(ref, dict):
+                continue
+            item = _resolve(ref.get("id"), ref.get("rank"))
+            if item is not None:
+                rank_items.append(item)
+
+        recommend = page.get("recommend") if isinstance(page.get("recommend"), dict) else {}
+        rec_ids = [str(x) for x in (recommend.get("ids") or [])]
+        rec_items = [item for item in (_resolve(wid) for wid in rec_ids) if item is not None]
+
+        new_ids = [str(x) for x in (page.get("newNovels") or [])]
+        new_items = [item for item in (_resolve(wid) for wid in new_ids) if item is not None]
+
+        editor = []
+        for row in (page.get("editorRecommend") or []):
+            if not isinstance(row, dict):
+                continue
+            wid = str(row.get("novelId") or "")
+            editor.append({
+                "work": by_id.get(wid) or (WorkItem(source="pixiv", id=wid, kind=KIND_NOVEL) if wid else None),
+                "novel_id": wid,
+                "comment": str(row.get("comment") or ""),
+            })
+
+        tag_list = []
+        for row in (page.get("tagList") or []):
+            if not isinstance(row, dict):
+                continue
+            tag_list.append({
+                "tag": str(row.get("tag") or ""),
+                "translated_name": str(row.get("translatedName") or ""),
+                "novel_count": _int(row.get("novelCount")),
+            })
+
+        tags = []
+        for row in (page.get("tags") or []):
+            if not isinstance(row, dict):
+                continue
+            ids = [str(x) for x in (row.get("ids") or [])]
+            resolved = [item for item in (_resolve(wid) for wid in ids) if item is not None]
+            tags.append({"tag": str(row.get("tag") or ""), "ids": ids, "items": resolved})
+
+        return {
+            "ranking": {"date": str(ranking.get("date") or ""), "items": rank_items},
+            "recommend": {"ids": rec_ids, "items": rec_items},
+            "new_novels": new_items,
+            "tag_list": tag_list,
+            "editor_recommend": editor,
+            "gender_ranking": page.get("genderRanking") if isinstance(page.get("genderRanking"), dict) else {},
+            "popular_series_ids": [str(x) for x in (page.get("popularSeriesIds") or [])],
+            "tags": tags,
+            "date_range": {"start": str(body.get("start") or ""), "end": str(body.get("end") or "")},
+        }
+
+    def illust_discovery(self, mode="all", limit=10, lang="zh"):
+        """插画发现流（匿名每次随机 10 条）：``/ajax/illust/discovery``。"""
+        payload = self.get("/ajax/illust/discovery",
+                           params={"mode": mode, "limit": max(1, int(limit)), "lang": lang})
+        body = payload.get("body") if isinstance(payload.get("body"), dict) else {}
+        rows = body.get("illusts") if isinstance(body.get("illusts"), list) else []
+        return [_illust_item(row) for row in rows if isinstance(row, dict)]
+
+    def novel_discovery(self, mode="all", limit=60, lang="zh"):
+        """小说发现流（≤60 条）：``/ajax/novel/discovery``。"""
+        payload = self.get("/ajax/novel/discovery",
+                           params={"mode": mode, "limit": max(1, int(limit)), "lang": lang})
+        body = payload.get("body") if isinstance(payload.get("body"), dict) else {}
+        rows = body.get("novels") if isinstance(body.get("novels"), list) else []
+        return [_novel_item(row) for row in rows if isinstance(row, dict)]
+
+    # ------------------------------------------------------------------
+    # 2.4 小说详情 / 相关推荐
+    # ------------------------------------------------------------------
+    def novel_detail(self, work_id, lang="zh"):
+        wid = _require_id(work_id, "小说 ID")
+        payload = self.get("/ajax/novel/%s" % wid, params={"lang": lang},
+                           error_kind=KIND_NOT_FOUND)
+        body = payload.get("body")
+        if not isinstance(body, dict) or not body:
+            raise ProviderError(KIND_NOT_FOUND, "小说不存在：%s" % wid)
+        embedded = body.get("textEmbeddedImages")
+        embedded = embedded if isinstance(embedded, dict) else {}
+        content = str(body.get("content") or "")
+        blocks = parse_novel_content(content, embedded)
+        character_count = _int(body.get("characterCount"))
+        word_count = _int(body.get("wordCount"))
+        text_count = _int(body.get("textCount"), character_count) or character_count
+        bookmark_data = body.get("bookmarkData")
+        like_data = body.get("likeData")
+        return NovelDetail(
+            source="pixiv",
+            id=str(body.get("id") or wid),
+            title=str(body.get("title") or ""),
+            author=str(body.get("userName") or ""),
+            author_id=str(body.get("userId") or ""),
+            content=content,
+            text_blocks=blocks,
+            embedded_images=embedded,
+            word_count=word_count,
+            character_count=character_count,
+            text_count=text_count,
+            reading_time=_int(body.get("readingTime")),
+            pages=_int(body.get("pageCount")),
+            cover_url=str(body.get("coverUrl") or ""),
+            description=str(body.get("description") or ""),
+            tags=_tags_from_detail(body.get("tags")),
+            is_r18=_int(body.get("xRestrict")) > 0,
+            is_login_only=bool(body.get("isLoginOnly")),
+            created_at=str(body.get("createDate") or ""),
+            extra={
+                "restrict": _int(body.get("restrict")),
+                "genre": str(body.get("genre") or ""),
+                "language": str(body.get("language") or ""),
+                "is_original": bool(body.get("isOriginal")),
+                "is_bungei": bool(body.get("isBungei")),
+                "bookmark_count": _int(body.get("bookmarkCount")),
+                "like_count": _int(body.get("likeCount")),
+                "view_count": _int(body.get("viewCount")),
+                "comment_count": _int(body.get("commentCount")),
+                "bookmarked": bool(bookmark_data.get("isBookmarked")) if isinstance(bookmark_data, dict) else bool(bookmark_data),
+                "liked": bool(like_data),
+                "series_nav": body.get("seriesNavData"),
+                "user_novels": body.get("userNovels") if isinstance(body.get("userNovels"), dict) else {},
+                "ai_type": body.get("aiType"),
+                "upload_date": str(body.get("uploadDate") or ""),
+                "comment_off": bool(body.get("commentOff")),
+            },
+        )
+
+    def novel_recommend_init(self, work_id, limit=10, lang="zh"):
+        wid = _require_id(work_id, "小说 ID")
+        payload = self.get("/ajax/novel/%s/recommend/init" % wid,
+                           params={"limit": max(1, int(limit)), "lang": lang})
+        body = payload.get("body") if isinstance(payload.get("body"), dict) else {}
+        items = [_novel_item(row) for row in (body.get("novels") or []) if isinstance(row, dict)]
+        return {
+            "items": items,
+            "next_ids": [str(x) for x in (body.get("nextIds") or [])],
+            "details": body.get("details") if isinstance(body.get("details"), dict) else {},
+        }
+
+    def novel_recommend_batch(self, novel_ids, lang="zh"):
+        ids = [str(x).strip() for x in (novel_ids or []) if str(x or "").strip()]
+        if not ids:
+            return []
+        params = [("novelIds[]", _require_id(x, "小说 ID")) for x in ids]
+        params.append(("lang", lang))
+        payload = self.get("/ajax/novel/recommend/novels", params=params)
+        body = payload.get("body") if isinstance(payload.get("body"), dict) else {}
+        raw = body.get("novels")
+        rows = _iter_works(raw)
+        by_id = {}
+        if isinstance(raw, dict):
+            by_id = {str(k): v for k, v in raw.items() if isinstance(v, dict)}
+        elif isinstance(rows, list):
+            by_id = {str(row.get("id") or ""): row for row in rows}
+        out = []
+        for wid in ids:
+            row = by_id.get(wid)
+            if isinstance(row, dict):
+                out.append(_novel_item(row))
+        return out
+
+    # ------------------------------------------------------------------
+    # 2.4 画师 / 用户数据
+    # ------------------------------------------------------------------
+    def user_info(self, uid, full=1, lang="zh"):
+        """画师概览：``/ajax/user/{uid}?full=1``（粉丝数该接口未提供 → ``followers=None``）。"""
+        user_id = _require_id(uid, "用户 ID")
+        payload = self.get("/ajax/user/%s" % user_id,
+                           params={"full": int(full), "lang": lang})
+        body = payload.get("body")
+        if not isinstance(body, dict) or not body:
+            raise ProviderError(KIND_NOT_FOUND, "用户不存在：%s" % user_id)
+        background_raw = body.get("background")
+        background_url = (str(background_raw.get("url") or "")
+                          if isinstance(background_raw, dict) else str(background_raw or ""))
+        return UserProfile(
+            source="pixiv",
+            id=str(body.get("userId") or user_id),
+            name=str(body.get("name") or ""),
+            account=str(body.get("pixivId") or ""),
+            avatar_url=str(body.get("image") or ""),
+            background_url=background_url,
+            comment=str(body.get("comment") or ""),
+            webpage=str(body.get("webpage") or ""),
+            following=_int(body.get("following")),
+            followers=None,
+            works=0,
+            premium=bool(body.get("premium")),
+            followed=bool(body.get("isFollowed")),
+            extra={
+                "image_big": str(body.get("imageBig") or body.get("image") or ""),
+                "comment_html": str(body.get("commentHtml") or ""),
+                "social": body.get("social") if isinstance(body.get("social"), dict) else {},
+                "mypixiv_count": _int(body.get("mypixivCount")),
+                "followed_back": bool(body.get("followedBack")),
+                "official": bool(body.get("official")),
+                "partial": _int(body.get("partial")),
+                "region": body.get("region") if isinstance(body.get("region"), dict) else {},
+                "gender": str(((body.get("gender") or {}) if isinstance(body.get("gender"), dict) else {}).get("name") or ""),
+                "birth_day": str(((body.get("birthDay") or {}) if isinstance(body.get("birthDay"), dict) else {}).get("name") or ""),
+                "job": str(((body.get("job") or {}) if isinstance(body.get("job"), dict) else {}).get("name") or ""),
+            },
+        )
+
+    def _user_works(self, uid, category, tag, offset, limit, item_fn, lang):
+        user_id = _require_id(uid, "用户 ID")
+        offset = max(0, int(offset))
+        limit = max(1, min(int(limit or USER_WORKS_PAGE_SIZE), 200))
+        params = {"tag": str(tag or ""), "offset": offset, "limit": limit, "lang": lang}
+        payload = self.get("/ajax/user/%s/%s/tag" % (user_id, category), params=params)
+        body = payload.get("body") if isinstance(payload.get("body"), dict) else {}
+        rows = _iter_works(body.get("works"))
+        items = [item_fn(row) for row in rows]
+        total = _int(body.get("total"))
+        page = offset // limit + 1
+        has_more = (offset + len(items)) < total if total else bool(items)
+        return SearchPage(items=items, total=total, page=page, page_size=limit,
+                          last_page=0, accessible_total=total or None,
+                          has_more=has_more, capped=False,
+                          extra={"offset": offset, "limit": limit, "tag": str(tag or ""),
+                                 "category": category})
+
+    def user_illustmanga_tag(self, uid, tag="", offset=0, limit=USER_WORKS_PAGE_SIZE, lang="zh"):
+        """画师作品分页（插画+漫画；``tag`` 留空=全部）。匿名可用。"""
+        return self._user_works(uid, "illustmanga", tag, offset, limit, _illust_item, lang)
+
+    def user_illusts_tag(self, uid, tag="", offset=0, limit=USER_WORKS_PAGE_SIZE, lang="zh"):
+        """画师插画分页（``/ajax/user/{uid}/illusts/tag``，仅插画）。匿名可用。"""
+        return self._user_works(uid, "illusts", tag, offset, limit, _illust_item, lang)
+
+    def user_manga_tag(self, uid, tag="", offset=0, limit=USER_WORKS_PAGE_SIZE, lang="zh"):
+        """画师漫画分页（``/ajax/user/{uid}/manga/tag``，仅 illustType=1）。"""
+        return self._user_works(uid, "manga", tag, offset, limit, _illust_item, lang)
+
+    def user_novels_tag(self, uid, tag="", offset=0, limit=USER_WORKS_PAGE_SIZE, lang="zh"):
+        """画师小说分页（``/ajax/user/{uid}/novels/tag``）。"""
+        return self._user_works(uid, "novels", tag, offset, limit, _novel_item, lang)
+
+    def user_tags(self, uid, lang="zh"):
+        """画师标签云：``/ajax/user/{uid}/illustmanga/tags``。"""
+        user_id = _require_id(uid, "用户 ID")
+        payload = self.get("/ajax/user/%s/illustmanga/tags" % user_id, params={"lang": lang})
+        rows = payload.get("body") if isinstance(payload.get("body"), list) else []
+        out = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            out.append({
+                "tag": str(row.get("tag") or ""),
+                "translated": str(row.get("tag_translation") or ""),
+                "yomigana": str(row.get("tag_yomigana") or ""),
+                "count": _int(row.get("cnt")),
+            })
+        return out
+
+    def user_works_latest(self, uid, lang="zh"):
+        """最新投稿：``/ajax/user/{uid}/works/latest``（响应里仅前几条带完整详情）。"""
+        user_id = _require_id(uid, "用户 ID")
+        payload = self.get("/ajax/user/%s/works/latest" % user_id, params={"lang": lang})
+        body = payload.get("body") if isinstance(payload.get("body"), dict) else {}
+        illusts = []
+        raw_illusts = body.get("illusts")
+        if isinstance(raw_illusts, dict):
+            rows = [row for row in raw_illusts.values() if isinstance(row, dict)]
+        elif isinstance(raw_illusts, list):
+            rows = [row for row in raw_illusts if isinstance(row, dict)]
+        else:
+            rows = []
+        illusts = [_illust_item(row) for row in rows]
+        novels = [_novel_item(row) for row in _iter_works(body.get("novels"))]
+        return {"illusts": illusts, "novels": novels}
+
+    def user_profile_top(self, uid, lang="zh"):
+        """画师首屏作品：``/ajax/user/{uid}/profile/top``（24 插画 + 2 漫画）。"""
+        user_id = _require_id(uid, "用户 ID")
+        payload = self.get("/ajax/user/%s/profile/top" % user_id, params={"lang": lang})
+        body = payload.get("body") if isinstance(payload.get("body"), dict) else {}
+        illust_rows = body.get("illusts")
+        if isinstance(illust_rows, dict):
+            illust_rows = [row for row in illust_rows.values() if isinstance(row, dict)]
+        elif isinstance(illust_rows, list):
+            illust_rows = [row for row in illust_rows if isinstance(row, dict)]
+        else:
+            illust_rows = []
+        return {
+            "illusts": [_illust_item(row) for row in illust_rows],
+            "manga": [_illust_item(row) for row in _iter_works(body.get("manga"))],
+            "novels": [_novel_item(row) for row in _iter_works(body.get("novels"))],
+        }
+
+    def user_profile_all(self, uid, lang="zh"):
+        """画师全部作品 ID：``/ajax/user/{uid}/profile/all``。"""
+        user_id = _require_id(uid, "用户 ID")
+        payload = self.get("/ajax/user/%s/profile/all" % user_id, params={"lang": lang})
+        body = payload.get("body") if isinstance(payload.get("body"), dict) else {}
+        raw_illusts = body.get("illusts")
+        illust_ids = list(raw_illusts.keys()) if isinstance(raw_illusts, dict) else [
+            str(row.get("id") or row) for row in (raw_illusts or []) if row
+        ]
+        raw_manga = body.get("manga")
+        manga_ids = list(raw_manga.keys()) if isinstance(raw_manga, dict) else [
+            str(row.get("id") or row) for row in (raw_manga or []) if row
+        ]
+        raw_novels = body.get("novels")
+        novel_ids = list(raw_novels.keys()) if isinstance(raw_novels, dict) else [
+            str(row.get("id") or row) for row in (raw_novels or []) if row
+        ]
+        bookmark_count = body.get("bookmarkCount") if isinstance(body.get("bookmarkCount"), dict) else {}
+        return {
+            "illust_ids": [str(x) for x in illust_ids],
+            "manga_ids": [str(x) for x in manga_ids],
+            "novel_ids": [str(x) for x in novel_ids],
+            "bookmark_count": {
+                "public": _int(bookmark_count.get("public")),
+                "private": _int(bookmark_count.get("private")),
+            },
+        }
+
+    def user_illusts_batch(self, uid, illust_ids, lang="zh"):
+        """批量取画师作品详情：``/ajax/user/{uid}/illusts?ids[]=``（数组参数）。"""
+        user_id = _require_id(uid, "用户 ID")
+        ids = [str(x).strip() for x in (illust_ids or []) if str(x or "").strip()]
+        if not ids:
+            return []
+        params = [("ids[]", _require_id(x, "作品 ID")) for x in ids]
+        params.append(("lang", lang))
+        payload = self.get("/ajax/user/%s/illusts" % user_id, params=params)
+        body = payload.get("body") if isinstance(payload.get("body"), dict) else {}
+        out = []
+        for wid in ids:
+            row = body.get(wid)
+            if isinstance(row, dict):
+                out.append(_illust_item(row))
+        return out
+
+    def user_profile_illusts(self, uid, illust_ids, work_category="illustManga", lang="zh"):
+        """批量取画师作品（``profile/illusts``，数组参数 ``ids[]`` + ``work_category``）。"""
+        user_id = _require_id(uid, "用户 ID")
+        ids = [str(x).strip() for x in (illust_ids or []) if str(x or "").strip()]
+        if not ids:
+            return []
+        params = [("ids[]", _require_id(x, "作品 ID")) for x in ids]
+        params.append(("work_category", str(work_category or "illustManga")))
+        params.append(("is_first_page", "1"))
+        params.append(("lang", lang))
+        payload = self.get("/ajax/user/%s/profile/illusts" % user_id, params=params)
+        body = payload.get("body") if isinstance(payload.get("body"), dict) else {}
+        raw = body.get("works")
+        by_id = {}
+        if isinstance(raw, dict):
+            by_id = {str(k): v for k, v in raw.items() if isinstance(v, dict)}
+            for row in raw.values():
+                if isinstance(row, dict) and row.get("id"):
+                    by_id.setdefault(str(row.get("id")), row)
+        else:
+            for row in _iter_works(raw):
+                by_id[str(row.get("id") or "")] = row
+        out = []
+        for wid in ids:
+            row = by_id.get(wid)
+            if isinstance(row, dict):
+                out.append(_illust_item(row))
+        return out

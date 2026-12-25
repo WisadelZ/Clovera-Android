@@ -141,9 +141,13 @@ import com.j2pmobile.android.ApiBridge
 import com.j2pmobile.android.ApiResult
 import com.j2pmobile.android.BookmarkItem
 import com.j2pmobile.android.ChapterItem
+import com.j2pmobile.android.ChapterOption
+import com.j2pmobile.android.DownloadJob
+import com.j2pmobile.android.DownloadMode
 import com.j2pmobile.android.FavoriteFolder
 import com.j2pmobile.android.ReaderSource
 import com.j2pmobile.android.R
+import com.j2pmobile.android.ui.components.DownloadChapterDialog
 import com.j2pmobile.android.ui.components.FavoriteFolderDialog
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -831,6 +835,13 @@ fun ReaderScreen(
     val albumId = state.source?.albumId.orEmpty()
     val albumActions = state.source?.online == true && albumId.isNotEmpty()
     var favorited by remember { mutableStateOf(false) }
+    // ---- 在线本子的「下载本子」：多章节时先选章节与下载方式 ----
+    // 章节列表保留完整字段（start / pages），以便按当前页定位「正在看的是哪一章」
+    var downloadDialogChapters by remember { mutableStateOf<List<ChapterItem>?>(null) }
+    // 打开弹窗时的默认勾选（阅读器 = 当前正在看的那一章）
+    var downloadDialogSelected by remember { mutableStateOf<List<String>>(emptyList()) }
+    var downloadDialogLoading by remember { mutableStateOf(false) }
+    var downloadDialogError by remember { mutableStateOf<String?>(null) }
     var folderDialogOpen by remember { mutableStateOf(false) }
     var folders by remember { mutableStateOf<List<FavoriteFolder>>(emptyList()) }
     var foldersLoading by remember { mutableStateOf(false) }
@@ -846,11 +857,65 @@ fun ReaderScreen(
         }
     }
 
-    /** 直接下载：先落盘下载选项，再入队（与详情页的「下载」按钮同一套动作）。 */
-    fun downloadAlbum() {
+    /** 打开阅读器后先预热一次章节列表：这样「下载本子」与底栏「章节」两个弹窗都是立刻出内容。 */
+    LaunchedEffect(state.source) {
+        if (!albumActions || (state.source?.chapters ?: 1) <= 1) return@LaunchedEffect
+        ApiBridge.readerChaptersPrefetch(state.handle)
+    }
+
+    /**
+     * 当前正在看的页码（只读一次滚动状态，不参与重组）。
+     *
+     * 用它把「阅读器里点下载」的默认勾选定位到当前章节：滚动状态挂在 [ReaderState] 上，
+     * 因此这里不必等到组合后面的 `currentPage` 派生值。
+     */
+    fun currentPageIndex(): Int =
+        if (state.vertical) state.listState.firstVisibleItemIndex else state.pagerState.currentPage
+
+    /**
+     * 打开选章下载弹窗（章节列表由 Python 侧取，打开阅读器时已预热过一次）。
+     *
+     * 默认只勾选**当前正在读的那一章**，并让列表滚到它；用户可以再用全选框改成整本。
+     */
+    fun openDownloadDialog() {
+        val handle = state.handle
+        if (handle.isEmpty()) return
+        val page = currentPageIndex()
+        downloadDialogChapters = emptyList()
+        downloadDialogSelected = emptyList()
+        downloadDialogLoading = true
+        downloadDialogError = null
+        scope.launch {
+            when (val result = ApiBridge.readerChapters(handle)) {
+                is ApiResult.Ok -> {
+                    val rows = result.value
+                    downloadDialogChapters = rows
+                    val current = rows.indexOfLast { it.start <= page }
+                    downloadDialogSelected = rows.getOrNull(current)
+                        ?.photoId?.takeIf { it.isNotEmpty() }
+                        ?.let { listOf(it) } ?: emptyList()
+                }
+
+                is ApiResult.Err -> downloadDialogError = result.message
+            }
+            downloadDialogLoading = false
+        }
+    }
+
+    /**
+     * 按下「合并下载 / 单独下载」即按所选章节与方式入队（与详情页同一套动作）。
+     *
+     * 这种方式只对本次下载生效，与下载页的「合并所有章节」开关无关。
+     */
+    fun enqueueSelection(mode: String, photoIds: List<String>) {
+        downloadDialogChapters = null
+        val target = albumId.ifEmpty { state.source?.albumId.orEmpty() }
+        if (target.isEmpty()) return
         scope.launch {
             saveDownloadConf()
-            when (val result = ApiBridge.queueEnqueue(listOf(albumId))) {
+            when (val result = ApiBridge.queueEnqueue(
+                listOf(DownloadJob(target, mode, photoIds))
+            )) {
                 is ApiResult.Ok -> {
                     val text = if (result.value.added.isNotEmpty()) {
                         context.getString(
@@ -859,7 +924,7 @@ fun ReaderScreen(
                     } else {
                         context.getString(
                             R.string.status_task_duplicated,
-                            result.value.duplicated.joinToString(", "),
+                            result.value.duplicated.distinct().joinToString(", "),
                         )
                     }
                     Toast.makeText(context, text, Toast.LENGTH_SHORT).show()
@@ -873,6 +938,15 @@ fun ReaderScreen(
                 ).show()
             }
         }
+    }
+
+    /** 下载本子：多章节本子先弹选章窗；单章节本子直接入队。 */
+    fun downloadAlbum() {
+        if ((state.source?.chapters ?: 1) > 1) {
+            openDownloadDialog()
+            return
+        }
+        enqueueSelection(DownloadMode.SEPARATE, emptyList())
     }
 
     /** 收藏夹弹窗：先打开（带加载态），再异步取列表。 */
@@ -1099,6 +1173,25 @@ fun ReaderScreen(
             state = state,
             currentPage = currentPage,
             onClose = { state.bookmarkAddOpen = false },
+        )
+    }
+    // 下载本子的选章弹窗（多章节本子：合并下载 / 单独下载 / 取消）
+    if (downloadDialogChapters != null) {
+        val rows = downloadDialogChapters!!
+        // 一次性映射成弹窗要的结构（remember 保证实例稳定：否则每次重组都换新列表，勾选会被重置）
+        val options = remember(rows) {
+            rows.map { ChapterOption(index = it.index, photoId = it.photoId, title = it.title) }
+        }
+        DownloadChapterDialog(
+            chapters = options,
+            loading = downloadDialogLoading,
+            error = downloadDialogError,
+            initialSelected = downloadDialogSelected,
+            // 弹窗聚焦到当前正在读的那一章
+            focusPhotoId = downloadDialogSelected.firstOrNull().orEmpty(),
+            onMerge = { enqueueSelection(DownloadMode.MERGE, it) },
+            onSeparate = { enqueueSelection(DownloadMode.SEPARATE, it) },
+            onCancel = { downloadDialogChapters = null },
         )
     }
     // 阅读器内「收藏」的收藏夹选择弹窗（与详情页共用同一组件）

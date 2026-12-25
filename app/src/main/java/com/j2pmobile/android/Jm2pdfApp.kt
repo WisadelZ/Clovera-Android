@@ -42,6 +42,8 @@ class Jm2pdfApp : Application() {
 
         Thread({
             val result = PythonBridge.ensureReady()
+            // 应用内代理配置同步到 Kotlin 内存（CoverImage 取封面用）
+            NetConfig.refresh(result.optJSONObject("config"))
             val language = result.optJSONObject("config")
                 ?.optJSONObject("app")
                 ?.optString("language")

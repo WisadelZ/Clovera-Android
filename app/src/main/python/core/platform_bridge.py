@@ -24,7 +24,8 @@ Kotlin 平台层承担：
 | :func:`decode_image_bytes` | 同上（临时文件往返） | 同上 |
 | :func:`image_size` | `ImageBridge.imageSize` | Pillow `.size` |
 | :func:`open_path` | `FileOpener.open` | `os.startfile` |
-| :func:`move_to_recycle_bin` | `RecycleBin.moveToTrash` | Windows `SHFileOperationW` |
+| :func:`delete_paths` | 无（Python 直接删除） | Windows `SHFileOperationW`（v2.6.2 起改为直接删除） |
+| :func:`to_jpeg_bytes` | `ImageBridge.transcodeAndDescramble`（num=0） | Pillow 重编码 |
 | :func:`keystore_encrypt` / :func:`keystore_decrypt` | `AccountCrypto`（Android Keystore） | 无（桌面用内置密钥方案） |
 
 **桌面回退**：检测不到 Chaquopy 的 ``java`` 模块时，上述函数退化为等价的本地实现
@@ -34,6 +35,7 @@ Kotlin 平台层承担：
 
 import io
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -157,9 +159,32 @@ def _remove_quietly(path):
         pass
 
 
+def to_jpeg_bytes(data, quality=90):
+    """把任意可解码图片字节转成 JPEG 字节（认不出 / 解不开时返回 None）。
+
+    用于「封面写进 PDF 首页 / 图片文件夹」：站点封面可能是 WebP，pypdf 只认
+    JPEG / PNG 内嵌，因此统一重编码成 JPEG（``num=0`` 表示该图未打乱）。
+    """
+    if not data:
+        return None
+    src = _write_temp(data)
+    dst = src + ".jpg"
+    try:
+        if not transcode_and_descramble(src, dst, quality, 0):
+            return None
+        with open(dst, "rb") as file:
+            return file.read() or None
+    except Exception:
+        return None
+    finally:
+        _remove_quietly(src)
+        _remove_quietly(dst)
+
+
 # ---------------------------------------------------------------------------
-# 打开文件 / 回收站
+# 打开文件 / 删除
 # ---------------------------------------------------------------------------
+
 
 def open_path(path) -> bool:
     """用系统默认方式打开文件或文件夹。"""
@@ -178,16 +203,22 @@ def open_path(path) -> bool:
         return False
 
 
-def move_to_recycle_bin(paths):
-    """把文件 / 文件夹移入回收站，返回**失败**的路径列表（成功则为空列表）。"""
-    targets = [os.path.abspath(path) for path in paths if path]
-    if not targets:
-        return []
-    if is_android():
-        from java import jclass
-        bridge = jclass("com.j2pmobile.android.RecycleBin")
-        return [path for path in targets if not bridge.moveToTrash(path)]
-    return _local_trash(targets)
+def delete_paths(paths):
+    """**直接删除**文件 / 文件夹（v2.6.2 起不再走回收站），返回**失败**的路径列表。
+
+    应用私有目录（下载目录）内的文件 Python 可直接删，不必再经 Kotlin；
+    删除一个文件夹用 ``shutil.rmtree``（比逐个删文件快得多）。
+    """
+    failed = []
+    for path in [p for p in paths if p]:
+        try:
+            if os.path.isdir(path):
+                shutil.rmtree(path, ignore_errors=False)
+            elif os.path.exists(path):
+                os.remove(path)
+        except Exception:
+            failed.append(path)
+    return failed
 
 
 # ---------------------------------------------------------------------------
@@ -217,23 +248,3 @@ def keystore_decrypt(token_base64) -> str:
         except Exception:
             return ""
     return ""
-
-
-def _local_trash(targets):
-    """桌面回退：移进配置目录旁的 ``.trash``（仅用于开发期自测）。"""
-    from core.config import config_dir
-    import shutil
-    import time
-    trash = os.path.join(config_dir(), ".trash")
-    os.makedirs(trash, exist_ok=True)
-    failed = []
-    for path in targets:
-        if not os.path.exists(path):
-            continue
-        stamp = time.strftime("%Y%m%d_%H%M%S")
-        target = os.path.join(trash, "%s_%s" % (stamp, os.path.basename(path)))
-        try:
-            shutil.move(path, target)
-        except Exception:
-            failed.append(path)
-    return failed

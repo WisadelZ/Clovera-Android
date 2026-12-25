@@ -23,6 +23,12 @@
 ``current=True`` 的那条即当前登录账号。运行时的账号 / 密码只留在内存里
 （:data:`_credentials`），供下载层登录使用。
 
+多源存储（schema 3）：密文载荷为 ``{"schema": 3, "accounts": [{provider: ...}, ...]}``，
+按 ``provider`` 区分来源；禁漫记录保持原有字段（username/password/current/...），
+Pixiv 等来源记录只存 ``user_id/nickname/cookies/cookie_header/saved_at/last_ok_at``。
+读取旧版 list / 单 dict 载荷时自动视作 schema 2 且全部归属 ``jm``，下次写入即升级为 v3；
+旧禁漫接口（load_accounts/load_account/...）默认只读写 ``jm`` 记录，不干扰其它来源。
+
 安卓端改造（第 3 步）：机器因子不再取「主机名 + 系统用户 + 架构 + 系统名」
 （在安卓上这些字段要么为空、要么恒为固定值，起不到绑定作用），改为**首次运行时
 生成一个随机 ID、存进配置目录**（``device.id``）。语义与桌面一致 —— 账号文件与
@@ -34,6 +40,7 @@ import hashlib
 import json
 import os
 import threading
+import time
 import uuid
 
 from Crypto.Cipher import AES
@@ -193,35 +200,122 @@ def write_secure(path, payload):
         raise
 
 
-def _seal(records):
-    """把账号列表加密成落盘字节。"""
-    return seal_payload(records)
+ACCOUNT_SCHEMA = 3
+DEFAULT_PROVIDER = "jm"
 
 
-def _read_payload():
-    """读取并解密账号列表；文件不存在、损坏或解不开（换机/换安装）时返回 []。"""
+def _normalize_provider(provider):
+    """来源名规范化：空值/None 回退 ``jm``，大小写不敏感。"""
+    return str(provider or "").strip().lower() or DEFAULT_PROVIDER
+
+
+def _normalize_record(record, provider=None):
+    """补齐记录的 ``provider`` 字段（旧记录缺省视作 ``jm``）。"""
+    item = dict(record)
+    item["provider"] = _normalize_provider(item.get("provider") or provider)
+    return item
+
+
+def _parse_cookie_header(header):
+    """把 Cookie 头字符串解析为 ``{name: value}``（仅用于补齐记录字段）。"""
+    cookies = {}
+    for part in str(header or "").split(";"):
+        text = part.strip()
+        if not text or "=" not in text:
+            continue
+        name, value = text.split("=", 1)
+        name = name.strip()
+        if name:
+            cookies[name] = value.strip()
+    return cookies
+
+
+def _cookie_header_from_dict(cookies):
+    return "; ".join("%s=%s" % (key, value) for key, value in cookies.items())
+
+
+def _normalize_provider_cookies(record):
+    """Pixiv 等来源记录：``cookies`` 字典与 ``cookie_header`` 串互相补齐（只留两者之一有值也可）。"""
+    cookies = record.get("cookies")
+    if not isinstance(cookies, dict):
+        cookies = {}
+    clean = {}
+    for key, value in cookies.items():
+        name = str(key or "").strip()
+        if name:
+            clean[name] = str(value if value is not None else "").strip()
+    header = str(record.get("cookie_header") or "").strip()
+    if not clean and header:
+        clean = _parse_cookie_header(header)
+    record["cookies"] = clean
+    # 有解析出的 Cookie 字典时以它为准重建规范头串，保证两字段一致
+    record["cookie_header"] = _cookie_header_from_dict(clean) if clean else header
+    return record
+
+
+def _seal(accounts):
+    """把账号列表封装为 schema 3 载荷并加密成落盘字节。"""
+    return seal_payload({"schema": ACCOUNT_SCHEMA, "accounts": accounts})
+
+
+def _read_state():
+    """读取解密后的账号状态 → ``(source_schema, accounts)``。
+
+    兼容三种历史形态：旧单账号 ``dict``、旧账号记录 ``list``（均视作 schema 2 / 全部 jm）、
+    以及 schema 3 的 ``{"schema": 3, "accounts": [...]}``。文件不存在/损坏时返回 ``(3, [])``。
+    读取时所有记录都会补齐 ``provider`` 字段（缺省 ``jm``）。
+    """
     data = read_secure(account_path())
     if data is None:
-        return []
+        return ACCOUNT_SCHEMA, []
     # 旧版本只存单个账号（dict）：迁移成列表，并把它标记为当前账号
-    if isinstance(data, dict):
+    if isinstance(data, dict) and not isinstance(data.get("accounts"), list):
         data = [dict(data, current=True)]
-    if not isinstance(data, list):
-        return []
-    return [record for record in data if isinstance(record, dict)]
+        source_schema = 2
+    elif isinstance(data, list):
+        source_schema = 2
+    elif isinstance(data, dict) and isinstance(data.get("accounts"), list):
+        try:
+            source_schema = int(data.get("schema") or ACCOUNT_SCHEMA)
+        except (TypeError, ValueError):
+            source_schema = ACCOUNT_SCHEMA
+        data = data.get("accounts")
+    else:
+        return ACCOUNT_SCHEMA, []
+    accounts = []
+    for record in data:
+        if isinstance(record, dict):
+            accounts.append(_normalize_record(record, "jm"))
+    return source_schema, accounts
 
 
-def _write_payload(records):
-    """加密写入账号列表；列表为空时直接删掉文件，不在磁盘上留空壳。
+def _write_state(accounts):
+    """加密写入 schema 3 载荷；没有任何记录时直接删掉文件，不在磁盘上留空壳。
 
     先写临时文件再原子替换：直接以 ``wb`` 覆盖会先截断文件，若此刻另一个
     线程正在读取（例如界面重建时读账号列表），就会读到空文件而误判为「没有
     已保存账号」。
     """
+    records = [_normalize_record(record) for record in accounts if isinstance(record, dict)]
     if not records:
         _remove_file()
         return
-    write_secure(account_path(), records)
+    write_secure(account_path(), {"schema": ACCOUNT_SCHEMA, "accounts": records})
+
+
+def _read_payload(provider=DEFAULT_PROVIDER):
+    """指定来源的账号记录列表（默认 jm）；旧 list 兼容读取。"""
+    key = _normalize_provider(provider)
+    return [dict(record) for record in _read_state()[1] if record.get("provider") == key]
+
+
+def _write_payload(records, provider=DEFAULT_PROVIDER):
+    """按来源局部写回：保留其它来源的记录，仅替换该来源的记录集。"""
+    key = _normalize_provider(provider)
+    _schema, accounts = _read_state()
+    others = [record for record in accounts if record.get("provider") != key]
+    merged = others + [_normalize_record(record, key) for record in records]
+    _write_state(merged)
 
 
 def _remove_file():
@@ -235,37 +329,44 @@ def _same_username(record, username):
     return (record.get("username") or "").strip() == username
 
 
-def load_accounts():
-    """全部已保存的账号记录（按加入顺序），供登录页列表展示。"""
-    return _read_payload()
+# ---------------------------------------------------------------------------
+# 禁漫账号（旧接口，默认 provider="jm"；保持旧签名与行为不变）
+# ---------------------------------------------------------------------------
+
+def load_accounts(provider=DEFAULT_PROVIDER):
+    """指定来源的全部账号记录（默认禁漫，按加入顺序），供登录页列表展示。"""
+    return _read_payload(provider)
 
 
-def load_account():
+def load_account(provider=DEFAULT_PROVIDER):
     """当前登录账号的记录；没有（或文件损坏）时返回 None。"""
-    for record in _read_payload():
+    records = _read_payload(provider)
+    for record in records:
         if record.get("current"):
             return record
     return None
 
 
-def get_account(username):
+def get_account(username, provider=DEFAULT_PROVIDER):
     """按用户名取一条已保存的账号记录；不存在时返回 None。"""
     username = (username or "").strip()
-    for record in _read_payload():
+    for record in _read_payload(provider):
         if _same_username(record, username):
             return record
     return None
 
 
-def save_account(data):
+def save_account(data, provider=DEFAULT_PROVIDER):
     """把一个账号写入列表并标记为当前账号，同时同步运行时凭据。
 
-    同名的旧记录就地替换（保持原有顺序），不存在则追加到末尾。
+    同名的旧记录就地替换（保持原有顺序），不存在则追加到末尾；
+    只影响同一来源（默认禁漫）的 ``current`` 标记，不干扰其它来源的记录。
     """
+    key = _normalize_provider(provider)
     username = (data.get("username") or "").strip()
-    record = dict(data)
+    record = _normalize_record(data, key)
     record["username"] = username
-    records = _read_payload()
+    records = _read_payload(key)
     for item in records:
         item["current"] = False
     record["current"] = True
@@ -275,40 +376,121 @@ def save_account(data):
             break
     else:
         records.append(record)
-    _write_payload(records)
-    set_credentials(username, record.get("password"))
+    _write_payload(records, key)
+    if key == DEFAULT_PROVIDER:
+        set_credentials(username, record.get("password"))
 
 
-def remove_account(username):
+def remove_account(username, provider=DEFAULT_PROVIDER):
     """清除指定账号：从列表中删掉它的全部凭证；账号不存在时返回 False。
 
     删掉的若正是当前账号，则同时清空运行时凭据。
     """
+    key = _normalize_provider(provider)
     username = (username or "").strip()
-    records = _read_payload()
+    records = _read_payload(key)
     target = next((record for record in records if _same_username(record, username)), None)
     if target is None:
         return False
     remaining = [record for record in records if not _same_username(record, username)]
-    _write_payload(remaining)
-    if target.get("current"):
+    _write_payload(remaining, key)
+    if key == DEFAULT_PROVIDER and target.get("current"):
         set_credentials("", "")
     return True
 
 
-def clear_all_accounts():
-    """清除全部登录：删掉整个账号文件并清空运行时凭据。"""
-    _remove_file()
-    set_credentials("", "")
+def clear_all_accounts(provider=DEFAULT_PROVIDER):
+    """清除指定来源的全部账号（默认禁漫；``provider=None`` 时清空所有来源）。
+
+    只清理目标来源的记录，其它来源（如已登录的 Pixiv）原样保留；
+    全部清空后账号文件会被删掉。
+    """
+    if provider is None:
+        _remove_file()
+        set_credentials("", "")
+        return
+    key = _normalize_provider(provider)
+    _write_payload([], key)
+    if key == DEFAULT_PROVIDER:
+        set_credentials("", "")
 
 
-def remove_current_account():
-    """退出当前账号：只删掉当前账号的凭证，其它已保存账号原样保留。"""
-    records = _read_payload()
+def remove_current_account(provider=DEFAULT_PROVIDER):
+    """退出指定来源的当前账号（默认禁漫）：只删当前记录，其它已保存账号原样保留。"""
+    key = _normalize_provider(provider)
+    records = _read_payload(key)
     remaining = [record for record in records if not record.get("current")]
     if len(remaining) != len(records):
-        _write_payload(remaining)
-    set_credentials("", "")
+        _write_payload(remaining, key)
+    if key == DEFAULT_PROVIDER:
+        set_credentials("", "")
+
+
+# ---------------------------------------------------------------------------
+# 通用来源记录（Pixiv 等：每个来源一条记录，Keystore/加密落盘）
+# ---------------------------------------------------------------------------
+
+def load_provider_record(provider):
+    """读取来源记录（默认不含禁漫账号语义：禁漫走 load_account/load_accounts）。
+
+    - ``pixiv`` 等来源：返回该来源保存的唯一记录副本（无则 ``None``）；
+    - ``jm``：返回当前禁漫账号记录（便于统一读取接口）。
+    """
+    key = _normalize_provider(provider)
+    records = _read_payload(key)
+    if not records:
+        return None
+    if key == DEFAULT_PROVIDER:
+        for record in records:
+            if record.get("current"):
+                return record
+        return records[0]
+    return records[0]
+
+
+def save_provider_record(provider, data=None):
+    """保存来源记录（加密落盘）并返回写入后的记录副本。
+
+    调用方式：``save_provider_record("pixiv", {...})`` 或直接传带 ``provider`` 的记录 dict。
+    非禁漫来源：同来源旧记录被整体替换（每个来源只保留一条，字段
+    ``user_id/nickname/cookies/cookie_header/saved_at/last_ok_at`` 自动补齐，
+    ``cookies`` 字典与 ``cookie_header`` 串互为补充）；``jm`` 则委托 ``save_account``
+    按用户名保存并标记当前账号。
+    """
+    if isinstance(provider, dict) and data is None:
+        data = dict(provider)
+        provider = data.get("provider")
+    key = _normalize_provider(provider)
+    if not isinstance(data, dict):
+        raise ValueError("来源记录格式不正确")
+    if key == DEFAULT_PROVIDER:
+        record = dict(data)
+        record["provider"] = DEFAULT_PROVIDER
+        save_account(record, provider=DEFAULT_PROVIDER)
+        return load_account(DEFAULT_PROVIDER)
+    record = _normalize_record(data, key)
+    for field, default in (("user_id", ""), ("nickname", ""), ("cookie_header", "")):
+        record[field] = str(record.get(field) or default)
+    record = _normalize_provider_cookies(record)
+    now = int(time.time())
+    if not record.get("saved_at"):
+        record["saved_at"] = now
+    if record.get("last_ok_at") in (None, ""):
+        record["last_ok_at"] = 0
+    _write_payload([record], key)
+    return dict(record)
+
+
+def remove_provider_record(provider):
+    """删除来源记录（全部该来源记录）；成功删除返回 True，本来就没有返回 False。"""
+    key = _normalize_provider(provider)
+    records = _read_payload(key)
+    if not records:
+        return False
+    _write_payload([], key)
+    if key == DEFAULT_PROVIDER:
+        set_credentials("", "")
+    return True
 
 
 def set_credentials(username, password):

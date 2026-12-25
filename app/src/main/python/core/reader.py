@@ -75,6 +75,11 @@ def _sort_key(name):
     return [(0, int(part)) if part.isdigit() else (1, part) for part in parts]
 
 
+def _is_cover_name(name):
+    """文件名是不是封面（``cover.jpg`` / ``cover.png`` …）。"""
+    return os.path.splitext(str(name or ""))[0].strip().lower() == "cover"
+
+
 def _resolve(obj):
     """把 pypdf 的间接引用解开。"""
     if obj is None:
@@ -105,6 +110,8 @@ class Reader:
         self.kind = "pdf" if is_pdf(path) else "images"
         # 本子 ID：保存单页 / 书签归属时用来标识这一本（PDF 取元数据里的 id）
         self.album_id = self._resolve_album_id()
+        # 来源：非禁漫书签 key 需要按来源加前缀（旧产物缺省禁漫）
+        self.source = self._resolve_source()
         # PDF 每页没有名字，右下角显示「当前页/总页数」；图片文件夹显示文件名
         self.numbered_pages = self.kind == "pdf"
         self._files = []
@@ -113,6 +120,10 @@ class Reader:
         self._lock = threading.Lock()
         if self.kind == "images":
             self._files = list_images(path)
+            if self._is_own_folder(path):
+                # 本工具自己的产物：`cover.*` 是封面而不是正文页，不能算进页码
+                self._files = [p for p in self._files
+                               if not _is_cover_name(os.path.basename(p))]
         else:
             try:
                 self._pdf = PdfReader(path)
@@ -126,7 +137,9 @@ class Reader:
         return len(self._files) if self.kind == "images" else len(self._pdf.pages)
 
     def _resolve_album_id(self):
-        """本子 ID：PDF 优先取元数据里的 id，其余退回文件 / 文件夹名。"""
+        """本子 ID：PDF 优先取元数据里的 id，图片文件夹取内置标记 / 整本资料里的 id，
+        都取不到才退回文件 / 文件夹名（旧产物只能这样兜底）。
+        """
         if self.kind == "pdf":
             try:
                 from core import pdf_metadata
@@ -138,11 +151,117 @@ class Reader:
             except Exception:
                 pass          # 读元数据只是为了让命名更准确，失败不影响浏览
             return os.path.splitext(self.name)[0]
+        # 图片文件夹：合并下载的文件夹在标记文件里写了系列 ID；
+        # 多章节总文件夹在自己的 album.json 里写了整本 ID；单独下载的章节目录写了章节 ID。
+        try:
+            from core import album_info
+            folder = self.path
+            if album_info.is_bundle_folder(folder):
+                album = album_info.bundle_album_id(folder)
+                if album:
+                    return album
+            album = album_info.read_image_folder_id(folder)
+            if album:
+                return album
+        except Exception:
+            pass
         return os.path.basename(self.path.rstrip("\\/")) or self.name
+
+    def _resolve_source(self):
+        """来源：PDF 取元数据里的 source，图片文件夹取 album.json / 标记文件，缺省 jm。"""
+        try:
+            from core import album_info
+            if self.kind == "pdf":
+                from core import pdf_metadata
+                meta = pdf_metadata.read_metadata(self.path) or {}
+                return str(meta.get("source") or album_info.DEFAULT_SOURCE)
+            folder = self.path
+            if album_info.is_bundle_folder(folder):
+                return album_info.bundle_source(folder)
+            return album_info.read_image_folder_source(folder)
+        except Exception:
+            return "jm"
+
+    def chapters(self):
+        """章节列表（标题 + 起始页号 + 页数 + 序号）；单章 / 读不到时返回空列表。
+
+        - **PDF**：读文档大纲（书签）。合并下载时已按章节写入大纲，因此本地阅读也能切章；
+        - **图片文件夹**：读内置的 ``.jm2pdf-chapters.json``（合并下载时写入）。
+
+        两端都不依赖任何外部文件；旧版本产物没有这些信息，返回空列表（界面按单章处理）。
+        """
+        if self.kind == "images":
+            return self._image_chapters()
+        return self._pdf_chapters()
+
+    def _pdf_chapters(self):
+        """PDF 大纲 → 章节列表（大纲项顺序即章节顺序）。"""
+        try:
+            from pypdf.generic import Destination
+            outline = self._pdf.outline
+        except Exception:
+            return []
+        flat = []
+
+        def visit(items):
+            for item in items or []:
+                if isinstance(item, list):
+                    visit(item)
+                elif isinstance(item, Destination):
+                    flat.append(item)
+
+        visit(outline)
+        rows = []
+        total = self.page_count
+        for order, item in enumerate(flat):
+            try:
+                start = int(self._pdf.get_destination_page_number(item))
+            except Exception:
+                continue
+            if start < 0:
+                continue
+            title = str(getattr(item, "title", "") or "")
+            rows.append({"title": title, "start": start, "index": order + 1, "photo_id": ""})
+        rows.sort(key=lambda row: row["start"])
+        for index, row in enumerate(rows):
+            end = rows[index + 1]["start"] if index + 1 < len(rows) else total
+            row["pages"] = max(0, end - row["start"])
+        return [row for row in rows if row["pages"] > 0]
+
+    def _image_chapters(self):
+        """图片文件夹内置的章节清单 → 章节列表。"""
+        try:
+            from core import album_info
+            rows = album_info.read_chapters_meta(self.path)
+        except Exception:
+            return []
+        out = []
+        for order, row in enumerate(rows):
+            out.append({"title": str(row.get("title") or ""),
+                        "start": int(row.get("start") or 0),
+                        "pages": int(row.get("pages") or 0),
+                        "index": int(row.get("index") or (order + 1)),
+                        "photo_id": ""})
+        return out
 
     def page_name(self, index):
         """当前页的名称：图片是文件名；PDF 用不到（界面显示页码）。"""
         return os.path.basename(self._files[index]) if self.kind == "images" else self.name
+
+    @staticmethod
+    def _is_own_folder(folder):
+        """是不是本工具自己下载出来的图片文件夹（带标记文件或章节清单）。
+
+        只对这类文件夹把 ``cover.*`` 排除在页码之外；用户自己拷进来的图片文件夹
+        里若真有一张 ``cover.jpg``（当作正文页），仍然照常计入。
+        """
+        try:
+            from core import album_info
+            return (os.path.isfile(os.path.join(str(folder), album_info.FOLDER_MARKER_NAME))
+                    or os.path.isfile(os.path.join(str(folder),
+                                                   album_info.CHAPTERS_META_NAME)))
+        except Exception:
+            return False
 
     def size(self, index):
         """该页图片的像素尺寸。"""

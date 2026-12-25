@@ -23,7 +23,7 @@
 
     <!-- 设置底部：关于（由原帮助页并入） -->
     <string name="about_title">关于</string>
-    <string name="about_version_value">v2.6.1</string>
+    <string name="about_version_value">v2.6.2</string>
     <string name="about_author_value">WisadelZ</string>
     <string name="about_project_value">https://github.com/WisadelZ/J2P-Mobile</string>
     <string name="about_issues_value">https://github.com/WisadelZ/J2P-Mobile/issues</string>
@@ -89,11 +89,16 @@
     <string name="label_search_id">搜索 ID</string>
     <string name="btn_add">添加</string>
     <string name="switch_to_pdf">生成 PDF</string>
+    <string name="switch_discard_images">不保留图片</string>
     <string name="btn_start">开始下载</string>
     <string name="tile_download_options">下载选项</string>
     <string name="label_thread_image">图片并发</string>
     <string name="label_thread_photo">章节并发</string>
     <string name="label_task_concurrency">同时下载本子数</string>
+    <string name="btn_save_options">保存</string>
+    <string name="status_options_saved">下载选项已保存，并发数立即生效</string>
+    <string name="status_chapters_not_ready">章节列表还没加载好，正在重新获取，请稍后再点下载</string>
+    <string name="status_pick_chapters_first">请先勾选要下载的章节</string>
     <string name="tile_mail">邮件推送</string>
     <string name="switch_mail_enable">启用邮件推送</string>
     <string name="label_mail_server">服务器</string>
@@ -158,9 +163,11 @@
     <string name="btn_open_folder">打开文件夹</string>
     <string name="btn_pause_all">暂停全部</string>
     <string name="btn_resume_all">继续全部</string>
+    <string name="btn_cancel_all">取消全部</string>
     <string name="btn_clear_done">清空已完成</string>
+    <string name="task_select_all">全选</string>
     <string name="task_confirm_cancel_title">取消任务</string>
-    <string name="task_confirm_cancel_body">取消会清掉本轮已下载的图片与 PDF（移入回收站，可从回收站恢复）。确定取消本子 %1$s 吗？</string>
+    <string name="task_confirm_cancel_body">取消会直接删掉本轮已下载的图片与 PDF（不可恢复）。确定取消本子 %1$s 吗？</string>
     <string name="status_task_enqueued">已加入队列：%1$s 项</string>
     <string name="status_task_duplicated">%1$s 已在队列中</string>
     <string name="status_queue_paused">队列已暂停：正在下载的任务会在当前页收尾后停下</string>
@@ -171,6 +178,12 @@
     <string name="status_task_canceled">已取消本子 %1$s</string>
     <string name="status_task_removed">已移除本子 %1$s</string>
     <string name="status_task_removed_count">已清空 %1$s 项记录</string>
+    <string name="status_tasks_paused">已暂停选中的 %1$s 项</string>
+    <string name="status_tasks_resumed">已继续选中的 %1$s 项</string>
+    <string name="status_tasks_canceled">已取消选中的 %1$s 项</string>
+    <string name="status_tasks_canceled_all">已取消全部未完成任务（%1$s 项）</string>
+    <string name="status_tasks_cancel_all_none">没有可取消的任务</string>
+    <string name="task_bytes_done">已下载 %1$s</string>
 
     <!-- 本子详情页（第 4 步切片 3） -->
     <string name="album_loading">正在获取本子详情...</string>
@@ -344,6 +357,10 @@
     <string name="explorer_scan_failed">扫描下载目录失败：%1$s</string>
     <string name="explorer_type_folder">图片文件夹</string>
     <string name="explorer_type_pdf">PDF</string>
+    <string name="explorer_type_bundle">多章节</string>
+    <string name="explorer_kind_all">全部</string>
+    <string name="explorer_kind_single">单章节</string>
+    <string name="explorer_kind_multi">多章节</string>
     <string name="explorer_search_hint">输入关键词</string>
     <string name="explorer_mode_all">全部</string>
     <string name="explorer_mode_name">名称</string>
@@ -366,10 +383,10 @@
     <string name="panel_meta_none">该 PDF 没有元数据，可能由旧版本生成</string>
     <string name="panel_meta_failed">元数据读取失败：%1$s</string>
     <string name="delete_dialog_title">确认删除</string>
-    <string name="delete_dialog_body">以下 %1$d 项将被移入回收站（可从回收站恢复）：\n%2$s</string>
+    <string name="delete_dialog_body">以下 %1$d 项将被直接删除（不可恢复）：\n%2$s</string>
     <string name="btn_confirm_delete">删除</string>
     <string name="status_opened">已打开 %1$s</string>
-    <string name="status_deleted">已删除 %1$s 项，可在回收站中恢复</string>
+    <string name="status_deleted">已删除 %1$s 项</string>
     <string name="status_delete_failed">删除失败：%1$s</string>
     <string name="explorer_import_pdf">导入 PDF</string>
     <string name="status_importing">正在导入 PDF…</string>
@@ -608,4 +625,114 @@
     <string name="sync_reset_success">密码已重置，请返回登录</string>
     <string name="sync_auth_need_input">请填写完整信息</string>
     <string name="sync_password_mismatch">两次输入的密码不一致</string>
+
+    <!-- v2.6.2：合并所有章节 / 选章下载 / 合并失败处理 -->
+    <string name="switch_merge_chapters">合并所有章节</string>
+    <string name="download_chapters_title">选择要下载的章节</string>
+    <string name="download_chapters_loading">正在读取章节…</string>
+    <string name="download_chapters_failed">读取章节失败：%1$s</string>
+    <string name="download_chapters_empty">这个本子没有可下载的章节</string>
+    <string name="download_chapters_hint">「合并下载」把所选章节合成一个 PDF / 一个图片文件夹；「单独下载」按章节分开。</string>
+    <string name="download_chapters_title_loading">章节名获取中…</string>
+    <string name="download_chapters_select_all">全选</string>
+    <string name="btn_download_merge">合并下载</string>
+    <string name="btn_download_separate">单独下载</string>
+    <string name="task_status_merge_failed">合并失败</string>
+    <string name="task_merge_failed_title">合并 PDF 失败</string>
+    <string name="task_merge_failed_detail">合并失败：%1$s</string>
+    <string name="task_merge_failed_hint">「重试」只重新合并（不重新下载）；「跳过」保留各章单独的产物。</string>
+    <string name="btn_merge_retry">重试合并</string>
+    <string name="btn_merge_skip">跳过合并</string>
+    <string name="status_merge_retried">正在重新合并</string>
+    <string name="status_merge_skipped">已跳过合并，保留分章产物</string>
+    <!-- 探索页来源壳与 Pixiv 三分类主页 -->
+    <string name="source_name_jm">禁漫</string>
+    <string name="source_name_pixiv">Pixiv</string>
+    <string name="pixiv_seg_illust">插画</string>
+    <string name="pixiv_seg_manga">漫画</string>
+    <string name="pixiv_seg_novel">小说</string>
+    <string name="pixiv_home_ranking">排行榜</string>
+    <string name="pixiv_home_more">查看更多 ›</string>
+    <string name="pixiv_home_recommend">为你推荐</string>
+    <string name="pixiv_home_refresh">刷新换一批</string>
+    <string name="pixiv_home_hot_tags">热门标签</string>
+    <string name="pixiv_home_categories">分类</string>
+    <string name="pixiv_home_editor">编辑推荐</string>
+    <string name="pixiv_home_new">新作</string>
+    <string name="pixiv_home_empty_section">暂无内容</string>
+    <string name="pixiv_home_load_failed">加载失败：%1$s</string>
+    <string name="pixiv_home_refresh_failed">刷新失败：%1$s</string>
+    <string name="pixiv_work_pages">%1$dP</string>
+    <string name="pixiv_work_heart">♥ %1$s</string>
+    <string name="pixiv_novel_badge">小说</string>
+    <string name="pixiv_novel_words_label">%1$s字</string>
+    <string name="pixiv_novel_reading">阅读 %1$d 分钟</string>
+    <string name="pixiv_novel_meta">字数 %1$s · 阅读 %2$d 分钟</string>
+    <string name="pixiv_novel_by">by %1$s</string>
+    <string name="pixiv_novel_word_chip">%1$s字</string>
+    <!-- Pixiv 搜索体验 -->
+    <string name="pixiv_search_hint">搜索插画 / 漫画 / 小说…</string>
+    <string name="pixiv_search_suggestions">搜索联想</string>
+    <string name="pixiv_search_related_tags">相关标签</string>
+    <string name="pixiv_search_history">本地搜索历史</string>
+    <string name="pixiv_search_history_clear">清除</string>
+    <string name="pixiv_search_history_empty">暂无搜索历史</string>
+    <string name="pixiv_search_recommend">推荐作品</string>
+    <string name="pixiv_search_go">搜索“%1$s”</string>
+    <string name="pixiv_search_sort_latest">最新</string>
+    <string name="pixiv_search_sort_popular">热门</string>
+    <string name="pixiv_search_filter">标签筛选 ▾</string>
+    <string name="pixiv_search_filter_mode">匹配方式</string>
+    <string name="pixiv_search_mode_tag">标签</string>
+    <string name="pixiv_search_mode_title">标题</string>
+    <string name="pixiv_search_filter_time">时间范围</string>
+    <string name="pixiv_search_time_day">一天</string>
+    <string name="pixiv_search_time_week">一周</string>
+    <string name="pixiv_search_time_month">一月</string>
+    <string name="pixiv_search_time_all">不限</string>
+    <string name="pixiv_search_cap_notice">Pixiv 仅提供前 %1$d 条结果</string>
+    <string name="pixiv_search_empty">没有找到相关结果</string>
+    <string name="pixiv_search_load_more">加载更多</string>
+    <string name="pixiv_search_loading_more">加载中…</string>
+    <!-- Pixiv 排行榜 -->
+    <string name="ranking_rookie">新人</string>
+    <string name="ranking_original">原创</string>
+    <string name="ranking_rookie_title">新人榜</string>
+    <string name="ranking_original_title">原创榜</string>
+    <string name="ranking_content_illust">插画榜</string>
+    <string name="ranking_content_manga">漫画榜</string>
+    <string name="ranking_content_novel">小说榜</string>
+    <string name="ranking_auth_required">该榜单需要登录或完成验证后查看</string>
+    <string name="ranking_empty_pixiv">该榜单暂无内容</string>
+    <string name="ranking_load_more">加载更多</string>
+    <string name="ranking_loading_more">加载中…</string>
+    <!-- Pixiv 作品详情 -->
+    <string name="pixiv_detail_loading">加载中…</string>
+    <string name="pixiv_detail_download">下载</string>
+    <string name="pixiv_detail_official">官网</string>
+    <string name="pixiv_detail_views_label">浏览</string>
+    <string name="pixiv_detail_likes_label">点赞</string>
+    <string name="pixiv_detail_comments_label">评论</string>
+    <string name="pixiv_detail_related">相关推荐</string>
+    <string name="pixiv_detail_profile">查看个人简介</string>
+    <string name="pixiv_detail_expand">展开详情</string>
+    <string name="pixiv_detail_collapse">收起详情</string>
+    <string name="pixiv_detail_comments_pending">评论区将在后续版本接入</string>
+    <!-- Pixiv 画师主页 -->
+    <string name="artist_title">画师主页</string>
+    <string name="artist_all_works_title">全部作品</string>
+    <string name="artist_tab_home">主页</string>
+    <string name="artist_follow">加关注</string>
+    <string name="artist_following">%1$s 已关注</string>
+    <string name="artist_profile">查看个人资料</string>
+    <string name="artist_works_section">插画・漫画</string>
+    <string name="artist_view_all">查看全部</string>
+    <string name="artist_empty">暂无作品</string>
+    <string name="artist_login_required">登录后才能关注画师</string>
+    <string name="artist_premium">premium</string>
+    <string name="artist_profile_gender">性别</string>
+    <string name="artist_profile_birthday">生日</string>
+    <string name="artist_profile_region">地区</string>
+    <string name="artist_profile_job">职业</string>
+    <string name="artist_profile_links">外部链接</string>
 </resources>

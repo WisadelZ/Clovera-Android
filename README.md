@@ -1,4 +1,4 @@
-# J2P Mobile v2.6.1 - jmcomic本子探索、在线浏览与下载工具 📚
+# J2P Mobile v2.6.2 - jmcomic本子探索、在线浏览与下载工具 📚
 
 一个开源免费的 jmcomic 本子探索、在线浏览、下载与 PDF 合并工具的**安卓版**，
 与桌面版 [Jm2PDF](https://github.com/WisadelZ/jm2pdf) 功能对应，界面按手机形态重写。
@@ -24,7 +24,7 @@
 - **下载队列与任务中心**：一次可加入多个本子排队下载，任务中心显示每个任务的页数进度，
   支持暂停 / 继续 / 取消 / 重试；中断的任务继续时会跳过已下好的图片，退出应用后队列保留、下次可继续。
 - **PDF 合并与元数据**：可选将每个章节合并为 PDF，并自动写入标题、作者、标签、ID、页数、章节等信息。
-- **资源管理器**：按漫画归组浏览本地下载目录，支持搜索、排序、批量打开或删除（移入回收站），
+- **资源管理器**：按漫画归组浏览本地下载目录，支持搜索、排序、批量打开或删除（直接删除），
   选中 PDF 时展示其元数据。
 - **邮件推送**：下载完成后可将生成的 PDF 发送到指定邮箱（兼容 QQ、163 等主流邮箱）。
 - **界面**：内置简体中文 / 繁体中文 / 英文，支持浅色 / 深色 / 跟随系统外观，切换后立即生效。
@@ -35,9 +35,9 @@
 
 1. 访问 [Releases](https://github.com/WisadelZ/J2P-Mobile/releases) 页面
 2. 按手机架构选择对应的安装包并安装（需 Android 7.0 及以上）：
-   - `J2P-Mobile-v2.6.1-arm64-v8a.apk` —— 仅 arm64-v8a（绝大多数真机选它）
-   - `J2P-Mobile-v2.6.1-x86_64.apk` —— 仅 x86_64
-   - `J2P-Mobile-v2.6.1.apk` —— 双架构（文件名不带架构名）
+   - `J2P-Mobile-v2.6.2-arm64-v8a.apk` —— 仅 arm64-v8a（绝大多数真机选它）
+   - `J2P-Mobile-v2.6.2-x86_64.apk` —— 仅 x86_64
+   - `J2P-Mobile-v2.6.2.apk` —— 双架构（文件名不带架构名）
 
 > **如果你清楚你的手机架构，请选择对应架构安装包来安装，因为体积最小；如果你不清楚，当然也可以直接下载不带架构名的安装包，只是体积略大，无伤大雅。**
 
@@ -113,7 +113,7 @@ Chaquopy 需要构建机上有同主次版本的 Python；可用 `-Pchaquopy.bui
 ### 资源管理器
 
 - 按漫画归组浏览本地下载目录，支持按名称 / 作者 / 标签 / 本子 ID 搜索，按名称 / 时间 / 大小 / 页数排序
-- 选中后可 打开 / 浏览 / 查看元数据 / 删除（移入回收站，可从回收站恢复）
+- 选中后可 打开 / 浏览 / 查看元数据 / 删除（直接删除，不可恢复）
 
 ### 邮件推送（可选）
 
@@ -149,7 +149,7 @@ J2P-Mobile/
         │   ├── LogBridge.kt / QueueBridge.kt       # Python → Kotlin 日志与队列通知
         │   ├── ImageBridge.kt                      # 原生图片解码 + 解扰
         │   ├── AccountCrypto.kt                    # 账号凭据加密（Android Keystore）
-        │   ├── Platform.kt / FileOpener.kt / RecycleBin.kt  # 存储 / 打开 / 回收站
+        │   ├── Platform.kt / FileOpener.kt                 # 存储 / 打开文件
         │   ├── DownloadService.kt                  # 下载前台服务与进度通知
         │   └── ui/                                 # 页面（Compose）
         └── python/             # Business core（随 APK 打包）
@@ -197,7 +197,7 @@ mail:
 - **核心库**：jmcomic（禁漫客户端，站点协议与图片解密）、img2pdf + pypdf（PDF 合并与元数据）、
   Pillow（图像处理）、pycryptodome（桌面端账号加密回退）、PyYAML（配置序列化）
 - **原生能力**：Android Keystore（账号加密）、BitmapFactory 解码 + 原生解扰、前台服务与通知、
-  FileProvider 打开文件、应用内回收站软删除
+  FileProvider 打开文件、删除为直接删除（不做软删除）
 - **构建**：AGP 9.2 + Gradle 9.4 + JDK 17；`minSdk 24 / targetSdk 36`，
   每次构建按 ABI 拆分，一次产出 **arm64-v8a / x86_64 / 双架构** 共 3 个包（单架构带 ABI 后缀，双架构不带）
 

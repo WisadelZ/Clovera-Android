@@ -22,6 +22,10 @@ keystore/
 __pycache__/
 *.py[cod]
 
+# Python 侧的运行态目录（配置 / 下载队列 / 凭据）：设备上由应用自己创建，
+# 源码树里出现只会被 Chaquopy 打进 app.imy（v2.6.2 曾踩到，见《Android开发者日志》§6.36）
+app/src/main/python/config/
+
 # 打包产物
 *.apk
 *.aab

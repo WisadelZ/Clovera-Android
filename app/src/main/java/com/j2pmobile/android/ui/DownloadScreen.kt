@@ -70,6 +70,8 @@ import androidx.compose.ui.unit.dp
 import com.j2pmobile.android.AlbumSearchData
 import com.j2pmobile.android.ApiBridge
 import com.j2pmobile.android.ApiResult
+import com.j2pmobile.android.DownloadJob
+import com.j2pmobile.android.DownloadMode
 import com.j2pmobile.android.LogBridge
 import com.j2pmobile.android.R
 import com.j2pmobile.android.ui.components.CoverImage
@@ -103,6 +105,12 @@ class DownloadState {
 
     // ---- 下载选项 / 邮件推送（落地到 conf.yml）
     var toPdf by mutableStateOf(true)
+
+    /** 「不保留图片」：生成 PDF 之后把图片文件夹清掉，只留 PDF（与「生成 PDF」绑定）。 */
+    var discardImages by mutableStateOf(false)
+
+    /** 「合并所有章节」开关：开启时多章节本子合并成一个 PDF / 一个图片文件夹（与「生成 PDF」互不影响）。 */
+    var mergeChapters by mutableStateOf(false)
     var threadImage by mutableStateOf("30")
     var threadPhoto by mutableStateOf("16")
     var taskConcurrency by mutableStateOf("2")
@@ -132,6 +140,9 @@ class DownloadState {
         if (app != null) {
             downloadDir = app.optString("download_dir")
             toPdf = app.optBoolean("to_pdf", true)
+            // 「不保留图片」与「生成 PDF」绑定：生成 PDF 关掉时它一律视为关闭
+            discardImages = toPdf && app.optBoolean("discard_images", false)
+            mergeChapters = app.optBoolean("merge_chapters", false)
             threadImage = app.optInt("thread_image", 30).toString()
             threadPhoto = app.optInt("thread_photo", 16).toString()
             taskConcurrency = app.optInt("task_concurrency", 2).toString()
@@ -160,6 +171,8 @@ class DownloadState {
         val app = JSONObject()
             .put("download_dir", downloadDir.ifEmpty { "./download" })
             .put("to_pdf", toPdf)
+            .put("discard_images", toPdf && discardImages)
+            .put("merge_chapters", mergeChapters)
             .put("thread_image", threadImage.toIntOrNull() ?: 30)
             .put("thread_photo", threadPhoto.toIntOrNull() ?: 16)
             .put("task_concurrency", (taskConcurrency.toIntOrNull() ?: 2).coerceIn(1, 4))
@@ -252,6 +265,36 @@ fun DownloadScreen(
         state.setStatus(R.string.status_add_ok, StatusKind.OK, result.id)
     }
 
+    /**
+     * 单个开关立刻落盘。
+     *
+     * 这些开关以前只在「加入下载列表」那一刻才写进 conf.yml，用户改完开关却没开始下载、
+     * 或换页 / 重启之后就会「恢复成默认值」。这里改成**改一次存一次**（与设置页的
+     * 主题 / 语言一致），重启后仍是用户上次的选择。
+     */
+    fun persistSwitch(appPatch: JSONObject) {
+        scope.launch { ApiBridge.updateConfig(JSONObject().put("app", appPatch)) }
+    }
+
+    /**
+     * 「保存」按钮：把下载选项（含三个并发数）写进 conf.yml，并让并发数**立即生效**。
+     *
+     * - 三个并发数以前既没保存按钮、也只对新任务生效：这里按下即落盘；
+     * - 落盘后调一次 `reconfigure`，队列立刻按新的「同时下载本子数」重新分配调度线程
+     *   （调大立刻补线程、调小多出的线程在跑完当前任务后退出），无需重启。
+     */
+    fun saveOptions() {
+        scope.launch {
+            val saved = ApiBridge.updateConfig(state.confPatch())
+            if (!saved.optBoolean("ok")) {
+                state.setStatus(R.string.status_error_hint, StatusKind.ERR, saved.optString("error"))
+                return@launch
+            }
+            ApiBridge.queueControl("reconfigure")
+            state.setStatus(R.string.status_options_saved, StatusKind.OK)
+        }
+    }
+
     /** 加入下载列表：先落盘下载选项与邮件推送，再入队，最后清空输入框。 */
     fun enqueue() {
         val ids = parseIds(state.idsText)
@@ -269,7 +312,10 @@ fun DownloadScreen(
                 state.setStatus(R.string.status_error_hint, StatusKind.ERR, saved.optString("error"))
                 return@launch
             }
-            when (val result = ApiBridge.queueEnqueue(ids)) {
+            // 模式按页面上的「合并所有章节」开关走：开启则整本一条任务，关闭则按章节各一条
+            val mode = if (state.mergeChapters) DownloadMode.MERGE else DownloadMode.SEPARATE
+            val jobs = ids.map { DownloadJob(albumId = it, mode = mode) }
+            when (val result = ApiBridge.queueEnqueue(jobs)) {
                 is ApiResult.Ok -> {
                     val added = result.value.added
                     if (added.isNotEmpty()) {
@@ -279,7 +325,7 @@ fun DownloadScreen(
                         state.setStatus(
                             R.string.status_task_duplicated,
                             StatusKind.ERR,
-                            result.value.duplicated.joinToString(", "),
+                            result.value.duplicated.distinct().joinToString(", "),
                         )
                     }
                     queue.refresh()
@@ -429,15 +475,60 @@ fun DownloadScreen(
             }
         }
 
-        // ---------------- 生成 PDF + 开始下载 ----------------
+        // ---------------- 生成 PDF / 不保留图片 / 合并所有章节 / 开始下载 ----------------
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Switch(checked = state.toPdf, onCheckedChange = { state.toPdf = it })
+            Switch(
+                checked = state.toPdf,
+                onCheckedChange = {
+                    state.toPdf = it
+                    // 「不保留图片」与它绑定：关掉「生成 PDF」时它必须一起关掉（并置灰）
+                    if (!it) state.discardImages = false
+                    // 开关改一次就落盘一次，重启后不会「恢复默认值」
+                    persistSwitch(
+                        JSONObject().put("to_pdf", state.toPdf)
+                            .put("discard_images", state.toPdf && state.discardImages)
+                    )
+                },
+            )
             Spacer(Modifier.width(8.dp))
             Text(stringResource(R.string.switch_to_pdf), style = MaterialTheme.typography.bodyMedium)
             Spacer(Modifier.weight(1f))
             TextButton(onClick = { enqueue() }) {
                 Text(stringResource(R.string.btn_start))
             }
+        }
+        // 「不保留图片」紧贴「生成 PDF」：只有开了「生成 PDF」才能开（否则置灰且强制关闭）
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Switch(
+                checked = state.toPdf && state.discardImages,
+                onCheckedChange = {
+                    state.discardImages = it
+                    persistSwitch(JSONObject().put("discard_images", state.toPdf && it))
+                },
+                enabled = state.toPdf,
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = stringResource(R.string.switch_discard_images),
+                style = MaterialTheme.typography.bodyMedium,
+                color = if (state.toPdf) MaterialTheme.colorScheme.onSurface
+                else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        // 「合并所有章节」独立于「生成 PDF」：对 PDF 与图片文件夹都生效
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Switch(
+                checked = state.mergeChapters,
+                onCheckedChange = {
+                    state.mergeChapters = it
+                    persistSwitch(JSONObject().put("merge_chapters", it))
+                },
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = stringResource(R.string.switch_merge_chapters),
+                style = MaterialTheme.typography.bodyMedium,
+            )
         }
         StatusLine(state.statusRes, state.statusArg, state.statusKind)
 
@@ -447,25 +538,36 @@ fun DownloadScreen(
             expanded = showOptions,
             onToggle = { showOptions = !showOptions },
         ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                NumberField(
-                    value = state.threadImage,
-                    onValueChange = { state.threadImage = it },
-                    labelRes = R.string.label_thread_image,
-                    modifier = Modifier.weight(1f),
-                )
-                NumberField(
-                    value = state.threadPhoto,
-                    onValueChange = { state.threadPhoto = it },
-                    labelRes = R.string.label_thread_photo,
-                    modifier = Modifier.weight(1f),
-                )
-                NumberField(
-                    value = state.taskConcurrency,
-                    onValueChange = { state.taskConcurrency = it },
-                    labelRes = R.string.label_task_concurrency,
-                    modifier = Modifier.weight(1f),
-                )
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    NumberField(
+                        value = state.threadImage,
+                        onValueChange = { state.threadImage = it },
+                        labelRes = R.string.label_thread_image,
+                        modifier = Modifier.weight(1f),
+                    )
+                    NumberField(
+                        value = state.threadPhoto,
+                        onValueChange = { state.threadPhoto = it },
+                        labelRes = R.string.label_thread_photo,
+                        modifier = Modifier.weight(1f),
+                    )
+                    NumberField(
+                        value = state.taskConcurrency,
+                        onValueChange = { state.taskConcurrency = it },
+                        labelRes = R.string.label_task_concurrency,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                // 三个并发数按用户要求加「保存」按钮：按下才应用变动，且立即生效
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    TextButton(onClick = { saveOptions() }) {
+                        Text(stringResource(R.string.btn_save_options))
+                    }
+                }
             }
         }
 

@@ -35,12 +35,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
+import com.j2pmobile.android.CoverRequest
+import com.j2pmobile.android.NetConfig
 import com.j2pmobile.android.R
+import com.j2pmobile.android.Socks5hClient
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.net.HttpURLConnection
+import java.net.InetSocketAddress
+import java.net.Proxy
 import java.net.URL
 
 /** 封面取图的全局并发闸：可见封面与空闲预取共用，避免一次涌出几十个请求被 CDN 限流。 */
@@ -78,29 +83,51 @@ object CoverCache {
 }
 
 /**
- * 原生取封面（`HttpURLConnection`，UA 与桌面版一致）。
+ * 原生取封面：按 host 规则补请求头（`i.pximg.net` 需 Chrome UA + Referer），
+ * 启用应用内代理时按配置走 HTTP 代理（系统 `HttpURLConnection`）或 SOCKS5h
+ * （自写握手，域名交代理端解析）。
  *
  * 设计决定：封面**不在 Python 侧取**，Kotlin 原生取图 + 缓存，既省掉跨 JNI 传字节，
  * 也避免 Python 侧为几十张封面再开线程池。失败返回 null（封面只是点缀，不影响主流程）。
  */
 private fun fetchCoverBitmap(url: String): Bitmap? = try {
-    val connection = (URL(url).openConnection() as HttpURLConnection).apply {
-        connectTimeout = 15_000
-        readTimeout = 15_000
-        instanceFollowRedirects = true
-        setRequestProperty("User-Agent", "Mozilla/5.0")
+    val headers = CoverRequest.headers(url)
+    val current = NetConfig.proxy
+    val bytes = when {
+        current == null -> fetchThroughHttp(url, null, headers)
+        current.type == NetConfig.Type.HTTP -> fetchThroughHttp(
+            url,
+            Proxy(Proxy.Type.HTTP, InetSocketAddress(current.host, current.port)),
+            headers,
+        )
+        else -> Socks5hClient.fetch(url, current.host, current.port, headers)
     }
-    try {
+    if (bytes != null && bytes.isNotEmpty()) {
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+    } else {
+        null
+    }
+} catch (_: Throwable) {
+    null
+}
+
+private fun fetchThroughHttp(url: String, proxy: Proxy?, headers: Map<String, String>): ByteArray? {
+    val connection = (
+        if (proxy != null) URL(url).openConnection(proxy) else URL(url).openConnection()
+        ) as HttpURLConnection
+    connection.connectTimeout = 15_000
+    connection.readTimeout = 15_000
+    connection.instanceFollowRedirects = true
+    headers.forEach { (key, value) -> connection.setRequestProperty(key, value) }
+    return try {
         if (connection.responseCode == 200) {
-            connection.inputStream.use { BitmapFactory.decodeStream(it) }
+            connection.inputStream.use { it.readBytes() }
         } else {
             null
         }
     } finally {
         connection.disconnect()
     }
-} catch (_: Throwable) {
-    null
 }
 
 /**

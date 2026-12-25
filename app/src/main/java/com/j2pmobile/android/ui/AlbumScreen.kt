@@ -80,6 +80,8 @@ import com.j2pmobile.android.AlbumDetail
 import com.j2pmobile.android.ApiBridge
 import com.j2pmobile.android.ApiResult
 import com.j2pmobile.android.CommentItem
+import com.j2pmobile.android.DownloadJob
+import com.j2pmobile.android.DownloadMode
 import com.j2pmobile.android.FavoriteFolder
 import com.j2pmobile.android.LogBridge
 import com.j2pmobile.android.PreviewPageMeta
@@ -87,6 +89,7 @@ import com.j2pmobile.android.R
 import com.j2pmobile.android.ReaderSource
 import com.j2pmobile.android.TagFolder
 import com.j2pmobile.android.ui.components.CoverImage
+import com.j2pmobile.android.ui.components.DownloadChapterDialog
 import com.j2pmobile.android.ui.components.FavoriteFolderDialog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
@@ -138,80 +141,138 @@ private const val COMMENT_POST_TIMEOUT_MS = 90_000L
  * - 「浏览」走在线浏览（按需取页、逐页解密），打开期间按钮禁用并提示「正在打开浏览…」；
  * - 预览字节逐页取、缩略图按目标宽度降采样解码，放大时才解全尺寸，避免一次占几十 MB。
  */
-@OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
 fun AlbumScreen(
     albumId: String,
+    /** 内容源（缺省 jm；Pixiv 走独立详情页，禁漫保持原有逻辑不变）。 */
+    source: String = "jm",
     /** 页面级缓存（由外壳持有）：切走再回来时详情 / 预览缩略图 / 评论都不再重新联网。 */
     cache: PageCache,
     queue: QueueState,
     saveDownloadConf: suspend () -> Unit,
+    /** 下载页「合并所有章节」开关的当前值（单章节本子直接下载时用它决定模式）。 */
+    mergeMode: () -> Boolean,
     onAddToDownloadList: (String) -> Unit,
     /** 标签 / 作者 / 角色点击：跳「对应类型」的搜索（mode, keyword）。 */
+    onOpenTypedSearch: (String, String) -> Unit,
+    onOpenReader: (ReaderSource) -> Unit,
+    modifier: Modifier = Modifier,
+    /** Pixiv 详情标签点击：跳 Pixiv 标签搜索（tag, category）。 */
+    onPixivTag: (String, String) -> Unit = { _, _ -> },
+    /** Pixiv 详情点击相关推荐/作者作品：打开对应 Pixiv 作品详情。 */
+    onOpenRelatedAlbum: (String) -> Unit = {},
+    /** Pixiv 详情点作者头像/作者名/「查看个人简介」：进入画师主页（uid）。 */
+    onOpenArtist: (String) -> Unit = {},
+) {
+    if (source == "pixiv") {
+        PixivAlbumScreen(
+            albumId = albumId,
+            cache = cache,
+            queue = queue,
+            saveDownloadConf = saveDownloadConf,
+            mergeMode = mergeMode,
+            onOpenPixivTag = onPixivTag,
+            onOpenRelatedAlbum = onOpenRelatedAlbum,
+            onOpenArtist = onOpenArtist,
+            modifier = modifier,
+        )
+    } else {
+        JmAlbumScreen(
+            albumId = albumId,
+            source = source,
+            cache = cache,
+            queue = queue,
+            saveDownloadConf = saveDownloadConf,
+            mergeMode = mergeMode,
+            onAddToDownloadList = onAddToDownloadList,
+            onOpenTypedSearch = onOpenTypedSearch,
+            onOpenReader = onOpenReader,
+            modifier = modifier,
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
+@Composable
+private fun JmAlbumScreen(
+    albumId: String,
+    source: String = "jm",
+    cache: PageCache,
+    queue: QueueState,
+    saveDownloadConf: suspend () -> Unit,
+    mergeMode: () -> Boolean,
+    onAddToDownloadList: (String) -> Unit,
     onOpenTypedSearch: (String, String) -> Unit,
     onOpenReader: (ReaderSource) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    // 缓存键按来源隔离（同 id 异源不串内容）；禁漫保持原键名兼容
+    val cacheKey = if (source == "jm") albumId else "$source|$albumId"
 
     // 【关键】缓存命中时**在第一帧就用缓存初始化状态**，而不是「先空一帧、再由 LaunchedEffect
     // 异步填上」——后者切回详情页会闪一下「加载中 / 占位底框」，实测体验很差。
-    // 下面这些状态一律以 albumId 为键：换一本本子（同一处组合被复用）时整组重置，不会串数据。
-    val cachedDetail = remember(albumId) { cache.detail(albumId) }
-    val cachedPreview = remember(albumId) { cache.preview(albumId) }
-    val cachedComments = remember(albumId) { cache.comments(albumId) }
+    // 下面这些状态一律以 cacheKey 为键：换一本本子（或换来源）时整组重置，不会串数据。
+    val cachedDetail = remember(cacheKey) { cache.detail(cacheKey) }
+    val cachedPreview = remember(cacheKey) { cache.preview(cacheKey) }
+    val cachedComments = remember(cacheKey) { cache.comments(cacheKey) }
 
-    var loading by remember(albumId) { mutableStateOf(cachedDetail == null) }
-    var detail by remember(albumId) { mutableStateOf(cachedDetail) }
-    var loadError by remember(albumId) { mutableStateOf<String?>(null) }
-    var favorited by remember(albumId) { mutableStateOf(cachedDetail?.favorited ?: false) }
-    var liked by remember(albumId) { mutableStateOf(cachedDetail?.liked ?: false) }
-    var likesText by remember(albumId) { mutableStateOf(cachedDetail?.likes.orEmpty()) }
-    var likeLoading by remember(albumId) { mutableStateOf(false) }
-    var browseLoading by remember(albumId) { mutableStateOf(false) }
+    var loading by remember(cacheKey) { mutableStateOf(cachedDetail == null) }
+    var detail by remember(cacheKey) { mutableStateOf(cachedDetail) }
+    var loadError by remember(cacheKey) { mutableStateOf<String?>(null) }
+    var favorited by remember(cacheKey) { mutableStateOf(cachedDetail?.favorited ?: false) }
+    var liked by remember(cacheKey) { mutableStateOf(cachedDetail?.liked ?: false) }
+    var likesText by remember(cacheKey) { mutableStateOf(cachedDetail?.likes.orEmpty()) }
+    var likeLoading by remember(cacheKey) { mutableStateOf(false) }
+    var browseLoading by remember(cacheKey) { mutableStateOf(false) }
 
-    var metas by remember(albumId) { mutableStateOf(cachedPreview?.metas ?: emptyList()) }
-    var previewBytes by remember(albumId) { mutableStateOf(cachedPreview?.bytes ?: emptyList()) }
-    var previewThumbs by remember(albumId) { mutableStateOf(cachedPreview?.thumbs ?: emptyList()) }
-    var previewLoading by remember(albumId) { mutableStateOf(cachedPreview == null) }
-    var previewError by remember(albumId) { mutableStateOf<String?>(null) }
+    var metas by remember(cacheKey) { mutableStateOf(cachedPreview?.metas ?: emptyList()) }
+    var previewBytes by remember(cacheKey) { mutableStateOf(cachedPreview?.bytes ?: emptyList()) }
+    var previewThumbs by remember(cacheKey) { mutableStateOf(cachedPreview?.thumbs ?: emptyList()) }
+    var previewLoading by remember(cacheKey) { mutableStateOf(cachedPreview == null) }
+    var previewError by remember(cacheKey) { mutableStateOf<String?>(null) }
     /** 「预览前五页」开关：关掉时详情页不拉预览、也不显示预览条。 */
     var previewEnabled by remember { mutableStateOf(true) }
 
-    /** 放大查看的当前页索引；-1 表示未打开。 */
-    var zoomIndex by remember(albumId) { mutableStateOf(-1) }
+    /** 章节名是否还在后台获取中（选章弹窗据此显示「章节名获取中…」提示）。 */
+    var titlesLoading by remember(cacheKey) { mutableStateOf(false) }
 
-    var folderDialogOpen by remember(albumId) { mutableStateOf(false) }
-    var folders by remember(albumId) { mutableStateOf<List<FavoriteFolder>>(emptyList()) }
-    var foldersLoading by remember(albumId) { mutableStateOf(false) }
-    var foldersError by remember(albumId) { mutableStateOf<String?>(null) }
+    /** 放大查看的当前页索引；-1 表示未打开。 */
+    var zoomIndex by remember(cacheKey) { mutableStateOf(-1) }
+
+    var folderDialogOpen by remember(cacheKey) { mutableStateOf(false) }
+    /** 多章节本子的选章下载弹窗（合并下载 / 单独下载 / 取消）。 */
+    var chapterDownloadOpen by remember(cacheKey) { mutableStateOf(false) }
+    var folders by remember(cacheKey) { mutableStateOf<List<FavoriteFolder>>(emptyList()) }
+    var foldersLoading by remember(cacheKey) { mutableStateOf(false) }
+    var foldersError by remember(cacheKey) { mutableStateOf<String?>(null) }
 
     // ---- tag 收藏（长按标签弹出：与「本子收藏」同款选收藏夹 / 新建收藏夹交互）
-    var collectTag by remember(albumId) { mutableStateOf<String?>(null) }
-    var tagFolders by remember(albumId) { mutableStateOf<List<TagFolder>>(emptyList()) }
-    var tagFolderLoading by remember(albumId) { mutableStateOf(false) }
-    var tagFolderError by remember(albumId) { mutableStateOf<String?>(null) }
-    var tagFolderSel by remember(albumId) { mutableStateOf("") }
-    var newTagFolderName by remember(albumId) { mutableStateOf("") }
+    var collectTag by remember(cacheKey) { mutableStateOf<String?>(null) }
+    var tagFolders by remember(cacheKey) { mutableStateOf<List<TagFolder>>(emptyList()) }
+    var tagFolderLoading by remember(cacheKey) { mutableStateOf(false) }
+    var tagFolderError by remember(cacheKey) { mutableStateOf<String?>(null) }
+    var tagFolderSel by remember(cacheKey) { mutableStateOf("") }
+    var newTagFolderName by remember(cacheKey) { mutableStateOf("") }
 
     // ---- 网站评论
-    var comments by remember(albumId) { mutableStateOf(cachedComments?.items ?: emptyList()) }
-    var commentPage by remember(albumId) { mutableStateOf(cachedComments?.page ?: 1) }
-    var commentTotal by remember(albumId) { mutableStateOf(cachedComments?.total ?: 0) }
-    var commentCount by remember(albumId) {
+    var comments by remember(cacheKey) { mutableStateOf(cachedComments?.items ?: emptyList()) }
+    var commentPage by remember(cacheKey) { mutableStateOf(cachedComments?.page ?: 1) }
+    var commentTotal by remember(cacheKey) { mutableStateOf(cachedComments?.total ?: 0) }
+    var commentCount by remember(cacheKey) {
         mutableStateOf(
             cachedComments?.count?.takeIf { it > 0 } ?: cachedDetail?.commentCount ?: 0
         )
     }
-    var commentsLoading by remember(albumId) { mutableStateOf(false) }
-    var commentError by remember(albumId) { mutableStateOf<String?>(null) }
-    var commentInput by remember(albumId) { mutableStateOf("") }
-    var commentPosting by remember(albumId) { mutableStateOf(false) }
+    var commentsLoading by remember(cacheKey) { mutableStateOf(false) }
+    var commentError by remember(cacheKey) { mutableStateOf<String?>(null) }
+    var commentInput by remember(cacheKey) { mutableStateOf("") }
+    var commentPosting by remember(cacheKey) { mutableStateOf(false) }
 
-    var statusRes by remember(albumId) { mutableStateOf(R.string.status_ready) }
-    var statusArg by remember(albumId) { mutableStateOf<String?>(null) }
-    var statusKind by remember(albumId) { mutableStateOf(StatusKind.IDLE) }
+    var statusRes by remember(cacheKey) { mutableStateOf(R.string.status_ready) }
+    var statusArg by remember(cacheKey) { mutableStateOf<String?>(null) }
+    var statusKind by remember(cacheKey) { mutableStateOf(StatusKind.IDLE) }
 
     fun setStatus(res: Int, kind: StatusKind, arg: String? = null) {
         statusRes = res
@@ -232,7 +293,7 @@ fun AlbumScreen(
     fun syncDetailCache() {
         val current = detail ?: return
         cache.putDetail(
-            albumId,
+            cacheKey,
             current.copy(
                 favorited = favorited,
                 liked = liked,
@@ -242,24 +303,56 @@ fun AlbumScreen(
         )
     }
 
+    /**
+     * 后台补齐章节标题：并发取回真实章节名并合并进当前详情与缓存。
+     *
+     * 站点对本子的章节列表常常只给序号，「#N」这种占位没法让人挑章节；这里取回后
+     * 选章弹窗、详情页下载、阅读器下载都显示章节名。失败静默（照旧显示序号）。
+     */
+    fun fetchChapterTitles() {
+        if (source != "jm") return
+        val current = detail ?: return
+        if (current.chapterList.size <= 1) return
+        if (current.chapterList.none { it.title.isBlank() }) return
+        titlesLoading = true
+        scope.launch {
+            when (val result = ApiBridge.albumChapterTitles(albumId)) {
+                is ApiResult.Ok -> {
+                    if (result.value.isEmpty()) return@launch
+                    val merged = current.chapterList.map { chapter ->
+                        chapter.copy(title = chapter.title.ifBlank {
+                            result.value[chapter.photoId] ?: ""
+                        })
+                    }
+                    val updated = current.copy(chapterList = merged)
+                    detail = updated
+                    cache.putDetail(cacheKey, updated)
+                }
+
+                is ApiResult.Err -> Unit
+            }
+            titlesLoading = false
+        }
+    }
+
     // 详情 + 预览：进页面各取一次；缓存命中时**首帧已经铺好了**，这里不再联网
-    LaunchedEffect(albumId) {
+    LaunchedEffect(cacheKey) {
         // 一进详情页就记一条浏览历史（先只带 ID，标题 / 作者拿到后再补写一次）：
         // 取详情要联网，等它回来才记的话，用户会觉得「看了半天才计入」。
-        ApiBridge.historyAdd(albumId)
+        ApiBridge.historyAdd(albumId, source = source)
 
         if (cachedDetail != null) {
             // 命中缓存：状态已在首帧初始化，这里只补一条带标题的历史
-            ApiBridge.historyAdd(albumId, cachedDetail.title, cachedDetail.author)
+            ApiBridge.historyAdd(albumId, cachedDetail.title, cachedDetail.author, source)
         } else {
             loading = true
             loadError = null
-            when (val result = ApiBridge.albumDetail(albumId)) {
+            when (val result = ApiBridge.albumDetail(albumId, source)) {
                 is ApiResult.Ok -> {
                     applyDetail(result.value)
-                    cache.putDetail(albumId, result.value)
+                    cache.putDetail(cacheKey, result.value)
                     // 补全标题与作者（本地收藏文件；不按账号隔离）
-                    ApiBridge.historyAdd(albumId, result.value.title, result.value.author)
+                    ApiBridge.historyAdd(albumId, result.value.title, result.value.author, source)
                 }
 
                 is ApiResult.Err -> loadError = result.message
@@ -271,6 +364,12 @@ fun AlbumScreen(
         previewEnabled = ApiBridge.loadConfig()
             .optJSONObject("config")?.optJSONObject("app")
             ?.optBoolean("preview_pages", true) ?: true
+
+        // 章节标题：站点对本子的章节列表**常常只给序号**，只有逐章查一次章节详情才有
+        // 真正的章节名。这里进入详情页就后台**并发**取一次并补上（选章弹窗与下载因此
+        // 显示章节名而不是「#N」），取回后并入 PageCache，切走再回来不重复取。
+        scope.launch { fetchChapterTitles() }
+
         if (!previewEnabled) {
             previewLoading = false
             return@LaunchedEffect
@@ -282,12 +381,12 @@ fun AlbumScreen(
         metas = emptyList()
         previewBytes = emptyList()
         previewThumbs = emptyList()
-        when (val result = ApiBridge.albumPreview(albumId)) {
+        when (val result = ApiBridge.albumPreview(albumId, source)) {
             is ApiResult.Ok -> {
                 metas = result.value
                 // 逐页取字节：单页失败就当作整段预览失败（与桌面版一次取回再判断的语义一致）
                 for (index in result.value.indices) {
-                    when (val page = ApiBridge.albumPreviewPage(albumId, index)) {
+                    when (val page = ApiBridge.albumPreviewPage(albumId, index, source)) {
                         is ApiResult.Ok -> {
                             val thumb = withContext(Dispatchers.IO) {
                                 decodeSampled(page.value.data, THUMB_TARGET_PX)
@@ -306,7 +405,7 @@ fun AlbumScreen(
                     }
                 }
                 if (previewError == null && metas.isNotEmpty()) {
-                    cache.putPreview(albumId, AlbumPreview(metas, previewBytes, previewThumbs))
+                    cache.putPreview(cacheKey, AlbumPreview(metas, previewBytes, previewThumbs))
                 }
             }
 
@@ -322,9 +421,10 @@ fun AlbumScreen(
      * 必须拿到服务端最新的那一条，不能拿旧缓存糊弄）。
      */
     fun loadComments(page: Int, append: Boolean, force: Boolean = false) {
+        if (source != "jm") return
         if (commentsLoading) return
         if (!append && !force) {
-            val cached = cache.comments(albumId)
+            val cached = cache.comments(cacheKey)
             if (cached != null) {
                 comments = cached.items
                 commentPage = cached.page
@@ -345,7 +445,7 @@ fun AlbumScreen(
                     if (result.value.commentCount > 0) commentCount = result.value.commentCount
                     comments = if (append) comments + result.value.items else result.value.items
                     cache.putComments(
-                        albumId,
+                        cacheKey,
                         AlbumComments(comments, commentPage, commentTotal, commentCount),
                     )
                     syncDetailCache()
@@ -358,10 +458,11 @@ fun AlbumScreen(
     }
 
     // 评论与详情并行拉取：评论慢或失败都不影响详情展示
-    LaunchedEffect(albumId) { loadComments(1, append = false) }
+    LaunchedEffect(cacheKey) { loadComments(1, append = false) }
 
     /** 点赞 / 取消点赞：以服务端返回的最终状态为准。 */
     fun toggleLike() {
+        if (source != "jm") return
         if (likeLoading) return
         likeLoading = true
         scope.launch {
@@ -384,6 +485,7 @@ fun AlbumScreen(
 
     /** 长按标签：打开「收藏标签」弹窗并拉取本地收藏夹。 */
     fun openTagCollect(tag: String) {
+        if (source != "jm") return
         collectTag = tag
         newTagFolderName = ""
         tagFolderLoading = true
@@ -406,6 +508,7 @@ fun AlbumScreen(
 
     /** 发表评论：未登录或服务端拒绝时原样回传提示。 */
     fun postComment() {
+        if (source != "jm") return
         val content = commentInput.trim()
         if (content.isEmpty() || commentPosting) return
         commentPosting = true
@@ -449,6 +552,7 @@ fun AlbumScreen(
 
     /** 收藏夹弹窗：先打开（带加载态），再异步取列表。 */
     fun openFolderDialog() {
+        if (source != "jm") return
         folderDialogOpen = true
         foldersLoading = true
         foldersError = null
@@ -464,6 +568,7 @@ fun AlbumScreen(
 
     /** 收藏按钮：已收藏＝取消，未收藏＝选收藏夹加入。 */
     fun toggleFavorite() {
+        if (source != "jm") return
         if (!favorited) {
             openFolderDialog()
             return
@@ -494,7 +599,7 @@ fun AlbumScreen(
         browseLoading = true
         scope.launch {
             setStatus(R.string.status_browse_opening, StatusKind.IDLE)
-            when (val result = ApiBridge.readerOpenOnline(albumId)) {
+            when (val result = ApiBridge.readerOpenOnline(albumId, source)) {
                 is ApiResult.Ok -> onOpenReader(result.value)
                 is ApiResult.Err -> setStatus(
                     R.string.browse_open_failed, StatusKind.ERR, result.message
@@ -504,11 +609,54 @@ fun AlbumScreen(
         }
     }
 
-    /** 直接下载：先落盘下载选项，再入队。 */
+    /** 重新拉一次本子详情（章节列表还没就绪时用），失败只记错误不弹窗。 */
+    fun reloadDetail() {
+        scope.launch {
+            when (val result = ApiBridge.albumDetail(albumId, source)) {
+                is ApiResult.Ok -> {
+                    applyDetail(result.value)
+                    cache.putDetail(cacheKey, result.value)
+                    scope.launch { fetchChapterTitles() }
+                }
+
+                is ApiResult.Err -> setStatus(
+                    R.string.status_error_hint, StatusKind.ERR, result.message
+                )
+            }
+        }
+    }
+
+    /**
+     * 直接下载：单章节本子直接入队；多章节本子一定先让用户选章节与下载方式。
+     *
+     * 【为什么用「接口给的章节总数」而不是「已加载出来的条目数」】章节列表可能还没加载完
+     * （标题都还是空的、条目数暂时是 0 或 1）。若按条目数判断，一个多章节本子会被误当成
+     * 「单章节本子」→ 走下面不带选集的兜底路径 → 整本被按章节一条条单独下载
+     * （用户实测反馈的现象）。这里改成用 `detail.chapters` 判断；列表还没就绪时先补加载，
+     * 绝不猜。
+     */
     fun downloadNow() {
+        val info = detail
+        val chapters = info?.chapterList.orEmpty()
+        val total = maxOf(info?.chapters ?: 0, chapters.size)
+        if (total > 1) {
+            if (chapters.size <= 1) {
+                // 列表还没就绪：提示并重新拉一次详情，等它回来再点
+                setStatus(R.string.status_chapters_not_ready, StatusKind.IDLE)
+                reloadDetail()
+                return
+            }
+            chapterDownloadOpen = true
+            return
+        }
+        // 单章节本子：把「唯一那一章」的 ID 显式带上，避免空选集被理解成「整本都下」
+        val ids = chapters.map { it.photoId }.filter { it.isNotEmpty() }
+        val mode = if (mergeMode()) DownloadMode.MERGE else DownloadMode.SEPARATE
         scope.launch {
             saveDownloadConf()
-            when (val result = ApiBridge.queueEnqueue(listOf(albumId))) {
+            when (val result = ApiBridge.queueEnqueue(
+                listOf(DownloadJob(albumId, mode, ids, source))
+            )) {
                 is ApiResult.Ok -> {
                     if (result.value.added.isNotEmpty()) {
                         setStatus(
@@ -518,7 +666,47 @@ fun AlbumScreen(
                     } else {
                         setStatus(
                             R.string.status_task_duplicated, StatusKind.ERR,
-                            result.value.duplicated.joinToString(", "),
+                            result.value.duplicated.distinct().joinToString(", "),
+                        )
+                    }
+                    queue.refresh()
+                }
+
+                is ApiResult.Err -> setStatus(
+                    R.string.status_error_hint, StatusKind.ERR, result.message
+                )
+            }
+        }
+    }
+
+    /**
+     * 选章下载：弹窗里按下「合并下载 / 单独下载」即按所选章节与方式入队。
+     *
+     * 这两颗按钮只对**本次下载**生效，与下载页的「合并所有章节」开关无关。
+     */
+    fun enqueueChapters(mode: String, photoIds: List<String>) {
+        chapterDownloadOpen = false
+        // 第二道防线：选集为空时**绝不入队**（空选集在队列里意味着「整本都下」，
+        // 一旦模式判断出岔子就会变成「整本按章节各一条」）。让用户先勾选。
+        if (photoIds.isEmpty()) {
+            setStatus(R.string.status_pick_chapters_first, StatusKind.ERR)
+            return
+        }
+        scope.launch {
+            saveDownloadConf()
+            when (val result = ApiBridge.queueEnqueue(
+                listOf(DownloadJob(albumId, mode, photoIds, source))
+            )) {
+                is ApiResult.Ok -> {
+                    if (result.value.added.isNotEmpty()) {
+                        setStatus(
+                            R.string.status_task_enqueued, StatusKind.OK,
+                            result.value.added.size.toString(),
+                        )
+                    } else {
+                        setStatus(
+                            R.string.status_task_duplicated, StatusKind.ERR,
+                            result.value.duplicated.distinct().joinToString(", "),
                         )
                     }
                     queue.refresh()
@@ -602,60 +790,68 @@ fun AlbumScreen(
                     Text(stringResource(R.string.btn_download_now), maxLines = 1)
                 }
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (source == "jm") {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            // 多章节本子：先弹选章窗（两种方式都按所选章节入队）；
+                            // 单章节本子：与原来一样，把 ID 追加到下载页的输入框
+                            if (detail?.chapterList.orEmpty().size > 1) {
+                                chapterDownloadOpen = true
+                            } else {
+                                onAddToDownloadList(albumId)
+                                setStatus(R.string.status_added_queue, StatusKind.OK, albumId)
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_playlist_add),
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(stringResource(R.string.btn_add_to_queue), maxLines = 1)
+                    }
+                    Button(
+                        onClick = { toggleFavorite() },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(
+                            painter = painterResource(
+                                if (favorited) R.drawable.ic_star else R.drawable.ic_star_border
+                            ),
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(stringResource(R.string.btn_favorite), maxLines = 1)
+                    }
+                }
+                // 点赞：与本子收藏是两回事，单独一行，图标随状态切换
                 OutlinedButton(
-                    onClick = {
-                        onAddToDownloadList(albumId)
-                        setStatus(R.string.status_added_queue, StatusKind.OK, albumId)
-                    },
-                    modifier = Modifier.weight(1f),
+                    onClick = { toggleLike() },
+                    enabled = !likeLoading,
+                    modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Icon(
-                        painter = painterResource(R.drawable.ic_playlist_add),
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Spacer(Modifier.width(4.dp))
-                    Text(stringResource(R.string.btn_add_to_queue), maxLines = 1)
-                }
-                Button(
-                    onClick = { toggleFavorite() },
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Icon(
-                        painter = painterResource(
-                            if (favorited) R.drawable.ic_star else R.drawable.ic_star_border
-                        ),
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Spacer(Modifier.width(4.dp))
-                    Text(stringResource(R.string.btn_favorite), maxLines = 1)
-                }
-            }
-            // 点赞：与本子收藏是两回事，单独一行，图标随状态切换
-            OutlinedButton(
-                onClick = { toggleLike() },
-                enabled = !likeLoading,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                if (likeLoading) {
-                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                } else {
-                    Icon(
-                        painter = painterResource(
-                            if (liked) R.drawable.ic_favorite else R.drawable.ic_favorite_border
-                        ),
-                        contentDescription = null,
-                        tint = if (liked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(16.dp),
+                    if (likeLoading) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    } else {
+                        Icon(
+                            painter = painterResource(
+                                if (liked) R.drawable.ic_favorite else R.drawable.ic_favorite_border
+                            ),
+                            contentDescription = null,
+                            tint = if (liked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = stringResource(if (liked) R.string.btn_liked else R.string.btn_like),
+                        maxLines = 1,
                     )
                 }
-                Spacer(Modifier.width(6.dp))
-                Text(
-                    text = stringResource(if (liked) R.string.btn_liked else R.string.btn_like),
-                    maxLines = 1,
-                )
             }
             // 在线浏览独占一行：这是详情页最常用的动作，按钮做大一点
             OutlinedButton(
@@ -676,11 +872,13 @@ fun AlbumScreen(
                 Text(stringResource(R.string.btn_browse), maxLines = 1)
             }
             // 标签能力说明：圆角方框看着可点，这里把「点一下搜索、长按收藏」讲清楚
-            Text(
-                text = stringResource(R.string.album_tag_hint),
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            if (source == "jm") {
+                Text(
+                    text = stringResource(R.string.album_tag_hint),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
 
             // ---------------- 预览前几页 ----------------
             if (previewEnabled) {
@@ -693,21 +891,23 @@ fun AlbumScreen(
                 )
             }
 
-            // ---------------- 网站评论 ----------------
-            HorizontalDivider()
-            CommentSection(
-                comments = comments,
-                total = commentTotal,
-                loadedPage = commentPage,
-                count = commentCount,
-                loading = commentsLoading,
-                error = commentError,
-                input = commentInput,
-                posting = commentPosting,
-                onInputChange = { commentInput = it },
-                onPost = { postComment() },
-                onLoadMore = { loadComments(commentPage + 1, append = true) },
-            )
+            // ---------------- 网站评论（仅禁漫；Pixiv 评论/收藏等详情页改为 Task 2.12 按能力接入） ----------------
+            if (source == "jm") {
+                HorizontalDivider()
+                CommentSection(
+                    comments = comments,
+                    total = commentTotal,
+                    loadedPage = commentPage,
+                    count = commentCount,
+                    loading = commentsLoading,
+                    error = commentError,
+                    input = commentInput,
+                    posting = commentPosting,
+                    onInputChange = { commentInput = it },
+                    onPost = { postComment() },
+                    onLoadMore = { loadComments(commentPage + 1, append = true) },
+                )
+            }
 
             StatusLine(statusRes, statusArg, statusKind)
         }
@@ -752,6 +952,22 @@ fun AlbumScreen(
                 }
             },
             onDismiss = { folderDialogOpen = false },
+        )
+    }
+
+    // ---------------- 选章下载弹窗（多章节本子：合并下载 / 单独下载 / 取消） ----------------
+    if (chapterDownloadOpen) {
+        val chapterList = detail?.chapterList.orEmpty()
+        DownloadChapterDialog(
+            chapters = chapterList,
+            loading = loading,
+            error = loadError,
+            // 详情页：默认不勾选任何章节，弹窗聚焦在第一章
+            focusPhotoId = chapterList.firstOrNull()?.photoId.orEmpty(),
+            titlesPending = titlesLoading,
+            onMerge = { enqueueChapters(DownloadMode.MERGE, it) },
+            onSeparate = { enqueueChapters(DownloadMode.SEPARATE, it) },
+            onCancel = { chapterDownloadOpen = false },
         )
     }
 

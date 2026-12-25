@@ -22,19 +22,70 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
-/** 探索结果里的一本本子（封面只带 URL，字节由 Kotlin 原生取）。 */
+/** 作品媒体类型取值（与 `core/providers/base.py` 的 KIND_* 一致）。 */
+object MediaKind {
+    const val ILLUST = "illust"
+    const val MANGA = "manga"
+    const val NOVEL = "novel"
+
+    val all = listOf(ILLUST, MANGA, NOVEL)
+}
+
+/** Pixiv `illustType` 取值：0 单图 / 1 多图 / 2 动图（-1 未指定）。 */
+object IllustType {
+    const val UNKNOWN = -1
+    const val SINGLE = 0
+    const val MULTI = 1
+    const val UGOIRA = 2
+}
+
+/** 探索/搜索/榜单结果里的一件作品（封面只带 URL，字节由 Kotlin 原生取）。 */
 data class AlbumItem(
     val id: String,
     val name: String,
     val author: String,
     val coverUrl: String,
+    /** 内容源：缺省 `jm`，兼容旧接口（禁漫输出不带 source 字段）。 */
+    val source: String = "jm",
+    /** 媒体类型：illust / manga / novel（禁漫缺省 manga）。 */
+    val kind: String = MediaKind.MANGA,
+    val authorId: String = "",
+    val illustType: Int? = null,
+    val isAnimated: Boolean = false,
+    val r18: Boolean = false,
+    val pageCount: Int = 0,
+    val bookmarkCount: Int = 0,
+    val textCount: Int = 0,
+    val wordCount: Int = 0,
+    val readingTime: Int = 0,
+    val tags: List<String> = emptyList(),
+    val rank: Int? = null,
+    val seriesTitle: String = "",
 )
 
-/** 探索页的一页结果。 */
+/** 探索 / 搜索 / 榜单的一页结果（含非禁漫的分页与截断元信息）。 */
 data class ExplorePageData(
     val items: List<AlbumItem>,
     val total: Int,
     val uiPage: Int,
+    val source: String = "jm",
+    /** 分类搜索时回传的分类（Pixiv：artworks / manga / novels）。 */
+    val category: String = "",
+    /** 结果是否被源侧上限截断（如 Pixiv 搜索最多 600 条）。 */
+    val capped: Boolean = false,
+    val accessibleTotal: Int? = null,
+    val lastPage: Int = 0,
+    val maxPages: Int? = null,
+    val hasMore: Boolean = true,
+    /** 榜单页附加信息（Pixiv 榜单回传；禁漫为空）。 */
+    val content: String = "",
+    val mode: String = "",
+    val date: String = "",
+    val prevDate: String = "",
+    val nextDate: String = "",
+    val dateRangeText: String = "",
+    val rankTotal: Int = 0,
+    val title: String = "",
 )
 
 /** 下载页「搜索 ID」的结果（封面同样只带 URL）。 */
@@ -46,6 +97,15 @@ data class AlbumSearchData(
     val tags: String,
     val url: String,
     val coverUrl: String,
+    val source: String = "jm",
+    val kind: String = MediaKind.MANGA,
+    val mediaType: String = "images",
+    val illustType: Int? = null,
+    val isAnimated: Boolean = false,
+    val isR18: Boolean = false,
+    val readingTime: Int = 0,
+    val textCount: Int = 0,
+    val downloadable: Boolean = true,
 )
 
 /** 任务状态取值，与 `core/task_queue.py` 的常量一一对应。 */
@@ -55,13 +115,16 @@ object TaskStatus {
     const val PAUSED = "paused"
     const val DONE = "done"
     const val FAILED = "failed"
+
+    /** 下载成功但**合并 PDF 失败**：等用户选「重试」（只重跑合并）或「跳过」（保留分章产物）。 */
+    const val MERGE_FAILED = "merge_failed"
     const val CANCELED = "canceled"
 
     /** 筛选菜单里的「全部」，与 `task_queue.FILTER_ALL` 一致。 */
     const val FILTER_ALL = "all"
 
     /** 筛选菜单顺序；界面筛选与状态名都用它。 */
-    val filterable = listOf(WAITING, RUNNING, PAUSED, DONE, FAILED, CANCELED)
+    val filterable = listOf(WAITING, RUNNING, PAUSED, DONE, FAILED, MERGE_FAILED, CANCELED)
 
     val sortKeys = listOf("added", "id", "name", "progress")
 
@@ -80,17 +143,40 @@ data class TaskItem(
     val seq: Int,
     val albumId: String,
     val name: String,
+    /** 单独下载时为该任务负责的章节（如「第2话」）；合并（整本）任务为空串。 */
+    val chapter: String,
+    /** "separate"（单章一条任务）或 "merge"（整本一条任务）。 */
+    val mode: String,
     val status: String,
     val pagesDone: Int,
     val pagesTotal: Int,
     val progress: Float?,
     val byteRate: Double,
+    /** 已下载字节数：总页数未知时界面用它显示「已下载 X MB」而不是干等着。 */
+    val bytesDone: Long,
     val eta: Double?,
     val error: String,
     val pdfCount: Int,
     val inflight: Boolean,
     val outputDir: String,
+    val source: String = "jm",
 )
+
+/** 一次下载任务描述（由界面交给 Python 展开成队列任务）。 */
+data class DownloadJob(
+    val albumId: String,
+    /** "separate"（按章节各建一条任务）或 "merge"（整本只建一条任务）。 */
+    val mode: String,
+    /** 选中的章节 ID；空表示整本都下。 */
+    val photoIds: List<String> = emptyList(),
+    val source: String = "jm",
+)
+
+/** 下载模式取值（与 `core/task_queue.py` 的 MODE_* 一致）。 */
+object DownloadMode {
+    const val SEPARATE = "separate"
+    const val MERGE = "merge"
+}
 
 /** 各状态计数（含总数）。 */
 data class QueueStats(
@@ -118,11 +204,16 @@ data class EnqueueResult(
     val duplicated: List<String>,
 )
 
-/** 队列控制结果：`applied` 为单条操作是否生效，`removed` 为清空已完成移除的条数。 */
+/** 队列控制结果：`applied` 为单条操作是否生效，`removed` 为清空已完成移除的条数，
+ * `count` 为「取消全部」实际取消的条数。 */
 data class QueueControlResult(
     val applied: Boolean,
     val removed: Int,
+    val count: Int,
 )
+
+/** 批量队列操作的结果：实际生效的条数。 */
+data class QueueBatchResult(val count: Int)
 
 /** 本子详情（封面只带 URL，字节由 Kotlin 原生取）。 */
 data class AlbumDetail(
@@ -144,10 +235,36 @@ data class AlbumDetail(
     val commentCount: Int,
     val pages: Int,
     val chapters: Int,
+    /** 章节列表（多章节本子的选章弹窗用它；单章节本子只有一项）。 */
+    val chapterList: List<ChapterOption>,
     val favorited: Boolean,
     val coverUrl: String,
     val url: String,
+    val source: String = "jm",
+    val kind: String = MediaKind.MANGA,
+    val mediaType: String = "images",
+    val authorId: String = "",
+    val authorUrl: String = "",
+    val description: String = "",
+    val tagsDetail: List<TagRef> = emptyList(),
+    val bookmarks: Int = 0,
+    val likesCount: Int = 0,
+    val viewsCount: Int = 0,
+    val illustType: Int? = null,
+    val isAnimated: Boolean = false,
+    val isR18: Boolean = false,
+    val createdAt: String = "",
+    val readingTime: Int = 0,
+    val textCount: Int = 0,
+    val wordCount: Int = 0,
+    val isLoginOnly: Boolean = false,
+    val seriesNav: Map<String, Any> = emptyMap(),
+    val capabilities: Map<String, Boolean> = emptyMap(),
+    val urls: Map<String, Any> = emptyMap(),
 )
+
+/** 一章（选章下载用）：本子内的序号（1 起）、章节 ID、标题。 */
+data class ChapterOption(val index: Int, val photoId: String, val title: String)
 
 /** 一页预览图的尺寸（字节按需另取）。 */
 data class PreviewPageMeta(val width: Int, val height: Int)
@@ -212,7 +329,12 @@ data class FavoritePageData(
 data class TagFolder(val id: String, val name: String, val isDefault: Boolean)
 
 /** 一条本地 tag 收藏。 */
-data class TagItem(val name: String, val folderId: String, val folderName: String)
+data class TagItem(
+    val name: String,
+    val folderId: String,
+    val folderName: String,
+    val source: String = "jm",
+)
 
 /** tag 收藏完整页一页：条目 + 全部收藏夹 + 总数。 */
 data class TagPageData(
@@ -266,7 +388,14 @@ data class LibraryEntry(
     val name: String,
     val pdf: String,
     val folder: String,
+    /** 是否为多章节本子的**总文件夹**（内部还有各章产物，双击 / 浏览会进入它）。 */
+    val isBundle: Boolean,
+    /** 总文件夹内部是否含 PDF（「仅 PDF」筛选时也让它出现）。 */
+    val hasPdf: Boolean,
+    /** 总文件夹内部是否含子文件夹 / 图片（「仅文件夹」筛选用）。 */
+    val hasFolder: Boolean,
     val size: Long,
+    val source: String = "jm",
 )
 
 /** 资源管理器一次列表结果。 */
@@ -303,10 +432,24 @@ data class ReaderSource(
     val chapters: Int,
     val width: Int,
     val height: Int,
+    val source: String = "jm",
+    /** 文档类型（在线作品：images / text 等；本地 PDF / 图片文件夹可能为空）。 */
+    val kind: String = "",
+    val mediaType: String = "images",
+    val illustType: Int? = null,
+    val isAnimated: Boolean = false,
 )
 
-/** 一章（在线本子的章节挑选用）：标题 + 起始全局页号（0 起）+ 页数。 */
-data class ChapterItem(val title: String, val start: Int, val pages: Int)
+/** 一章（在线本子的章节挑选用）：标题 + 起始全局页号（0 起）+ 页数 + 章节 ID 与序号。 */
+data class ChapterItem(
+    val title: String,
+    val start: Int,
+    val pages: Int,
+    /** 章节 ID（阅读器内「下载本子」选章时用）。 */
+    val photoId: String = "",
+    /** 本子内的序号（1 起）。 */
+    val index: Int = 0,
+)
 
 /** 一条书签：页码（0 起）、备注、创建与更新时间（秒级时间戳）。 */
 data class BookmarkItem(
@@ -338,13 +481,336 @@ data class PdfMeta(
     val tags: String,
     val pages: String,
     val chapter: String,
+    val source: String = "jm",
 )
 
-/** Python 调用的结果封装：失败时只带一条可读错误，不让 JSON / 异常穿到 UI。 */
+/**
+ * Python 调用的结果封装：失败时只带一条可读错误，不让 JSON / 异常穿到 UI。
+ *
+ * [Err.code] 取自 Python `_fail` 的统一错误分类（auth_required / challenge_required /
+ * rate_limited / not_found / network / unsupported），[Err.retryAfter] 为 429 建议等待秒数，
+ * [Err.source] 为发起调用时的内容源（Python `_fail` 不携带来源，由调用方补上）。
+ */
 sealed interface ApiResult<out T> {
     data class Ok<T>(val value: T) : ApiResult<T>
-    data class Err(val message: String) : ApiResult<Nothing>
+    data class Err(
+        val message: String,
+        val code: String = "",
+        val source: String = "",
+        val retryAfter: Int? = null,
+    ) : ApiResult<Nothing>
 }
+
+/** 标签（原文 + 译名）；Pixiv 标签详情用。 */
+data class TagRef(val name: String, val translated: String = "")
+
+/** 内容源搜索能力（`bridge.providers_state()` 的 search 段）。 */
+data class ProviderSearchCaps(
+    val modes: List<String> = emptyList(),
+    val sorts: List<String> = emptyList(),
+    val times: List<String> = emptyList(),
+    val dateRange: Boolean = false,
+    val pageSize: Int = 0,
+    val maxPages: Int? = null,
+)
+
+/** 内容源榜单能力（`bridge.providers_state()` 的 ranking 段）。 */
+data class ProviderRankingCaps(val kinds: List<String> = emptyList())
+
+/** 一个内容源的能力声明（界面据此渲染源切换与控件显隐）。 */
+data class ProviderState(
+    val id: String,
+    val name: String,
+    val enabled: Boolean = true,
+    val loginMode: String = "",
+    val search: ProviderSearchCaps = ProviderSearchCaps(),
+    val ranking: ProviderRankingCaps = ProviderRankingCaps(),
+    val multiChapter: Boolean = false,
+    val preview: Boolean = false,
+    val artistPage: Boolean = false,
+    val mediaKinds: List<String> = emptyList(),
+    val favorite: Boolean = false,
+    val like: Boolean = false,
+    val comments: Boolean = false,
+    val checkin: Boolean = false,
+    val ugoira: String = "none",
+    val requiresAuthFor: List<String> = emptyList(),
+    val imageHeaders: Map<String, String> = emptyMap(),
+    val domains: Boolean = false,
+    val downloadModes: List<String> = emptyList(),
+)
+
+/** 代理连通性测试结果（`bridge.proxy_test()` 的 result 段）。 */
+data class ProxyTestResult(
+    val ok: Boolean,
+    val type: String = "",
+    val host: String = "",
+    val port: Int = 0,
+    val message: String = "",
+)
+
+/** 画师 / 用户主页资料。 */
+data class UserProfile(
+    val source: String = "pixiv",
+    val id: String,
+    val name: String,
+    val account: String = "",
+    val avatarUrl: String = "",
+    val backgroundUrl: String = "",
+    val comment: String = "",
+    val commentHtml: String = "",
+    val webpage: String = "",
+    val following: Int = 0,
+    val followers: Int? = null,
+    val works: Int = 0,
+    val premium: Boolean = false,
+    val followed: Boolean = false,
+    val imageBig: String = "",
+    val social: Map<String, Any> = emptyMap(),
+    val mypixivCount: Int = 0,
+    val followedBack: Boolean = false,
+    val official: Boolean = false,
+    val region: Map<String, Any> = emptyMap(),
+    val gender: String = "",
+    val birthDay: String = "",
+    val job: String = "",
+    val extra: Map<String, Any> = emptyMap(),
+)
+
+/** 作品列表块（带总数）。 */
+data class WorkBlock(val items: List<AlbumItem> = emptyList(), val total: Int = 0)
+
+/** 搜索联想的标签分组（`{tag, ids}`）。 */
+data class SuggestTagGroup(val tag: String, val ids: List<String> = emptyList())
+
+data class SuggestTagGroups(
+    val illust: List<SuggestTagGroup> = emptyList(),
+    val novel: List<SuggestTagGroup> = emptyList(),
+)
+
+data class PixivSuggestData(
+    val popularTags: SuggestTagGroups = SuggestTagGroups(),
+    val recommendTags: SuggestTagGroups = SuggestTagGroups(),
+    val recommendByTags: SuggestTagGroups = SuggestTagGroups(),
+    val recommendedIds: List<String> = emptyList(),
+    val recommendedItems: List<AlbumItem> = emptyList(),
+    val favoriteTags: List<String> = emptyList(),
+    val tagTranslation: Map<String, Any> = emptyMap(),
+    val thumbnails: List<AlbumItem> = emptyList(),
+)
+
+data class PixivSearchTopData(
+    val illust: WorkBlock = WorkBlock(),
+    val manga: WorkBlock = WorkBlock(),
+    val novel: WorkBlock = WorkBlock(),
+    val popularRecent: List<AlbumItem> = emptyList(),
+    val popularPermanent: List<AlbumItem> = emptyList(),
+    val relatedTags: List<String> = emptyList(),
+    val tagTranslation: Map<String, Any> = emptyMap(),
+)
+
+data class Pixipedia(
+    val abstract: String = "",
+    val image: String = "",
+    val id: String = "",
+    val yomigana: String = "",
+    val parentTag: String = "",
+    val siblingsTags: List<String> = emptyList(),
+    val childrenTags: List<String> = emptyList(),
+    val tag: String = "",
+)
+
+data class TagBreadcrumbs(
+    val successor: List<TagRef> = emptyList(),
+    val current: List<TagRef> = emptyList(),
+)
+
+data class PixivSearchTagsData(
+    val tag: String = "",
+    val word: String = "",
+    val pixpedia: Pixipedia? = null,
+    val breadcrumbs: TagBreadcrumbs = TagBreadcrumbs(),
+    val favoriteTags: List<String> = emptyList(),
+    val tagTranslation: Map<String, Any> = emptyMap(),
+)
+
+data class PixivHomeIllustData(
+    val rankingDate: String = "",
+    val rankingDateRangeText: String = "",
+    val ranking: List<AlbumItem> = emptyList(),
+    val rankingTotal: Int = 0,
+    val recommend: List<AlbumItem> = emptyList(),
+    val popularTags: List<String> = emptyList(),
+    val recommendTags: List<String> = emptyList(),
+)
+
+data class HomeTagGroup(
+    val tag: String,
+    val ids: List<String> = emptyList(),
+    val items: List<AlbumItem> = emptyList(),
+)
+
+data class GenreTag(
+    val primary: String = "",
+    val secondary: String = "",
+    val word: String = "",
+    val categoryClass: String = "",
+)
+
+data class EditorRecommend(
+    val work: AlbumItem? = null,
+    val illustId: String = "",
+    val comment: String = "",
+)
+
+data class PixivHomeMangaData(
+    val rankingDate: String = "",
+    val ranking: List<AlbumItem> = emptyList(),
+    val tags: List<HomeTagGroup> = emptyList(),
+    val genreTags: List<GenreTag> = emptyList(),
+    val editorRecommend: List<EditorRecommend> = emptyList(),
+    val recommend: List<AlbumItem> = emptyList(),
+    val follow: List<AlbumItem> = emptyList(),
+    val mypixiv: List<AlbumItem> = emptyList(),
+)
+
+data class NovelTagCount(val tag: String, val translatedName: String = "", val novelCount: Int = 0)
+
+data class NovelEditorRecommend(
+    val work: AlbumItem? = null,
+    val novelId: String = "",
+    val comment: String = "",
+)
+
+data class PixivHomeNovelData(
+    val rankingDate: String = "",
+    val ranking: List<AlbumItem> = emptyList(),
+    val recommendIds: List<String> = emptyList(),
+    val recommend: List<AlbumItem> = emptyList(),
+    val newNovels: List<AlbumItem> = emptyList(),
+    val tagList: List<NovelTagCount> = emptyList(),
+    val editorRecommend: List<NovelEditorRecommend> = emptyList(),
+    val genderRanking: Map<String, Any> = emptyMap(),
+    val popularSeriesIds: List<String> = emptyList(),
+    val tags: List<HomeTagGroup> = emptyList(),
+    val dateRangeStart: String = "",
+    val dateRangeEnd: String = "",
+)
+
+data class ArtistWorksPageData(
+    val items: List<AlbumItem> = emptyList(),
+    val total: Int = 0,
+    val offset: Int = 0,
+    val limit: Int = 48,
+    val hasMore: Boolean = false,
+    val tag: String = "",
+    val category: String = "illustmanga",
+    val source: String = "pixiv",
+)
+
+data class PixivArtistTag(
+    val tag: String,
+    val translated: String = "",
+    val yomigana: String = "",
+    val count: Int = 0,
+)
+
+data class PixivArtistLatestData(
+    val illusts: List<AlbumItem> = emptyList(),
+    val novels: List<AlbumItem> = emptyList(),
+)
+
+data class PixivArtistProfileTopData(
+    val illusts: List<AlbumItem> = emptyList(),
+    val manga: List<AlbumItem> = emptyList(),
+    val novels: List<AlbumItem> = emptyList(),
+)
+
+data class PixivArtistAllIdsData(
+    val illustIds: List<String> = emptyList(),
+    val mangaIds: List<String> = emptyList(),
+    val novelIds: List<String> = emptyList(),
+    val bookmarkPublic: Int = 0,
+    val bookmarkPrivate: Int = 0,
+)
+
+data class PixivRecommendData(
+    val kind: String = "",
+    val items: List<AlbumItem> = emptyList(),
+    val nextIds: List<String> = emptyList(),
+    val details: Map<String, Any> = emptyMap(),
+    val source: String = "pixiv",
+)
+
+data class NovelTextBlock(
+    val type: String = "",
+    val text: String = "",
+    val id: String = "",
+    val source: String = "",
+    val illustId: String = "",
+    val url: String = "",
+)
+
+data class NovelDetailData(
+    val source: String = "pixiv",
+    val id: String,
+    val title: String,
+    val author: String,
+    val authorId: String = "",
+    val authorUrl: String = "",
+    val url: String = "",
+    val content: String = "",
+    val blocks: List<NovelTextBlock> = emptyList(),
+    val embeddedImages: Map<String, Any> = emptyMap(),
+    val wordCount: Int = 0,
+    val characterCount: Int = 0,
+    val textCount: Int = 0,
+    val readingTime: Int = 0,
+    val pages: Int = 0,
+    val coverUrl: String = "",
+    val description: String = "",
+    val tags: List<String> = emptyList(),
+    val tagsDetail: List<TagRef> = emptyList(),
+    val isR18: Boolean = false,
+    val isLoginOnly: Boolean = false,
+    val createdAt: String = "",
+    val kind: String = MediaKind.NOVEL,
+    val mediaType: String = "text",
+    val extra: Map<String, Any> = emptyMap(),
+)
+
+/** 阅读会话的来源/媒体信息（动图状态机判定用）。 */
+data class ReaderSourceInfo(
+    val source: String = "jm",
+    val mediaType: String = "images",
+    val kind: String = "images",
+    val illustType: Int? = null,
+    val isAnimated: Boolean = false,
+)
+
+/** 动图（ugoira）元信息：首次打开会解压帧缓存。 */
+data class UgoiraFrameMeta(val file: String = "", val delay: Int = 0)
+
+data class UgoiraMetaData(
+    val id: String,
+    val title: String = "",
+    val mimeType: String = "image/jpeg",
+    val width: Int = 0,
+    val height: Int = 0,
+    val frames: List<UgoiraFrameMeta> = emptyList(),
+    val frameCount: Int = 0,
+    val source: String = "pixiv",
+)
+
+/** 动图某一帧（已解码字节 + 该帧延迟毫秒）。用普通类而非 data class（ByteArray equals 为引用比较）。 */
+class UgoiraFrameData(
+    val index: Int,
+    val file: String,
+    val delay: Int,
+    val mimeType: String,
+    val frameCount: Int,
+    val data: ByteArray,
+)
 
 /**
  * UI ↔ Python 的数据入口（第 4 步）。
@@ -356,7 +822,9 @@ object ApiBridge {
 
     /** 读配置；失败时返回空对象（调用方按默认值处理）。 */
     suspend fun loadConfig(): JSONObject = withContext(Dispatchers.IO) {
-        PythonBridge.call("load_config")
+        val result = PythonBridge.call("load_config")
+        if (result.optBoolean("ok")) NetConfig.refreshFromResponse(result)
+        result
     }
 
     /**
@@ -378,14 +846,16 @@ object ApiBridge {
     suspend fun hotfixResVersion(): ApiResult<Int> = withContext(Dispatchers.IO) {
         val result = PythonBridge.call("hotfix_res_version")
         if (!result.optBoolean("ok")) {
-            return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+            return@withContext result.toErr()
         }
         ApiResult.Ok(result.optInt("res_version", 1))
     }
 
     /** 把局部配置深度合并进 conf.yml。 */
     suspend fun updateConfig(patch: JSONObject): JSONObject = withContext(Dispatchers.IO) {
-        PythonBridge.call("update_config", patch.toString())
+        val result = PythonBridge.call("update_config", patch.toString())
+        if (result.optBoolean("ok")) NetConfig.refreshFromResponse(result)
+        result
     }
 
     /**
@@ -397,7 +867,7 @@ object ApiBridge {
     suspend fun exportConfigText(): ApiResult<String> = withContext(Dispatchers.IO) {
         val result = PythonBridge.call("export_config_text")
         if (!result.optBoolean("ok")) {
-            return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+            return@withContext result.toErr()
         }
         ApiResult.Ok(result.optString("text"))
     }
@@ -406,8 +876,9 @@ object ApiBridge {
     suspend fun importConfigText(text: String): ApiResult<Unit> = withContext(Dispatchers.IO) {
         val result = PythonBridge.call("import_config_text", text)
         if (!result.optBoolean("ok")) {
-            return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+            return@withContext result.toErr()
         }
+        NetConfig.refreshFromResponse(result)
         ApiResult.Ok(Unit)
     }
 
@@ -415,7 +886,7 @@ object ApiBridge {
     suspend fun clearCache(): ApiResult<Unit> = withContext(Dispatchers.IO) {
         val result = PythonBridge.call("clear_cache")
         if (!result.optBoolean("ok")) {
-            return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+            return@withContext result.toErr()
         }
         ApiResult.Ok(Unit)
     }
@@ -424,17 +895,20 @@ object ApiBridge {
     suspend fun autoCheckin(): ApiResult<Boolean> = withContext(Dispatchers.IO) {
         val result = PythonBridge.call("auto_checkin")
         if (!result.optBoolean("ok")) {
-            return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+            return@withContext result.toErr()
         }
         ApiResult.Ok(result.optBoolean("signed"))
     }
 
     /**
-     * 探索页检索：按「库页 80 条 / 界面页 20 条」取一页。
+     * 探索页检索：按「源每页条数 / 界面每页 18 条」取一页。
      *
-     * @param mode   搜索方式 all / work / author / tag / actor
-     * @param sort   排序 latest / views / pictures / likes
-     * @param time   时间筛选 today / week / month / all
+     * @param mode      搜索方式（禁漫 all / work / author / tag / actor；Pixiv all / tag / title / tag_full）
+     * @param sort      排序（禁漫 latest / views / pictures / likes；Pixiv latest / popular）
+     * @param time      时间筛选（today / week / month / all）
+     * @param source    内容源，缺省 `jm`
+     * @param dateStart 日期范围起（Pixiv，可选，YYYY-MM-DD）
+     * @param dateEnd   日期范围止（Pixiv，可选，YYYY-MM-DD）
      */
     suspend fun exploreSearch(
         mode: String,
@@ -442,77 +916,74 @@ object ApiBridge {
         uiPage: Int,
         sort: String,
         time: String,
+        source: String = "jm",
+        dateStart: String = "",
+        dateEnd: String = "",
     ): ApiResult<ExplorePageData> = withContext(Dispatchers.IO) {
-        val result = PythonBridge.call("explore_search", mode, keyword, uiPage, sort, time)
-        if (!result.optBoolean("ok")) {
-            return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
-        }
-        val array: JSONArray? = result.optJSONArray("items")
-        ApiResult.Ok(
-            ExplorePageData(
-                items = array.toAlbumItems(),
-                total = result.optInt("total"),
-                uiPage = result.optInt("ui_page", uiPage),
-            )
+        val result = PythonBridge.call(
+            "explore_search", mode, keyword, uiPage, sort, time, source, dateStart, dateEnd
         )
+        if (!result.optBoolean("ok")) {
+            return@withContext result.toErr(source)
+        }
+        ApiResult.Ok(result.toExplorePageData(uiPage, source))
     }
 
     /** 下载页「搜索 ID」：按 ID 取本子详情（名称 / 页数 / 章节数 / 标签 / 链接 / 封面 URL）。 */
-    suspend fun albumSearch(albumId: String): ApiResult<AlbumSearchData> = withContext(Dispatchers.IO) {
-        val result = PythonBridge.call("album_search", albumId)
+    suspend fun albumSearch(
+        albumId: String,
+        source: String = "jm",
+    ): ApiResult<AlbumSearchData> = withContext(Dispatchers.IO) {
+        val result = PythonBridge.call("album_search", albumId, source)
         if (!result.optBoolean("ok")) {
-            return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+            return@withContext result.toErr(source)
         }
-        ApiResult.Ok(
-            AlbumSearchData(
-                id = result.optString("id"),
-                name = result.optString("name"),
-                pages = result.optInt("pages"),
-                chapters = result.optInt("chapters"),
-                tags = result.optString("tags"),
-                url = result.optString("url"),
-                coverUrl = result.optString("cover_url"),
-            )
-        )
+        ApiResult.Ok(result.toAlbumSearchData(source))
     }
 
     /** 本子详情（详情页）：标题 / 作者 / 标签 / 点赞 / 观看 / 页数 / 章节数 / 收藏状态 / 链接。 */
-    suspend fun albumDetail(albumId: String): ApiResult<AlbumDetail> = withContext(Dispatchers.IO) {
-        val result = PythonBridge.call("album_detail", albumId)
+    suspend fun albumDetail(
+        albumId: String,
+        source: String = "jm",
+    ): ApiResult<AlbumDetail> = withContext(Dispatchers.IO) {
+        val result = PythonBridge.call("album_detail", albumId, source)
         if (!result.optBoolean("ok")) {
-            return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+            return@withContext result.toErr(source)
         }
-        ApiResult.Ok(
-            AlbumDetail(
-                id = result.optString("id"),
-                title = result.optString("title"),
-                author = result.optString("author"),
-                tags = result.optString("tags"),
-                tagList = result.optJSONArray("tag_list").toStringList(),
-                authorList = result.optJSONArray("author_list").toStringList(),
-                actorList = result.optJSONArray("actor_list").toStringList(),
-                likes = result.optString("likes"),
-                views = result.optString("views"),
-                liked = result.optBoolean("liked"),
-                commentCount = result.optInt("comment_count"),
-                pages = result.optInt("pages"),
-                chapters = result.optInt("chapters"),
-                favorited = result.optBoolean("favorited"),
-                coverUrl = result.optString("cover_url"),
-                url = result.optString("url"),
-            )
-        )
+        ApiResult.Ok(result.toAlbumDetailData(source))
     }
+
+    /**
+     * 并发取本子各章的**真实标题**（`{章节ID: 标题}`）。
+     *
+     * 站点对本子的章节列表常常只给序号（真正的章节名要逐章查一次章节详情才有），
+     * 详情页因此先显示「#序号」。进入详情页时后台调一次，把标题补上并缓存 ——
+     * 之后选章弹窗与下载时都能显示章节名，不再是光秃秃的序号。
+     */
+    suspend fun albumChapterTitles(albumId: String): ApiResult<Map<String, String>> =
+        withContext(Dispatchers.IO) {
+            val result = PythonBridge.call("album_chapter_titles", albumId)
+            if (!result.optBoolean("ok")) {
+                return@withContext result.toErr()
+            }
+            val json = result.optJSONObject("titles") ?: return@withContext ApiResult.Ok(emptyMap())
+            val out = HashMap<String, String>(json.length())
+            json.keys().forEach { key -> out[key] = json.optString(key) }
+            ApiResult.Ok(out)
+        }
 
     /**
      * 取本子第一话的前几页预览：先拿每页尺寸（字节已缓存在 Python 内存里），
      * 再用 [albumPreviewPage] 逐页取字节，避免一次调用传几 MB。
      */
-    suspend fun albumPreview(albumId: String): ApiResult<List<PreviewPageMeta>> =
+    suspend fun albumPreview(
+        albumId: String,
+        source: String = "jm",
+    ): ApiResult<List<PreviewPageMeta>> =
         withContext(Dispatchers.IO) {
-            val result = PythonBridge.call("album_preview", albumId)
+            val result = PythonBridge.call("album_preview", albumId, source)
             if (!result.optBoolean("ok")) {
-                return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+                return@withContext result.toErr(source)
             }
             val array: JSONArray? = result.optJSONArray("pages")
             val pages = ArrayList<PreviewPageMeta>(array?.length() ?: 0)
@@ -531,11 +1002,15 @@ object ApiBridge {
         }
 
     /** 取第 index 页预览图的字节（Python 侧回传 base64，这里解成 JPEG 字节）。 */
-    suspend fun albumPreviewPage(albumId: String, index: Int): ApiResult<PreviewImage> =
+    suspend fun albumPreviewPage(
+        albumId: String,
+        index: Int,
+        source: String = "jm",
+    ): ApiResult<PreviewImage> =
         withContext(Dispatchers.IO) {
-            val result = PythonBridge.call("album_preview_page", albumId, index)
+            val result = PythonBridge.call("album_preview_page", albumId, index, source)
             if (!result.optBoolean("ok")) {
-                return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+                return@withContext result.toErr(source)
             }
             val data = try {
                 Base64.decode(result.optString("data"), Base64.DEFAULT)
@@ -555,7 +1030,7 @@ object ApiBridge {
     suspend fun favoriteFolders(): ApiResult<List<FavoriteFolder>> = withContext(Dispatchers.IO) {
         val result = PythonBridge.call("favorite_folders")
         if (!result.optBoolean("ok")) {
-            return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+            return@withContext result.toErr()
         }
         val array: JSONArray? = result.optJSONArray("folders")
         val folders = ArrayList<FavoriteFolder>(array?.length() ?: 0)
@@ -573,7 +1048,7 @@ object ApiBridge {
         withContext(Dispatchers.IO) {
             val result = PythonBridge.call("favorite_add", albumId, folderId)
             if (!result.optBoolean("ok")) {
-                return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+                return@withContext result.toErr()
             }
             ApiResult.Ok(Unit)
         }
@@ -582,7 +1057,7 @@ object ApiBridge {
     suspend fun favoriteRemove(albumId: String): ApiResult<Unit> = withContext(Dispatchers.IO) {
         val result = PythonBridge.call("favorite_remove", albumId)
         if (!result.optBoolean("ok")) {
-            return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+            return@withContext result.toErr()
         }
         ApiResult.Ok(Unit)
     }
@@ -600,7 +1075,7 @@ object ApiBridge {
     ): ApiResult<QueueSnapshot> = withContext(Dispatchers.IO) {
         val result = PythonBridge.call("queue_snapshot", keyword, status, sortKey, desc)
         if (!result.optBoolean("ok")) {
-            return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+            return@withContext result.toErr()
         }
         val array: JSONArray? = result.optJSONArray("tasks")
         val tasks = ArrayList<TaskItem>(array?.length() ?: 0)
@@ -613,16 +1088,20 @@ object ApiBridge {
                         seq = row.optInt("seq"),
                         albumId = row.optString("album_id"),
                         name = row.optString("name"),
+                        chapter = row.optString("chapter"),
+                        mode = row.optString("mode", DownloadMode.SEPARATE),
                         status = row.optString("status", TaskStatus.WAITING),
                         pagesDone = row.optInt("pages_done"),
                         pagesTotal = row.optInt("pages_total"),
                         progress = if (row.isNull("progress")) null else row.optDouble("progress").toFloat(),
                         byteRate = row.optDouble("byte_rate", 0.0),
+                        bytesDone = row.optLong("bytes_done", 0L),
                         eta = if (row.isNull("eta")) null else row.optDouble("eta"),
                         error = row.optString("error"),
                         pdfCount = row.optInt("pdf_count"),
                         inflight = row.optBoolean("inflight"),
                         outputDir = row.optString("output_dir"),
+                        source = row.optString("source").ifEmpty { "jm" },
                     )
                 )
             }
@@ -647,20 +1126,37 @@ object ApiBridge {
         )
     }
 
-    /** 把一批本子 ID 加入下载队列。 */
-    suspend fun queueEnqueue(ids: List<String>): ApiResult<EnqueueResult> = withContext(Dispatchers.IO) {
-        val payload = JSONArray().apply { ids.forEach { put(it) } }
-        val result = PythonBridge.call("queue_enqueue", payload.toString())
-        if (!result.optBoolean("ok")) {
-            return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
-        }
-        ApiResult.Ok(
-            EnqueueResult(
-                added = result.optJSONArray("added").toStringList(),
-                duplicated = result.optJSONArray("duplicated").toStringList(),
+    /**
+     * 把一批下载任务加入队列。
+     *
+     * [DownloadJob.mode] 为 `"separate"` 时按章节各建一条任务（[DownloadJob.photoIds] 空表示
+     * 整本都下）；为 `"merge"` 时整本只建一条任务。是否生成 PDF 由 Python 侧按入队时的
+     * `conf.yml` 快照决定（界面在入队前已把下载页的开关落盘）。
+     */
+    suspend fun queueEnqueue(jobs: List<DownloadJob>): ApiResult<EnqueueResult> =
+        withContext(Dispatchers.IO) {
+            val payload = JSONArray().apply {
+                jobs.forEach { job ->
+                    put(
+                        JSONObject()
+                            .put("album_id", job.albumId)
+                            .put("source", job.source)
+                            .put("mode", job.mode)
+                            .put("photo_ids", JSONArray().apply { job.photoIds.forEach { put(it) } })
+                    )
+                }
+            }
+            val result = PythonBridge.call("queue_enqueue", payload.toString())
+            if (!result.optBoolean("ok")) {
+                return@withContext result.toErr()
+            }
+            ApiResult.Ok(
+                EnqueueResult(
+                    added = result.optJSONArray("added").toStringList(),
+                    duplicated = result.optJSONArray("duplicated").toStringList(),
+                )
             )
-        )
-    }
+        }
 
     /**
      * 队列操作。
@@ -672,21 +1168,38 @@ object ApiBridge {
         withContext(Dispatchers.IO) {
             val result = PythonBridge.call("queue_control", action, taskId)
             if (!result.optBoolean("ok")) {
-                return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+                return@withContext result.toErr()
             }
             ApiResult.Ok(
                 QueueControlResult(
                     applied = result.optBoolean("applied"),
                     removed = result.optInt("removed"),
+                    count = result.optInt("count"),
                 )
             )
+        }
+
+    /**
+     * 批量队列操作（任务中心的多选）。
+     *
+     * @param action pause / resume / cancel
+     * @param ids    多选的任务 id 列表
+     */
+    suspend fun queueBatch(action: String, ids: List<String>): ApiResult<QueueBatchResult> =
+        withContext(Dispatchers.IO) {
+            val payload = JSONArray().apply { ids.forEach { put(it) } }
+            val result = PythonBridge.call("queue_batch", action, payload.toString())
+            if (!result.optBoolean("ok")) {
+                return@withContext result.toErr()
+            }
+            ApiResult.Ok(QueueBatchResult(count = result.optInt("count")))
         }
 
     /** 用系统默认方式打开文件 / 文件夹。 */
     suspend fun openPath(path: String): ApiResult<Unit> = withContext(Dispatchers.IO) {
         val result = PythonBridge.call("open_path", path)
         if (!result.optBoolean("ok")) {
-            return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+            return@withContext result.toErr()
         }
         ApiResult.Ok(Unit)
     }
@@ -694,9 +1207,10 @@ object ApiBridge {
     // ---------------------------------------------------------------- 资源管理器
 
     /**
-     * 扫描下载目录并按「搜索方式 + 关键词 + 排序」返回条目。
+     * 扫描下载目录（或其中的子目录）并按「搜索方式 + 关键词 + 排序」返回条目。
      *
-     * 需要 PDF 元数据时（按作者 / 标签 / 本子 ID / 全部搜索，或按页数排序）Python 会在
+     * [subdir] 用于「进入总文件夹」后查看里面的章节产物（只接受下载目录内部的路径）。
+     * 需要元数据时（按作者 / 标签 / 本子 ID / 全部搜索，或按页数排序）Python 会在
      * 同一次调用里读完，所以这里可能稍慢，界面应显示「正在读取元数据…」。
      */
     suspend fun libraryList(
@@ -704,10 +1218,11 @@ object ApiBridge {
         mode: String,
         sortKey: String,
         desc: Boolean,
+        subdir: String = "",
     ): ApiResult<LibraryListData> = withContext(Dispatchers.IO) {
-        val result = PythonBridge.call("library_list", keyword, mode, sortKey, desc)
+        val result = PythonBridge.call("library_list", keyword, mode, sortKey, desc, subdir)
         if (!result.optBoolean("ok")) {
-            return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+            return@withContext result.toErr()
         }
         val entries = ArrayList<LibraryEntry>()
         val array = result.optJSONArray("entries")
@@ -719,7 +1234,11 @@ object ApiBridge {
                         name = row.optString("name"),
                         pdf = row.optString("pdf"),
                         folder = row.optString("folder"),
+                        isBundle = row.optBoolean("bundle"),
+                        hasPdf = row.optBoolean("has_pdf"),
+                        hasFolder = row.optBoolean("has_folder"),
                         size = row.optLong("size"),
+                        source = row.optString("source").ifEmpty { "jm" },
                     )
                 )
             }
@@ -739,7 +1258,7 @@ object ApiBridge {
     suspend fun libraryPdfMeta(pdfPath: String): ApiResult<PdfMeta?> = withContext(Dispatchers.IO) {
         val result = PythonBridge.call("library_pdf_meta", pdfPath)
         if (!result.optBoolean("ok")) {
-            return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+            return@withContext result.toErr()
         }
         if (result.isNull("meta")) return@withContext ApiResult.Ok(null)
         val meta = result.optJSONObject("meta")
@@ -752,16 +1271,17 @@ object ApiBridge {
                 tags = meta.optString("tags"),
                 pages = meta.optString("pages"),
                 chapter = meta.optString("chapter"),
+                source = meta.optString("source").ifEmpty { "jm" },
             )
         )
     }
 
-    /** 把选中的文件 / 文件夹移入回收站；返回实际处理的数量。 */
+    /** 把选中的文件 / 文件夹**直接删除**（v2.6.2 起没有回收站）；返回实际处理的数量。 */
     suspend fun libraryDelete(paths: List<String>): ApiResult<Int> = withContext(Dispatchers.IO) {
         val payload = JSONArray().apply { paths.forEach { put(it) } }
         val result = PythonBridge.call("library_delete", payload.toString())
         if (!result.optBoolean("ok")) {
-            return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+            return@withContext result.toErr()
         }
         ApiResult.Ok(result.optInt("count"))
     }
@@ -774,7 +1294,7 @@ object ApiBridge {
         withContext(Dispatchers.IO) {
             val result = PythonBridge.call("import_pdf", tempPath, displayName)
             if (!result.optBoolean("ok")) {
-                return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+                return@withContext result.toErr()
             }
             ApiResult.Ok(
                 ImportedPdf(
@@ -796,18 +1316,21 @@ object ApiBridge {
         withContext(Dispatchers.IO) {
             val result = PythonBridge.call("reader_open_local", path)
             if (!result.optBoolean("ok")) {
-                return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+                return@withContext result.toErr()
             }
             if (result.optBoolean("empty_folder")) return@withContext ApiResult.Ok(null)
             ApiResult.Ok(result.toReaderSource())
         }
 
-    /** 打开在线本子的浏览会话（详情要联网取，可能稍慢）。 */
-    suspend fun readerOpenOnline(albumId: String): ApiResult<ReaderSource> =
+    /** 打开在线作品的浏览会话（详情要联网取，可能稍慢）。`source` 缺省 `jm`。 */
+    suspend fun readerOpenOnline(
+        albumId: String,
+        source: String = "jm",
+    ): ApiResult<ReaderSource> =
         withContext(Dispatchers.IO) {
-            val result = PythonBridge.call("reader_open_online", albumId)
+            val result = PythonBridge.call("reader_open_online", albumId, source)
             if (!result.optBoolean("ok")) {
-                return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+                return@withContext result.toErr(source)
             }
             ApiResult.Ok(result.toReaderSource())
         }
@@ -817,7 +1340,7 @@ object ApiBridge {
         withContext(Dispatchers.IO) {
             val result = PythonBridge.call("reader_page", handle, index)
             if (!result.optBoolean("ok")) {
-                return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+                return@withContext result.toErr()
             }
             val data = try {
                 Base64.decode(result.optString("data"), Base64.DEFAULT)
@@ -836,11 +1359,31 @@ object ApiBridge {
 
     /** 结束浏览会话（离开阅读器时调用，释放 Python 侧的缓存与句柄）。 */
     suspend fun readerClose(handle: String): ApiResult<Unit> = withContext(Dispatchers.IO) {
+        readerChaptersCache.remove(handle)
         val result = PythonBridge.call("reader_close", handle)
         if (!result.optBoolean("ok")) {
-            return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+            return@withContext result.toErr()
         }
         ApiResult.Ok(Unit)
+    }
+
+    /**
+     * 章节列表缓存（按阅读会话句柄）。
+     *
+     * 在线本子的章节列表要逐章联网取一次页数（较慢），而「下载本子」与底栏「章节」两个
+     * 弹窗都要它。打开阅读器后先预热一次、结果缓存下来，两个弹窗就都能立刻出内容，
+     * 不会各自再等一次联网。会话结束时（[readerClose]）清掉，避免句柄泄漏。
+     */
+    private val readerChaptersCache = HashMap<String, List<ChapterItem>>()
+
+    /**
+     * 预热章节列表（打开阅读器时后台调一次）。
+     *
+     * 纯背景动作：失败静默（用户真打开弹窗时再报错），也不阻塞阅读。
+     */
+    suspend fun readerChaptersPrefetch(handle: String) {
+        if (handle.isEmpty()) return
+        readerChapters(handle)
     }
 
     // ---- 加载源（禁漫 API 域名节点）----
@@ -849,7 +1392,7 @@ object ApiBridge {
     suspend fun sourceState(): ApiResult<SourceState> = withContext(Dispatchers.IO) {
         val result = PythonBridge.call("source_state")
         if (!result.optBoolean("ok")) {
-            return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+            return@withContext result.toErr()
         }
         ApiResult.Ok(result.toSourceState())
     }
@@ -858,7 +1401,7 @@ object ApiBridge {
     suspend fun sourceRefresh(): ApiResult<SourceState> = withContext(Dispatchers.IO) {
         val result = PythonBridge.call("source_refresh")
         if (!result.optBoolean("ok")) {
-            return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+            return@withContext result.toErr()
         }
         ApiResult.Ok(result.toSourceState())
     }
@@ -867,7 +1410,7 @@ object ApiBridge {
     suspend fun sourceSelect(index: Int): ApiResult<SourceState> = withContext(Dispatchers.IO) {
         val result = PythonBridge.call("source_select", index)
         if (!result.optBoolean("ok")) {
-            return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+            return@withContext result.toErr()
         }
         ApiResult.Ok(result.toSourceState())
     }
@@ -876,7 +1419,7 @@ object ApiBridge {
     suspend fun readerMeta(handle: String): ApiResult<PdfMeta?> = withContext(Dispatchers.IO) {
         val result = PythonBridge.call("reader_meta", handle)
         if (!result.optBoolean("ok")) {
-            return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+            return@withContext result.toErr()
         }
         val meta = result.optJSONObject("meta")
             ?: return@withContext ApiResult.Ok(null)
@@ -888,16 +1431,21 @@ object ApiBridge {
                 tags = meta.optString("tags"),
                 pages = meta.optString("pages"),
                 chapter = meta.optString("chapter"),
+                source = meta.optString("source").ifEmpty { "jm" },
             )
         )
     }
 
-    /** 章节列表（在线多章本子；本地单章文件回空列表）。首次调用要联网逐章取页数。 */
+    /**
+     * 章节列表（在线多章本子；本地单章文件回空列表）。首次调用要联网逐章取页数，
+     * 结果按会话句柄缓存，弹窗第二次打开（或已预热过）时直接命中。
+     */
     suspend fun readerChapters(handle: String): ApiResult<List<ChapterItem>> =
         withContext(Dispatchers.IO) {
+            readerChaptersCache[handle]?.let { return@withContext ApiResult.Ok(it) }
             val result = PythonBridge.call("reader_chapters", handle)
             if (!result.optBoolean("ok")) {
-                return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+                return@withContext result.toErr()
             }
             val array = result.optJSONArray("chapters")
             val items = ArrayList<ChapterItem>(array?.length() ?: 0)
@@ -909,10 +1457,13 @@ object ApiBridge {
                             title = row.optString("title"),
                             start = row.optInt("start"),
                             pages = row.optInt("pages"),
+                            photoId = row.optString("photo_id"),
+                            index = row.optInt("index"),
                         )
                     )
                 }
             }
+            if (handle.isNotEmpty()) readerChaptersCache[handle] = items
             ApiResult.Ok(items)
         }
 
@@ -923,7 +1474,7 @@ object ApiBridge {
         withContext(Dispatchers.IO) {
             val result = PythonBridge.call("bookmark_load", handle)
             if (!result.optBoolean("ok")) {
-                return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+                return@withContext result.toErr()
             }
             ApiResult.Ok(result.optJSONArray("items").toBookmarks())
         }
@@ -933,7 +1484,7 @@ object ApiBridge {
         withContext(Dispatchers.IO) {
             val result = PythonBridge.call("bookmark_add", handle, page.toString(), note)
             if (!result.optBoolean("ok")) {
-                return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+                return@withContext result.toErr()
             }
             ApiResult.Ok(Unit)
         }
@@ -943,7 +1494,7 @@ object ApiBridge {
         withContext(Dispatchers.IO) {
             val result = PythonBridge.call("bookmark_update", handle, id, note)
             if (!result.optBoolean("ok")) {
-                return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+                return@withContext result.toErr()
             }
             ApiResult.Ok(Unit)
         }
@@ -953,7 +1504,7 @@ object ApiBridge {
         withContext(Dispatchers.IO) {
             val result = PythonBridge.call("bookmark_delete", handle, id)
             if (!result.optBoolean("ok")) {
-                return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+                return@withContext result.toErr()
             }
             ApiResult.Ok(Unit)
         }
@@ -964,7 +1515,7 @@ object ApiBridge {
     suspend fun accountState(): ApiResult<AccountStateData> = withContext(Dispatchers.IO) {
         val result = PythonBridge.call("account_state")
         if (!result.optBoolean("ok")) {
-            return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+            return@withContext result.toErr()
         }
         ApiResult.Ok(
             AccountStateData(
@@ -980,7 +1531,7 @@ object ApiBridge {
         withContext(Dispatchers.IO) {
             val result = PythonBridge.call("account_login", username, password)
             if (!result.optBoolean("ok")) {
-                return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+                return@withContext result.toErr()
             }
             ApiResult.Ok(
                 result.optJSONObject("profile")?.toAccountProfile() ?: AccountProfile(
@@ -995,7 +1546,7 @@ object ApiBridge {
     suspend fun accountSwitch(username: String): ApiResult<AccountProfile> = withContext(Dispatchers.IO) {
         val result = PythonBridge.call("account_switch", username)
         if (!result.optBoolean("ok")) {
-            return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+            return@withContext result.toErr()
         }
         ApiResult.Ok(
             result.optJSONObject("profile")?.toAccountProfile() ?: AccountProfile(
@@ -1011,7 +1562,7 @@ object ApiBridge {
         withContext(Dispatchers.IO) {
             val result = PythonBridge.call("account_remove", username)
             if (!result.optBoolean("ok")) {
-                return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+                return@withContext result.toErr()
             }
             ApiResult.Ok(
                 AccountRemoveResult(
@@ -1025,7 +1576,7 @@ object ApiBridge {
     suspend fun accountLogout(): ApiResult<Unit> = withContext(Dispatchers.IO) {
         val result = PythonBridge.call("account_logout")
         if (!result.optBoolean("ok")) {
-            return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+            return@withContext result.toErr()
         }
         ApiResult.Ok(Unit)
     }
@@ -1034,7 +1585,7 @@ object ApiBridge {
     suspend fun accountClearAll(): ApiResult<Unit> = withContext(Dispatchers.IO) {
         val result = PythonBridge.call("account_clear_all")
         if (!result.optBoolean("ok")) {
-            return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+            return@withContext result.toErr()
         }
         ApiResult.Ok(Unit)
     }
@@ -1043,7 +1594,7 @@ object ApiBridge {
     suspend fun accountRefreshProfile(): ApiResult<AccountProfile> = withContext(Dispatchers.IO) {
         val result = PythonBridge.call("account_refresh_profile")
         if (!result.optBoolean("ok")) {
-            return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+            return@withContext result.toErr()
         }
         ApiResult.Ok(
             result.optJSONObject("profile")?.toAccountProfile() ?: AccountProfile(
@@ -1058,7 +1609,7 @@ object ApiBridge {
     suspend fun accountCheckin(): ApiResult<CheckinResult> = withContext(Dispatchers.IO) {
         val result = PythonBridge.call("account_checkin")
         if (!result.optBoolean("ok")) {
-            return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+            return@withContext result.toErr()
         }
         val data = result.optJSONObject("result")
         ApiResult.Ok(
@@ -1081,7 +1632,7 @@ object ApiBridge {
         withContext(Dispatchers.IO) {
             val result = PythonBridge.call("favorite_preview", limit)
             if (!result.optBoolean("ok")) {
-                return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+                return@withContext result.toErr()
             }
             ApiResult.Ok(result.optJSONArray("items").toAlbumItems())
         }
@@ -1091,7 +1642,7 @@ object ApiBridge {
         withContext(Dispatchers.IO) {
             val result = PythonBridge.call("favorite_page", page, folderId)
             if (!result.optBoolean("ok")) {
-                return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+                return@withContext result.toErr()
             }
             val folders = ArrayList<FavoriteFolder>()
             val folderArray = result.optJSONArray("folders")
@@ -1114,20 +1665,27 @@ object ApiBridge {
 
     // ---------------------------------------------------------------- 榜单
 
-    /** 日 / 周 / 月榜一页（`kind` = day / week / month），与检索同构。 */
-    suspend fun ranking(kind: String, uiPage: Int): ApiResult<ExplorePageData> =
+    /**
+     * 榜单一页，与检索同构。
+     *
+     * @param kind    day / week / month（Pixiv 另支持 rookie / original）
+     * @param source  内容源，缺省 `jm`
+     * @param content 榜单类别（Pixiv：illust / manga / novel；禁漫忽略）
+     * @param date    往期日期（Pixiv，可选，YYYYMMDD）
+     */
+    suspend fun ranking(
+        kind: String,
+        uiPage: Int,
+        source: String = "jm",
+        content: String = "illust",
+        date: String = "",
+    ): ApiResult<ExplorePageData> =
         withContext(Dispatchers.IO) {
-            val result = PythonBridge.call("ranking", kind, uiPage)
+            val result = PythonBridge.call("ranking", kind, uiPage, source, content, date)
             if (!result.optBoolean("ok")) {
-                return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+                return@withContext result.toErr(source)
             }
-            ApiResult.Ok(
-                ExplorePageData(
-                    items = result.optJSONArray("items").toAlbumItems(),
-                    total = result.optInt("total"),
-                    uiPage = result.optInt("ui_page", uiPage),
-                )
-            )
+            ApiResult.Ok(result.toExplorePageData(uiPage, source))
         }
 
     // ------------------------------------------------------- 点赞 / 评论
@@ -1136,7 +1694,7 @@ object ApiBridge {
     suspend fun albumLike(albumId: String): ApiResult<LikeResult> = withContext(Dispatchers.IO) {
         val result = PythonBridge.call("album_like", albumId)
         if (!result.optBoolean("ok")) {
-            return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+            return@withContext result.toErr()
         }
         ApiResult.Ok(
             LikeResult(
@@ -1153,7 +1711,7 @@ object ApiBridge {
         withContext(Dispatchers.IO) {
             val result = PythonBridge.call("album_comments", albumId, page)
             if (!result.optBoolean("ok")) {
-                return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+                return@withContext result.toErr()
             }
             ApiResult.Ok(
                 CommentPageData(
@@ -1173,7 +1731,7 @@ object ApiBridge {
     ): ApiResult<PostCommentResult> = withContext(Dispatchers.IO) {
         val result = PythonBridge.call("album_comment_post", albumId, content, spoiler)
         if (!result.optBoolean("ok")) {
-            return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+            return@withContext result.toErr()
         }
         ApiResult.Ok(
             PostCommentResult(
@@ -1192,7 +1750,7 @@ object ApiBridge {
     suspend fun commentWarmup(): ApiResult<Boolean> = withContext(Dispatchers.IO) {
         val result = PythonBridge.call("comment_warmup")
         if (!result.optBoolean("ok")) {
-            return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+            return@withContext result.toErr()
         }
         ApiResult.Ok(result.optBoolean("warmed"))
     }
@@ -1203,7 +1761,7 @@ object ApiBridge {
     suspend fun tagFolders(): ApiResult<List<TagFolder>> = withContext(Dispatchers.IO) {
         val result = PythonBridge.call("tag_folders")
         if (!result.optBoolean("ok")) {
-            return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+            return@withContext result.toErr()
         }
         ApiResult.Ok(result.optJSONArray("folders").toTagFolders())
     }
@@ -1212,7 +1770,7 @@ object ApiBridge {
     suspend fun tagFolderCreate(name: String): ApiResult<TagFolder> = withContext(Dispatchers.IO) {
         val result = PythonBridge.call("tag_folder_create", name)
         if (!result.optBoolean("ok")) {
-            return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+            return@withContext result.toErr()
         }
         ApiResult.Ok(result.optJSONObject("folder").toTagFolder())
     }
@@ -1221,34 +1779,43 @@ object ApiBridge {
     suspend fun tagPreview(limit: Int = 0): ApiResult<List<TagItem>> = withContext(Dispatchers.IO) {
         val result = PythonBridge.call("tag_preview", limit)
         if (!result.optBoolean("ok")) {
-            return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+            return@withContext result.toErr()
         }
         ApiResult.Ok(result.optJSONArray("items").toTagItems())
     }
 
-    /** 收藏一个 tag（可指定收藏夹）。 */
-    suspend fun tagAdd(name: String, folderId: String): ApiResult<Unit> = withContext(Dispatchers.IO) {
-        val result = PythonBridge.call("tag_add", name, folderId)
+    /** 收藏一个 tag（可指定收藏夹与来源；同名异源互不覆盖）。 */
+    suspend fun tagAdd(
+        name: String,
+        folderId: String,
+        source: String = "jm",
+    ): ApiResult<Unit> = withContext(Dispatchers.IO) {
+        val result = PythonBridge.call("tag_add", name, folderId, source)
         if (!result.optBoolean("ok")) {
-            return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+            return@withContext result.toErr(source)
         }
         ApiResult.Ok(Unit)
     }
 
-    /** 取消收藏一个 tag。 */
-    suspend fun tagRemove(name: String): ApiResult<Unit> = withContext(Dispatchers.IO) {
-        val result = PythonBridge.call("tag_remove", name)
-        if (!result.optBoolean("ok")) {
-            return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+    /** 取消收藏一个 tag（按来源定位）。 */
+    suspend fun tagRemove(name: String, source: String = "jm"): ApiResult<Unit> =
+        withContext(Dispatchers.IO) {
+            val result = PythonBridge.call("tag_remove", name, source)
+            if (!result.optBoolean("ok")) {
+                return@withContext result.toErr(source)
+            }
+            ApiResult.Ok(Unit)
         }
-        ApiResult.Ok(Unit)
-    }
 
-    /** 把一个 tag 移到指定收藏夹。 */
-    suspend fun tagMove(name: String, folderId: String): ApiResult<Unit> = withContext(Dispatchers.IO) {
-        val result = PythonBridge.call("tag_move", name, folderId)
+    /** 把一个 tag 移到指定收藏夹（按来源定位）。 */
+    suspend fun tagMove(
+        name: String,
+        folderId: String,
+        source: String = "jm",
+    ): ApiResult<Unit> = withContext(Dispatchers.IO) {
+        val result = PythonBridge.call("tag_move", name, folderId, source)
         if (!result.optBoolean("ok")) {
-            return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+            return@withContext result.toErr(source)
         }
         ApiResult.Ok(Unit)
     }
@@ -1258,7 +1825,7 @@ object ApiBridge {
         withContext(Dispatchers.IO) {
             val result = PythonBridge.call("tag_page", page, folderId)
             if (!result.optBoolean("ok")) {
-                return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+                return@withContext result.toErr()
             }
             ApiResult.Ok(
                 TagPageData(
@@ -1273,12 +1840,17 @@ object ApiBridge {
 
     // ------------------------------------------------- 浏览历史（本地存储）
 
-    /** 记录一次本子浏览（详情页加载成功时调用）。 */
-    suspend fun historyAdd(albumId: String, name: String = "", author: String = ""): ApiResult<Unit> =
+    /** 记录一次作品浏览（详情页加载成功时调用）；同来源同 ID 重复浏览提到最前。 */
+    suspend fun historyAdd(
+        albumId: String,
+        name: String = "",
+        author: String = "",
+        source: String = "jm",
+    ): ApiResult<Unit> =
         withContext(Dispatchers.IO) {
-            val result = PythonBridge.call("history_add", albumId, name, author)
+            val result = PythonBridge.call("history_add", albumId, name, author, source)
             if (!result.optBoolean("ok")) {
-                return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+                return@withContext result.toErr(source)
             }
             ApiResult.Ok(Unit)
         }
@@ -1288,7 +1860,7 @@ object ApiBridge {
         withContext(Dispatchers.IO) {
             val result = PythonBridge.call("history_preview", limit)
             if (!result.optBoolean("ok")) {
-                return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+                return@withContext result.toErr()
             }
             ApiResult.Ok(result.optJSONArray("items").toAlbumItems())
         }
@@ -1298,7 +1870,7 @@ object ApiBridge {
         withContext(Dispatchers.IO) {
             val result = PythonBridge.call("history_page", page, keyword)
             if (!result.optBoolean("ok")) {
-                return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+                return@withContext result.toErr()
             }
             ApiResult.Ok(
                 HistoryPageData(
@@ -1316,7 +1888,7 @@ object ApiBridge {
     suspend fun localDataExportText(): ApiResult<String> = withContext(Dispatchers.IO) {
         val result = PythonBridge.call("local_data_export_text")
         if (!result.optBoolean("ok")) {
-            return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+            return@withContext result.toErr()
         }
         ApiResult.Ok(result.optString("text"))
     }
@@ -1325,7 +1897,7 @@ object ApiBridge {
     suspend fun localDataImportText(text: String): ApiResult<Unit> = withContext(Dispatchers.IO) {
         val result = PythonBridge.call("local_data_import_text", text)
         if (!result.optBoolean("ok")) {
-            return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+            return@withContext result.toErr()
         }
         ApiResult.Ok(Unit)
     }
@@ -1336,7 +1908,7 @@ object ApiBridge {
     suspend fun syncLocalSnapshot(): ApiResult<SyncLocalSnapshot> = withContext(Dispatchers.IO) {
         val result = PythonBridge.call("sync_local_snapshot")
         if (!result.optBoolean("ok")) {
-            return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+            return@withContext result.toErr()
         }
         ApiResult.Ok(
             SyncLocalSnapshot(
@@ -1354,7 +1926,7 @@ object ApiBridge {
         withContext(Dispatchers.IO) {
             val result = PythonBridge.call("sync_apply_cloud", mode, cloudJson)
             if (!result.optBoolean("ok")) {
-                return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+                return@withContext result.toErr()
             }
             ApiResult.Ok(
                 SyncApplyResult(
@@ -1368,7 +1940,7 @@ object ApiBridge {
     suspend fun syncClearLocal(): ApiResult<SyncClearLocalResult> = withContext(Dispatchers.IO) {
         val result = PythonBridge.call("sync_clear_local")
         if (!result.optBoolean("ok")) {
-            return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+            return@withContext result.toErr()
         }
         ApiResult.Ok(
             SyncClearLocalResult(
@@ -1383,7 +1955,7 @@ object ApiBridge {
     suspend fun syncSessionLoad(): ApiResult<SyncSession> = withContext(Dispatchers.IO) {
         val result = PythonBridge.call("sync_session_load")
         if (!result.optBoolean("ok")) {
-            return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+            return@withContext result.toErr()
         }
         ApiResult.Ok(
             SyncSession(
@@ -1399,7 +1971,7 @@ object ApiBridge {
         withContext(Dispatchers.IO) {
             val result = PythonBridge.call("sync_session_save", token, userJson)
             if (!result.optBoolean("ok")) {
-                return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+                return@withContext result.toErr()
             }
             ApiResult.Ok(Unit)
         }
@@ -1408,9 +1980,304 @@ object ApiBridge {
     suspend fun syncSessionClear(): ApiResult<Unit> = withContext(Dispatchers.IO) {
         val result = PythonBridge.call("sync_session_clear")
         if (!result.optBoolean("ok")) {
-            return@withContext ApiResult.Err(result.optString("error").ifEmpty { "unknown error" })
+            return@withContext result.toErr()
         }
         ApiResult.Ok(Unit)
+    }
+
+    // ------------------------------------------------- 内容源能力与代理
+
+    /** 内容源能力清单（按注册顺序；界面据此渲染源切换与控件显隐）。 */
+    suspend fun providersState(): ApiResult<List<ProviderState>> = withContext(Dispatchers.IO) {
+        val result = PythonBridge.call("providers_state")
+        if (!result.optBoolean("ok")) {
+            return@withContext result.toErr()
+        }
+        ApiResult.Ok(result.optJSONArray("providers").toProviderStates())
+    }
+
+    /** 测试当前应用内代理配置的连通性（未启用/非法配置也返回结果对象，不抛错）。 */
+    suspend fun proxyTest(): ApiResult<ProxyTestResult> = withContext(Dispatchers.IO) {
+        val result = PythonBridge.call("proxy_test")
+        if (!result.optBoolean("ok")) {
+            return@withContext result.toErr()
+        }
+        val data = result.optJSONObject("result") ?: JSONObject()
+        ApiResult.Ok(
+            ProxyTestResult(
+                ok = data.optBoolean("ok"),
+                type = data.optString("type"),
+                host = data.optString("host"),
+                port = data.optInt("port"),
+                message = data.optString("message"),
+            )
+        )
+    }
+
+    // ------------------------------------------------- Pixiv 数据层接口
+
+    /** Pixiv 分类搜索（artworks 插画+漫画混合 / manga 仅漫画 / novels 小说）。 */
+    suspend fun pixivSearch(
+        keyword: String,
+        category: String = "artworks",
+        uiPage: Int = 1,
+        sort: String = "latest",
+        time: String = "all",
+        mode: String = "tag",
+        dateStart: String = "",
+        dateEnd: String = "",
+    ): ApiResult<ExplorePageData> = withContext(Dispatchers.IO) {
+        val result = PythonBridge.call(
+            "pixiv_search", keyword, category, uiPage, sort, time, mode, dateStart, dateEnd
+        )
+        if (!result.optBoolean("ok")) {
+            return@withContext result.toErr("pixiv")
+        }
+        ApiResult.Ok(result.toExplorePageData(uiPage, "pixiv"))
+    }
+
+    /** 搜索联想：热门/推荐标签组、推荐作品与缩略图表。 */
+    suspend fun pixivSearchSuggestion(word: String = ""): ApiResult<PixivSuggestData> =
+        withContext(Dispatchers.IO) {
+            val result = PythonBridge.call("pixiv_search_suggestion", word)
+            if (!result.optBoolean("ok")) return@withContext result.toErr("pixiv")
+            ApiResult.Ok(result.toPixivSuggestData())
+        }
+
+    /** 搜索落地页：插画/漫画/小说头部结果 + 热门/相关标签。 */
+    suspend fun pixivSearchTop(word: String): ApiResult<PixivSearchTopData> =
+        withContext(Dispatchers.IO) {
+            val result = PythonBridge.call("pixiv_search_top", word)
+            if (!result.optBoolean("ok")) return@withContext result.toErr("pixiv")
+            ApiResult.Ok(result.toPixivSearchTopData())
+        }
+
+    /** 标签页头：pixipedia 简介、面包屑相关标签与译名。 */
+    suspend fun pixivSearchTags(tag: String): ApiResult<PixivSearchTagsData> =
+        withContext(Dispatchers.IO) {
+            val result = PythonBridge.call("pixiv_search_tags", tag)
+            if (!result.optBoolean("ok")) return@withContext result.toErr("pixiv")
+            ApiResult.Ok(result.toPixivSearchTagsData())
+        }
+
+    /** 探索页·插画主页：日榜（前 50）+ 随机推荐 10 条 + 热门/推荐标签。 */
+    suspend fun pixivHomeIllust(): ApiResult<PixivHomeIllustData> = withContext(Dispatchers.IO) {
+        val result = PythonBridge.call("pixiv_home_illust")
+        if (!result.optBoolean("ok")) return@withContext result.toErr("pixiv")
+        ApiResult.Ok(result.toPixivHomeIllustData())
+    }
+
+    /** 探索页·漫画主页：top/manga（榜单/标签/分类/编辑推荐）。 */
+    suspend fun pixivHomeManga(): ApiResult<PixivHomeMangaData> = withContext(Dispatchers.IO) {
+        val result = PythonBridge.call("pixiv_home_manga")
+        if (!result.optBoolean("ok")) return@withContext result.toErr("pixiv")
+        ApiResult.Ok(result.toPixivHomeMangaData())
+    }
+
+    /** 探索页·小说主页：top/novel（榜单/推荐/新作/标签/编辑推荐）。 */
+    suspend fun pixivHomeNovel(): ApiResult<PixivHomeNovelData> = withContext(Dispatchers.IO) {
+        val result = PythonBridge.call("pixiv_home_novel")
+        if (!result.optBoolean("ok")) return@withContext result.toErr("pixiv")
+        ApiResult.Ok(result.toPixivHomeNovelData())
+    }
+
+    /** 画师主页资料。 */
+    suspend fun pixivArtistInfo(uid: String): ApiResult<UserProfile> = withContext(Dispatchers.IO) {
+        val result = PythonBridge.call("pixiv_artist_info", uid)
+        if (!result.optBoolean("ok")) return@withContext result.toErr("pixiv")
+        val profile = result.optJSONObject("profile")
+            ?: return@withContext ApiResult.Err("画师资料为空", source = "pixiv")
+        ApiResult.Ok(profile.toUserProfile())
+    }
+
+    /** 画师作品分页（illustmanga / manga / novels；tag 留空=全部）。 */
+    suspend fun pixivArtistWorks(
+        uid: String,
+        category: String = "illustmanga",
+        tag: String = "",
+        offset: Int = 0,
+        limit: Int = 48,
+    ): ApiResult<ArtistWorksPageData> = withContext(Dispatchers.IO) {
+        val result = PythonBridge.call("pixiv_artist_works", uid, category, tag, offset, limit)
+        if (!result.optBoolean("ok")) return@withContext result.toErr("pixiv")
+        ApiResult.Ok(result.toArtistWorksPageData())
+    }
+
+    /** 画师标签云。 */
+    suspend fun pixivArtistTags(uid: String): ApiResult<List<PixivArtistTag>> =
+        withContext(Dispatchers.IO) {
+            val result = PythonBridge.call("pixiv_artist_tags", uid)
+            if (!result.optBoolean("ok")) return@withContext result.toErr("pixiv")
+            ApiResult.Ok(result.optJSONArray("tags").toArtistTags())
+        }
+
+    /** 画师最新投稿。 */
+    suspend fun pixivArtistLatest(uid: String): ApiResult<PixivArtistLatestData> =
+        withContext(Dispatchers.IO) {
+            val result = PythonBridge.call("pixiv_artist_latest", uid)
+            if (!result.optBoolean("ok")) return@withContext result.toErr("pixiv")
+            ApiResult.Ok(
+                PixivArtistLatestData(
+                    illusts = result.optJSONArray("illusts").toAlbumItems(),
+                    novels = result.optJSONArray("novels").toAlbumItems(),
+                )
+            )
+        }
+
+    /** 画师首屏作品（profile/top）。 */
+    suspend fun pixivArtistProfileTop(uid: String): ApiResult<PixivArtistProfileTopData> =
+        withContext(Dispatchers.IO) {
+            val result = PythonBridge.call("pixiv_artist_profile_top", uid)
+            if (!result.optBoolean("ok")) return@withContext result.toErr("pixiv")
+            ApiResult.Ok(
+                PixivArtistProfileTopData(
+                    illusts = result.optJSONArray("illusts").toAlbumItems(),
+                    manga = result.optJSONArray("manga").toAlbumItems(),
+                    novels = result.optJSONArray("novels").toAlbumItems(),
+                )
+            )
+        }
+
+    /** 画师全部作品 ID（profile/all）。 */
+    suspend fun pixivArtistAllIds(uid: String): ApiResult<PixivArtistAllIdsData> =
+        withContext(Dispatchers.IO) {
+            val result = PythonBridge.call("pixiv_artist_all_ids", uid)
+            if (!result.optBoolean("ok")) return@withContext result.toErr("pixiv")
+            val counts = result.optJSONObject("bookmark_count")
+            ApiResult.Ok(
+                PixivArtistAllIdsData(
+                    illustIds = result.optJSONArray("illust_ids").toStringList(),
+                    mangaIds = result.optJSONArray("manga_ids").toStringList(),
+                    novelIds = result.optJSONArray("novel_ids").toStringList(),
+                    bookmarkPublic = counts?.optInt("public") ?: 0,
+                    bookmarkPrivate = counts?.optInt("private") ?: 0,
+                )
+            )
+        }
+
+    /** 按 ID 批量取画师作品（mode="illusts" 或 "profile"）。 */
+    suspend fun pixivArtistBatch(
+        uid: String,
+        ids: List<String>,
+        mode: String = "illusts",
+        workCategory: String = "illustManga",
+    ): ApiResult<List<AlbumItem>> = withContext(Dispatchers.IO) {
+        val payload = JSONArray().apply { ids.forEach { put(it) } }
+        val result = PythonBridge.call("pixiv_artist_batch", uid, payload.toString(), mode, workCategory)
+        if (!result.optBoolean("ok")) return@withContext result.toErr("pixiv")
+        ApiResult.Ok(result.optJSONArray("items").toAlbumItems())
+    }
+
+    /** 详情页相关推荐（插画/漫画或小说）。 */
+    suspend fun pixivRecommend(
+        kind: String,
+        workId: String,
+        limit: Int = 10,
+    ): ApiResult<PixivRecommendData> = withContext(Dispatchers.IO) {
+        val result = PythonBridge.call("pixiv_recommend", kind, workId, limit)
+        if (!result.optBoolean("ok")) return@withContext result.toErr("pixiv")
+        ApiResult.Ok(
+            PixivRecommendData(
+                kind = result.optString("kind"),
+                items = result.optJSONArray("items").toAlbumItems(),
+                nextIds = result.optJSONArray("next_ids").toStringList(),
+                details = result.optJSONObject("details")?.toAnyMap() ?: emptyMap(),
+                source = result.optString("source").ifEmpty { "pixiv" },
+            )
+        )
+    }
+
+    /** 批量取相关推荐（按 [pixivRecommend] 的 nextIds 续批）。 */
+    suspend fun pixivRecommendBatch(kind: String, ids: List<String>): ApiResult<List<AlbumItem>> =
+        withContext(Dispatchers.IO) {
+            val payload = JSONArray().apply { ids.forEach { put(it) } }
+            val result = PythonBridge.call("pixiv_recommend_batch", kind, payload.toString())
+            if (!result.optBoolean("ok")) return@withContext result.toErr("pixiv")
+            ApiResult.Ok(result.optJSONArray("items").toAlbumItems())
+        }
+
+    /** 小说详情与正文（含解析后的渲染块与内嵌图）。 */
+    suspend fun novelDetail(
+        albumId: String,
+        source: String = "pixiv",
+    ): ApiResult<NovelDetailData> = withContext(Dispatchers.IO) {
+        val result = PythonBridge.call("novel_detail", albumId, source)
+        if (!result.optBoolean("ok")) return@withContext result.toErr(source)
+        ApiResult.Ok(result.toNovelDetailData(source))
+    }
+
+    /** 阅读会话的来源/媒体信息（阅读器判定动图/小说状态用）。 */
+    suspend fun readerSource(handle: String): ApiResult<ReaderSourceInfo> =
+        withContext(Dispatchers.IO) {
+            val result = PythonBridge.call("reader_source", handle)
+            if (!result.optBoolean("ok")) return@withContext result.toErr()
+            ApiResult.Ok(
+                ReaderSourceInfo(
+                    source = result.optString("source").ifEmpty { "jm" },
+                    mediaType = result.optString("mediaType").ifEmpty { "images" },
+                    kind = result.optString("kind").ifEmpty { "images" },
+                    illustType = result.optIntOrNull("illustType"),
+                    isAnimated = result.optBoolean("isAnimated", false),
+                )
+            )
+        }
+
+    /** 打开动图（Pixiv ugoira）：下载并解压帧缓存，返回帧清单/延迟/尺寸（不回传帧字节）。 */
+    suspend fun ugoiraOpen(
+        albumId: String,
+        source: String = "pixiv",
+    ): ApiResult<UgoiraMetaData> = withContext(Dispatchers.IO) {
+        val result = PythonBridge.call("ugoira_open", albumId, source)
+        if (!result.optBoolean("ok")) return@withContext result.toErr(source)
+        val frames = ArrayList<UgoiraFrameMeta>()
+        result.optJSONArray("frames")?.let { array ->
+            for (index in 0 until array.length()) {
+                val row = array.optJSONObject(index) ?: continue
+                frames.add(
+                    UgoiraFrameMeta(
+                        file = row.optString("file"),
+                        delay = row.optInt("delay"),
+                    )
+                )
+            }
+        }
+        ApiResult.Ok(
+            UgoiraMetaData(
+                id = result.optString("id"),
+                title = result.optString("title"),
+                mimeType = result.optString("mime_type").ifEmpty { "image/jpeg" },
+                width = result.optInt("width"),
+                height = result.optInt("height"),
+                frames = frames,
+                frameCount = result.optInt("frame_count", frames.size),
+                source = result.optString("source").ifEmpty { "pixiv" },
+            )
+        )
+    }
+
+    /** 按需取动图某一帧（需先调 [ugoiraOpen] 准备缓存）。 */
+    suspend fun ugoiraFrame(
+        albumId: String,
+        index: Int,
+        source: String = "pixiv",
+    ): ApiResult<UgoiraFrameData> = withContext(Dispatchers.IO) {
+        val result = PythonBridge.call("ugoira_frame", albumId, index, source)
+        if (!result.optBoolean("ok")) return@withContext result.toErr(source)
+        val data = try {
+            Base64.decode(result.optString("data"), Base64.DEFAULT)
+        } catch (_: Throwable) {
+            return@withContext ApiResult.Err("动图帧解码失败", source = source)
+        }
+        ApiResult.Ok(
+            UgoiraFrameData(
+                index = result.optInt("index", index),
+                file = result.optString("file"),
+                delay = result.optInt("delay"),
+                mimeType = result.optString("mime_type").ifEmpty { "image/jpeg" },
+                frameCount = result.optInt("frame_count"),
+                data = data,
+            )
+        )
     }
 }
 
@@ -1457,6 +2324,11 @@ private fun JSONObject.toReaderSource(): ReaderSource = ReaderSource(
     chapters = optInt("chapters", 1),
     width = optInt("width"),
     height = optInt("height"),
+    source = optString("source").ifEmpty { "jm" },
+    kind = optString("kind"),
+    mediaType = optString("media_type").ifEmpty { "images" },
+    illustType = optIntOrNull("illust_type"),
+    isAnimated = optBoolean("is_animated", false),
 )
 
 private fun JSONObject.toSourceState(): SourceState {
@@ -1467,6 +2339,24 @@ private fun JSONObject.toSourceState(): SourceState {
         nodes.add(SourceNode(index = item.optInt("index"), delay = item.optInt("delay")))
     }
     return SourceState(nodes = nodes, current = optInt("current"))
+}
+
+private fun JSONArray?.toChapterOptions(): List<ChapterOption> {
+    if (this == null) return emptyList()
+    val out = ArrayList<ChapterOption>(length())
+    for (index in 0 until length()) {
+        val row = optJSONObject(index) ?: continue
+        val photoId = row.optString("photo_id")
+        if (photoId.isEmpty()) continue        // 没有章节 ID 的项无法下载，直接跳过
+        out.add(
+            ChapterOption(
+                index = row.optInt("index"),
+                photoId = photoId,
+                title = row.optString("title"),
+            )
+        )
+    }
+    return out
 }
 
 private fun JSONObject.toAccountProfile(): AccountProfile = AccountProfile(
@@ -1489,26 +2379,202 @@ private fun JSONObject.optIntOrNull(key: String): Int? = if (isNull(key)) null e
 private fun JSONObject.optDoubleOrNull(key: String): Double? =
     if (isNull(key)) null else optDouble(key)
 
-private fun JSONArray?.toAlbumItems(): List<AlbumItem> {
+internal fun JSONObject.toAlbumItem(): AlbumItem {
+    val source = optString("source").ifEmpty { "jm" }
+    val illustType = optIntOrNull("illust_type")
+    val defaultKind = if (source == "pixiv") MediaKind.ILLUST else MediaKind.MANGA
+    return AlbumItem(
+        id = optString("id"),
+        name = optString("name"),
+        author = optString("author"),
+        coverUrl = optString("cover_url"),
+        source = source,
+        kind = optString("kind").ifEmpty { defaultKind },
+        authorId = optString("author_id"),
+        illustType = illustType,
+        isAnimated = optBoolean("is_animated", illustType == IllustType.UGOIRA),
+        r18 = optBoolean("r18", false),
+        pageCount = optInt("page_count"),
+        bookmarkCount = optInt("bookmark_count"),
+        textCount = optInt("text_count"),
+        wordCount = optInt("word_count"),
+        readingTime = optInt("reading_time"),
+        tags = optJSONArray("tags").toStringList(),
+        rank = optIntOrNull("rank"),
+        seriesTitle = optString("series_title"),
+    )
+}
+
+internal fun JSONArray?.toAlbumItems(): List<AlbumItem> {
     if (this == null) return emptyList()
     val out = ArrayList<AlbumItem>(length())
-    // 界面网格按 id 作 key，重复或空 id 会让 Compose 直接抛异常闪退；
-    // Python 侧已按 id 去重，这里再兜一层，任何来源的列表都不会把界面带崩。
+    // 界面网格按 (source, id) 作 key，重复或空 id 会让 Compose 直接抛异常闪退；
+    // Python 侧已去重，这里再兜一层，任何来源的列表都不会把界面带崩。
     val seen = HashSet<String>()
     for (index in 0 until length()) {
         val row = optJSONObject(index) ?: continue
-        val id = row.optString("id")
-        if (id.isEmpty() || !seen.add(id)) continue
+        val item = row.toAlbumItem()
+        if (item.id.isEmpty() || !seen.add(item.source + "|" + item.id)) continue
+        out.add(item)
+    }
+    return out
+}
+
+internal fun JSONObject.toExplorePageData(defaultUiPage: Int, defaultSource: String): ExplorePageData {
+    val source = optString("source").ifEmpty { defaultSource }
+    return ExplorePageData(
+        items = optJSONArray("items").toAlbumItems(),
+        total = optInt("total"),
+        uiPage = optInt("ui_page", defaultUiPage),
+        source = source,
+        category = optString("category"),
+        capped = optBoolean("capped", false),
+        accessibleTotal = optIntOrNull("accessible_total"),
+        lastPage = optInt("last_page"),
+        maxPages = optIntOrNull("max_pages"),
+        hasMore = if (has("has_more")) optBoolean("has_more") else true,
+        content = optString("content"),
+        mode = optString("mode"),
+        date = optString("date"),
+        prevDate = optString("prev_date"),
+        nextDate = optString("next_date"),
+        dateRangeText = optString("date_range_text"),
+        rankTotal = optInt("rank_total"),
+        title = optString("title").ifEmpty { optString("h_title") },
+    )
+}
+
+internal fun JSONObject.toAlbumSearchData(defaultSource: String): AlbumSearchData {
+    val source = optString("source").ifEmpty { defaultSource }
+    val illustType = optIntOrNull("illust_type")
+    val defaultKind = if (source == "pixiv") MediaKind.ILLUST else MediaKind.MANGA
+    return AlbumSearchData(
+        id = optString("id"),
+        name = optString("name"),
+        pages = optInt("pages"),
+        chapters = optInt("chapters"),
+        tags = optString("tags"),
+        url = optString("url"),
+        coverUrl = optString("cover_url"),
+        source = source,
+        kind = optString("kind").ifEmpty { defaultKind },
+        mediaType = optString("media_type").ifEmpty { "images" },
+        illustType = illustType,
+        isAnimated = optBoolean("is_animated", illustType == IllustType.UGOIRA),
+        isR18 = optBoolean("is_r18", false),
+        readingTime = optInt("reading_time"),
+        textCount = optInt("text_count"),
+        downloadable = optBoolean("downloadable", true),
+    )
+}
+
+internal fun JSONObject.toAlbumDetailData(defaultSource: String): AlbumDetail {
+    val source = optString("source").ifEmpty { defaultSource }
+    val illustType = optIntOrNull("illust_type")
+    val defaultKind = if (source == "pixiv") MediaKind.ILLUST else MediaKind.MANGA
+    return AlbumDetail(
+        id = optString("id"),
+        title = optString("title"),
+        author = optString("author"),
+        tags = optString("tags"),
+        tagList = optJSONArray("tag_list").toStringList(),
+        authorList = optJSONArray("author_list").toStringList(),
+        actorList = optJSONArray("actor_list").toStringList(),
+        likes = optString("likes"),
+        views = optString("views"),
+        liked = optBoolean("liked"),
+        commentCount = optInt("comment_count"),
+        pages = optInt("pages"),
+        chapters = optInt("chapters"),
+        chapterList = optJSONArray("chapter_list").toChapterOptions(),
+        favorited = optBoolean("favorited"),
+        coverUrl = optString("cover_url"),
+        url = optString("url"),
+        source = source,
+        kind = optString("kind").ifEmpty { defaultKind },
+        mediaType = optString("media_type").ifEmpty { "images" },
+        authorId = optString("author_id"),
+        authorUrl = optString("author_url"),
+        description = optString("description"),
+        tagsDetail = optJSONArray("tags_detail").toTagRefs(),
+        bookmarks = optInt("bookmarks"),
+        likesCount = optInt("likes_count"),
+        viewsCount = optInt("views_count"),
+        illustType = illustType,
+        isAnimated = optBoolean("is_animated", illustType == IllustType.UGOIRA),
+        isR18 = optBoolean("is_r18", false),
+        createdAt = optString("created_at"),
+        readingTime = optInt("reading_time"),
+        textCount = optInt("text_count"),
+        wordCount = optInt("word_count"),
+        isLoginOnly = optBoolean("is_login_only", false),
+        seriesNav = optJSONObject("series_nav")?.toAnyMap() ?: emptyMap(),
+        capabilities = optJSONObject("capabilities")?.toBooleanMap() ?: emptyMap(),
+        urls = optJSONObject("urls")?.toAnyMap() ?: emptyMap(),
+    )
+}
+
+internal fun JSONArray?.toProviderStates(): List<ProviderState> {
+    if (this == null) return emptyList()
+    val out = ArrayList<ProviderState>(length())
+    for (index in 0 until length()) {
+        val row = optJSONObject(index) ?: continue
+        val caps = row.optJSONObject("capabilities") ?: row
+        val search = caps.optJSONObject("search")
         out.add(
-            AlbumItem(
-                id = id,
+            ProviderState(
+                id = row.optString("id"),
                 name = row.optString("name"),
-                author = row.optString("author"),
-                coverUrl = row.optString("cover_url"),
+                enabled = row.optBoolean("enabled", true),
+                loginMode = row.optString("login_mode"),
+                search = ProviderSearchCaps(
+                    modes = search?.optJSONArray("modes").toStringList(),
+                    sorts = search?.optJSONArray("sorts").toStringList(),
+                    times = search?.optJSONArray("times").toStringList(),
+                    dateRange = search?.optBoolean("date_range", false) ?: false,
+                    pageSize = search?.optInt("page_size") ?: 0,
+                    maxPages = search?.optIntOrNull("max_pages"),
+                ),
+                ranking = ProviderRankingCaps(
+                    kinds = caps.optJSONObject("ranking")?.optJSONArray("kinds").toStringList(),
+                ),
+                multiChapter = caps.optBoolean("multi_chapter", false),
+                preview = caps.optBoolean("preview", false),
+                artistPage = caps.optBoolean("artist_page", false),
+                mediaKinds = caps.optJSONArray("media_kinds").toStringList(),
+                favorite = caps.optBoolean("favorite", false),
+                like = caps.optBoolean("like", false),
+                comments = caps.optBoolean("comments", false),
+                checkin = caps.optBoolean("checkin", false),
+                ugoira = caps.optString("ugoira").ifEmpty { "none" },
+                requiresAuthFor = caps.optJSONArray("requires_auth_for").toStringList(),
+                imageHeaders = caps.optJSONObject("image_headers")?.toStringMap() ?: emptyMap(),
+                domains = caps.optBoolean("domains", false),
+                downloadModes = caps.optJSONArray("download_modes").toStringList(),
             )
         )
     }
     return out
+}
+
+internal fun JSONObject.toErr(source: String = ""): ApiResult.Err {
+    val retryAfter = when {
+        isNull("retry_after") -> null
+        else -> when (val raw = opt("retry_after")) {
+            null -> null
+            is Number -> kotlin.math.ceil(raw.toDouble()).toInt().coerceAtLeast(0)
+            is String -> raw.trim().toDoubleOrNull()?.let {
+                kotlin.math.ceil(it).toInt().coerceAtLeast(0)
+            }
+            else -> null
+        }
+    }
+    return ApiResult.Err(
+        message = optString("error").ifEmpty { "unknown error" },
+        code = optString("code"),
+        source = source,
+        retryAfter = retryAfter,
+    )
 }
 
 private fun JSONArray?.toStringList(): List<String> {
@@ -1541,6 +2607,7 @@ private fun JSONArray?.toTagItems(): List<TagItem> {
                 name = row.optString("name"),
                 folderId = row.optString("folder_id"),
                 folderName = row.optString("folder_name"),
+                source = row.optString("source").ifEmpty { "jm" },
             )
         )
     }
@@ -1583,4 +2650,364 @@ private fun JSONArray?.toBookmarks(): List<BookmarkItem> {
         )
     }
     return out
+}
+
+// ------------------------------------------------ Python JSON → Kotlin 模型（Pixiv / 通用）
+
+internal fun JSONObject.toAnyMap(): Map<String, Any> {
+    val out = LinkedHashMap<String, Any>(length())
+    val keys = keys()
+    while (keys.hasNext()) {
+        val key = keys.next()
+        out[key] = anyValue(opt(key))
+    }
+    return out
+}
+
+private fun anyValue(value: Any?): Any = when (value) {
+    null, JSONObject.NULL -> ""
+    is JSONObject -> value.toAnyMap()
+    is JSONArray -> {
+        val list = ArrayList<Any>(value.length())
+        for (index in 0 until value.length()) list.add(anyValue(value.opt(index)))
+        list
+    }
+    else -> value
+}
+
+private fun JSONObject.toStringMap(): Map<String, String> {
+    val out = LinkedHashMap<String, String>(length())
+    val keys = keys()
+    while (keys.hasNext()) {
+        val key = keys.next()
+        out[key] = optString(key)
+    }
+    return out
+}
+
+private fun JSONObject.toBooleanMap(): Map<String, Boolean> {
+    val out = LinkedHashMap<String, Boolean>(length())
+    val keys = keys()
+    while (keys.hasNext()) {
+        val key = keys.next()
+        out[key] = optBoolean(key)
+    }
+    return out
+}
+
+private fun JSONArray?.toTagRefs(): List<TagRef> {
+    if (this == null) return emptyList()
+    val out = ArrayList<TagRef>(length())
+    for (index in 0 until length()) {
+        val row = optJSONObject(index) ?: continue
+        val name = row.optString("name").ifEmpty { row.optString("tag") }
+        out.add(TagRef(name = name, translated = row.optString("translated")))
+    }
+    return out
+}
+
+private fun JSONObject?.toSuggestTagGroups(): SuggestTagGroups {
+    if (this == null) return SuggestTagGroups()
+    return SuggestTagGroups(
+        illust = optJSONArray("illust").toSuggestTagGroupList(),
+        novel = optJSONArray("novel").toSuggestTagGroupList(),
+    )
+}
+
+private fun JSONArray?.toSuggestTagGroupList(): List<SuggestTagGroup> {
+    if (this == null) return emptyList()
+    val out = ArrayList<SuggestTagGroup>(length())
+    for (index in 0 until length()) {
+        val row = optJSONObject(index) ?: continue
+        out.add(SuggestTagGroup(row.optString("tag"), row.optJSONArray("ids").toStringList()))
+    }
+    return out
+}
+
+private fun JSONObject.toPixivSuggestData(): PixivSuggestData {
+    val recommended = optJSONObject("recommended_illusts")
+    return PixivSuggestData(
+        popularTags = optJSONObject("popular_tags").toSuggestTagGroups(),
+        recommendTags = optJSONObject("recommend_tags").toSuggestTagGroups(),
+        recommendByTags = optJSONObject("recommend_by_tags").toSuggestTagGroups(),
+        recommendedIds = recommended?.optJSONArray("ids").toStringList(),
+        recommendedItems = recommended?.optJSONArray("items").toAlbumItems(),
+        favoriteTags = optJSONArray("favorite_tags").toStringList(),
+        tagTranslation = optJSONObject("tag_translation")?.toAnyMap() ?: emptyMap(),
+        thumbnails = optJSONArray("thumbnails").toAlbumItems(),
+    )
+}
+
+private fun JSONObject.toPixivSearchTopData(): PixivSearchTopData {
+    fun block(key: String): WorkBlock {
+        val obj = optJSONObject(key) ?: return WorkBlock()
+        return WorkBlock(
+            items = obj.optJSONArray("items").toAlbumItems(),
+            total = obj.optInt("total"),
+        )
+    }
+    val popular = optJSONObject("popular")
+    return PixivSearchTopData(
+        illust = block("illust"),
+        manga = block("manga"),
+        novel = block("novel"),
+        popularRecent = popular?.optJSONArray("recent").toAlbumItems(),
+        popularPermanent = popular?.optJSONArray("permanent").toAlbumItems(),
+        relatedTags = optJSONArray("related_tags").toStringList(),
+        tagTranslation = optJSONObject("tag_translation")?.toAnyMap() ?: emptyMap(),
+    )
+}
+
+private fun JSONObject.toPixivSearchTagsData(): PixivSearchTagsData {
+    val pix = optJSONObject("pixpedia")
+    val crumbs = optJSONObject("breadcrumbs")
+    return PixivSearchTagsData(
+        tag = optString("tag"),
+        word = optString("word"),
+        pixpedia = pix?.let {
+            Pixipedia(
+                abstract = it.optString("abstract"),
+                image = it.optString("image"),
+                id = it.optString("id"),
+                yomigana = it.optString("yomigana"),
+                parentTag = it.optString("parent_tag"),
+                siblingsTags = it.optJSONArray("siblings_tags").toStringList(),
+                childrenTags = it.optJSONArray("children_tags").toStringList(),
+                tag = it.optString("tag"),
+            )
+        },
+        breadcrumbs = TagBreadcrumbs(
+            successor = crumbs?.optJSONArray("successor").toTagRefs(),
+            current = crumbs?.optJSONArray("current").toTagRefs(),
+        ),
+        favoriteTags = optJSONArray("favorite_tags").toStringList(),
+        tagTranslation = optJSONObject("tag_translation")?.toAnyMap() ?: emptyMap(),
+    )
+}
+
+private fun JSONObject.toPixivHomeIllustData(): PixivHomeIllustData {
+    val ranking = optJSONObject("ranking")
+    val tags = optJSONObject("tags")
+    return PixivHomeIllustData(
+        rankingDate = ranking?.optString("date") ?: "",
+        rankingDateRangeText = ranking?.optString("date_range_text") ?: "",
+        ranking = ranking?.optJSONArray("items").toAlbumItems(),
+        rankingTotal = ranking?.optInt("total") ?: 0,
+        recommend = optJSONArray("recommend").toAlbumItems(),
+        popularTags = tags?.optJSONArray("popular").toStringList(),
+        recommendTags = tags?.optJSONArray("recommend").toStringList(),
+    )
+}
+
+private fun JSONObject?.toAlbumItemOrNull(): AlbumItem? {
+    if (this == null || length() == 0) return null
+    if (optString("id").isEmpty()) return null
+    return toAlbumItem()
+}
+
+private fun JSONArray?.toHomeTagGroups(): List<HomeTagGroup> {
+    if (this == null) return emptyList()
+    val out = ArrayList<HomeTagGroup>(length())
+    for (index in 0 until length()) {
+        val row = optJSONObject(index) ?: continue
+        out.add(
+            HomeTagGroup(
+                tag = row.optString("tag"),
+                ids = row.optJSONArray("ids").toStringList(),
+                items = row.optJSONArray("items").toAlbumItems(),
+            )
+        )
+    }
+    return out
+}
+
+private fun JSONObject.toPixivHomeMangaData(): PixivHomeMangaData {
+    val ranking = optJSONObject("ranking")
+    val genreTags = ArrayList<GenreTag>()
+    optJSONArray("genre_tags")?.let { array ->
+        for (index in 0 until array.length()) {
+            val row = array.optJSONObject(index) ?: continue
+            genreTags.add(
+                GenreTag(
+                    primary = row.optString("primary"),
+                    secondary = row.optString("secondary"),
+                    word = row.optString("word"),
+                    categoryClass = row.optString("class"),
+                )
+            )
+        }
+    }
+    val editor = ArrayList<EditorRecommend>()
+    optJSONArray("editor_recommend")?.let { array ->
+        for (index in 0 until array.length()) {
+            val row = array.optJSONObject(index) ?: continue
+            editor.add(
+                EditorRecommend(
+                    work = row.optJSONObject("work").toAlbumItemOrNull(),
+                    illustId = row.optString("illust_id"),
+                    comment = row.optString("comment"),
+                )
+            )
+        }
+    }
+    return PixivHomeMangaData(
+        rankingDate = ranking?.optString("date") ?: "",
+        ranking = ranking?.optJSONArray("items").toAlbumItems(),
+        tags = optJSONArray("tags").toHomeTagGroups(),
+        genreTags = genreTags,
+        editorRecommend = editor,
+        recommend = optJSONArray("recommend").toAlbumItems(),
+        follow = optJSONArray("follow").toAlbumItems(),
+        mypixiv = optJSONArray("mypixiv").toAlbumItems(),
+    )
+}
+
+private fun JSONObject.toPixivHomeNovelData(): PixivHomeNovelData {
+    val ranking = optJSONObject("ranking")
+    val recommend = optJSONObject("recommend")
+    val tagList = ArrayList<NovelTagCount>()
+    optJSONArray("tag_list")?.let { array ->
+        for (index in 0 until array.length()) {
+            val row = array.optJSONObject(index) ?: continue
+            tagList.add(
+                NovelTagCount(
+                    tag = row.optString("tag"),
+                    translatedName = row.optString("translated_name"),
+                    novelCount = row.optInt("novel_count"),
+                )
+            )
+        }
+    }
+    val editor = ArrayList<NovelEditorRecommend>()
+    optJSONArray("editor_recommend")?.let { array ->
+        for (index in 0 until array.length()) {
+            val row = array.optJSONObject(index) ?: continue
+            editor.add(
+                NovelEditorRecommend(
+                    work = row.optJSONObject("work").toAlbumItemOrNull(),
+                    novelId = row.optString("novel_id"),
+                    comment = row.optString("comment"),
+                )
+            )
+        }
+    }
+    val range = optJSONObject("date_range")
+    return PixivHomeNovelData(
+        rankingDate = ranking?.optString("date") ?: "",
+        ranking = ranking?.optJSONArray("items").toAlbumItems(),
+        recommendIds = recommend?.optJSONArray("ids").toStringList(),
+        recommend = recommend?.optJSONArray("items").toAlbumItems(),
+        newNovels = optJSONArray("new_novels").toAlbumItems(),
+        tagList = tagList,
+        editorRecommend = editor,
+        genderRanking = optJSONObject("gender_ranking")?.toAnyMap() ?: emptyMap(),
+        popularSeriesIds = optJSONArray("popular_series_ids").toStringList(),
+        tags = optJSONArray("tags").toHomeTagGroups(),
+        dateRangeStart = range?.optString("start") ?: "",
+        dateRangeEnd = range?.optString("end") ?: "",
+    )
+}
+
+private fun JSONObject.toArtistWorksPageData(): ArtistWorksPageData = ArtistWorksPageData(
+    items = optJSONArray("items").toAlbumItems(),
+    total = optInt("total"),
+    offset = optInt("offset"),
+    limit = optInt("limit", 48),
+    hasMore = optBoolean("has_more", false),
+    tag = optString("tag"),
+    category = optString("category").ifEmpty { "illustmanga" },
+    source = optString("source").ifEmpty { "pixiv" },
+)
+
+private fun JSONArray?.toArtistTags(): List<PixivArtistTag> {
+    if (this == null) return emptyList()
+    val out = ArrayList<PixivArtistTag>(length())
+    for (index in 0 until length()) {
+        val row = optJSONObject(index) ?: continue
+        out.add(
+            PixivArtistTag(
+                tag = row.optString("tag"),
+                translated = row.optString("translated"),
+                yomigana = row.optString("yomigana"),
+                count = row.optInt("count"),
+            )
+        )
+    }
+    return out
+}
+
+private fun JSONObject.toUserProfile(): UserProfile {
+    val extra = optJSONObject("extra")
+    return UserProfile(
+        source = optString("source").ifEmpty { "pixiv" },
+        id = optString("id"),
+        name = optString("name"),
+        account = optString("account"),
+        avatarUrl = optString("avatar_url"),
+        backgroundUrl = optString("background_url"),
+        comment = optString("comment"),
+        commentHtml = extra?.optString("comment_html") ?: "",
+        webpage = optString("webpage"),
+        following = optInt("following"),
+        followers = optIntOrNull("followers"),
+        works = optInt("works"),
+        premium = optBoolean("premium", false),
+        followed = optBoolean("followed", false),
+        imageBig = extra?.optString("image_big") ?: "",
+        social = extra?.optJSONObject("social")?.toAnyMap() ?: emptyMap(),
+        mypixivCount = extra?.optInt("mypixiv_count") ?: 0,
+        followedBack = extra?.optBoolean("followed_back", false) ?: false,
+        official = extra?.optBoolean("official", false) ?: false,
+        region = extra?.optJSONObject("region")?.toAnyMap() ?: emptyMap(),
+        gender = extra?.optString("gender") ?: "",
+        birthDay = extra?.optString("birth_day") ?: "",
+        job = extra?.optString("job") ?: "",
+        extra = extra?.toAnyMap() ?: emptyMap(),
+    )
+}
+
+internal fun JSONObject.toNovelDetailData(defaultSource: String): NovelDetailData {
+    val blocks = ArrayList<NovelTextBlock>()
+    optJSONArray("blocks")?.let { array ->
+        for (index in 0 until array.length()) {
+            val row = array.optJSONObject(index) ?: continue
+            blocks.add(
+                NovelTextBlock(
+                    type = row.optString("type"),
+                    text = row.optString("text"),
+                    id = row.optString("id"),
+                    source = row.optString("source"),
+                    illustId = row.optString("illust_id"),
+                    url = row.optString("url"),
+                )
+            )
+        }
+    }
+    return NovelDetailData(
+        source = optString("source").ifEmpty { defaultSource },
+        id = optString("id"),
+        title = optString("title"),
+        author = optString("author"),
+        authorId = optString("author_id"),
+        authorUrl = optString("author_url"),
+        url = optString("url"),
+        content = optString("content"),
+        blocks = blocks,
+        embeddedImages = optJSONObject("embedded_images")?.toAnyMap() ?: emptyMap(),
+        wordCount = optInt("word_count"),
+        characterCount = optInt("character_count"),
+        textCount = optInt("text_count"),
+        readingTime = optInt("reading_time"),
+        pages = optInt("pages"),
+        coverUrl = optString("cover_url"),
+        description = optString("description"),
+        tags = optJSONArray("tags").toStringList(),
+        tagsDetail = optJSONArray("tags_detail").toTagRefs(),
+        isR18 = optBoolean("is_r18", false),
+        isLoginOnly = optBoolean("is_login_only", false),
+        createdAt = optString("created_at"),
+        kind = optString("kind").ifEmpty { MediaKind.NOVEL },
+        mediaType = optString("media_type").ifEmpty { "text" },
+        extra = optJSONObject("extra")?.toAnyMap() ?: emptyMap(),
+    )
 }

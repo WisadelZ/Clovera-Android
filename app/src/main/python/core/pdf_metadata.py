@@ -25,6 +25,7 @@
 
 import io
 import os
+import threading
 
 import jmcomic
 from pypdf import PdfReader, PdfWriter
@@ -34,29 +35,113 @@ from core.constants import APP_VERSION
 # 插件 key：conf.yml 中 after_photo 的 plugin 项填这个值
 PLUGIN_KEY = "jm2pdf_meta_pdf"
 
-# Keywords 里的三段前缀
+# 本次进程内「章节 → 生成的 PDF 路径」的登记表。
+# 为什么需要：合并下载时要把各章 PDF 按**章节顺序**合并，而 PDF 路径由插件算出、
+# 只有插件自己知道；这里让插件在生成成功后登记一份，下载任务据此按序取出。
+_pdf_paths = {}
+_pdf_lock = threading.Lock()
+
+
+def remember_pdf_path(photo_id, pdf_path):
+    """登记某章的 PDF 落盘路径（插件生成成功后调用）。"""
+    with _pdf_lock:
+        _pdf_paths[str(photo_id)] = str(pdf_path)
+
+
+def take_pdf_paths(photo_ids):
+    """按给定章节顺序取出并清掉这些章节的 PDF 路径（取不到的项跳过）。"""
+    out = []
+    with _pdf_lock:
+        for photo_id in photo_ids:
+            path = _pdf_paths.pop(str(photo_id), None)
+            if path:
+                out.append(path)
+    return out
+
+
+def clear_pdf_paths():
+    """清空登记表（任务开始前调用，避免上一个任务留下的路径被复用）。"""
+    with _pdf_lock:
+        _pdf_paths.clear()
+
+
+# Keywords 里的四段前缀
 _KEY_ID = "id"
 _KEY_PAGES = "pages"
 _KEY_CHAPTER = "chapter"
+_KEY_SOURCE = "source"
+
+# 来源缺省值：旧 PDF 没有 source: 关键字时按禁漫识别
+DEFAULT_SOURCE = "jm"
+
+
+def _norm_source(source):
+    return str(source or "").strip().lower() or DEFAULT_SOURCE
 
 
 def build_docinfo(album, photo):
-    """把 JmAlbumDetail / JmPhotoDetail 映射为 PDF DocInfo 字段。"""
+    """把 JmAlbumDetail / JmPhotoDetail 映射为 PDF DocInfo 字段。
+
+    **本子 ID 取「当前章节的 ID」**（``photo.photo_id``）：单独下载时每一章各是一个
+    PDF，书签要按**章节**归属（用户要求：单独下载的漫画用当前章节的 ID 作书签 ID）；
+    单章节本子里章节 ID 就等于本子 ID，行为不变。整本合并出的 PDF 另用
+    :func:`album_docinfo`（写**系列 ID**，通常是该系列第一章的 ID）。
+
+    ``album`` 可能为 ``None``：单独下载一章时 ``photo`` 没有 ``from_album``（旧版本在这里
+    直接抛属性错误，导致这类 PDF **完全没写元数据**，书签只能退回文件名）。这里改为
+    用章节自身的字段兜底，元数据与书签归属因此都正确。
+    """
+    name = str(getattr(album, "name", "") or getattr(photo, "name", "") or "")
+    if album is not None:
+        authors = [str(author) for author in (getattr(album, "authors", None) or [])]
+        tags = [str(tag) for tag in (getattr(album, "tags", None) or [])]
+    else:
+        author = str(getattr(photo, "author", "") or "").strip()
+        authors = [author] if author else []
+        tags = []
     docinfo = {
-        "title": album.name,
-        "author": ", ".join(album.authors or []),
+        "title": name,
+        "author": ", ".join(authors),
         "creator": "J2P Mobile %s" % APP_VERSION,
         # keywords 必须是 list，且元素内不能有逗号：img2pdf 内部用逗号拼接
         "keywords": [
-            "%s:%s" % (_KEY_ID, album.album_id),
+            "%s:%s" % (_KEY_ID, str(getattr(photo, "photo_id", "") or "")),
             "%s:%d" % (_KEY_PAGES, len(photo)),
             "%s:%d" % (_KEY_CHAPTER, photo.album_index),
+            "%s:%s" % (_KEY_SOURCE, _norm_source(getattr(photo, "source", DEFAULT_SOURCE))),
         ],
     }
-    tags = [str(tag) for tag in (album.tags or [])]
     if tags:
         # tags 为空时整项不传，img2pdf 会跳过 Subject 字段
         docinfo["subject"] = ", ".join(tags)
+    return docinfo
+
+
+def album_docinfo(title, author="", tags="", album_id="", pages=0, source=DEFAULT_SOURCE):
+    """整本（多章节合并）PDF 的 DocInfo：用**整本**的资料，而不是某一章的资料。
+
+    字段直接给（作者 / 标签可为列表或已拼好的字符串），这样「合并失败后重试」时
+    不必再联网取一次本子详情。合并出的 PDF 没有「章节序号」这一项，因此不写
+    ``chapter:``，资源管理器的元数据面板会显示为「—」。``source`` 缺省 ``jm``。
+    """
+    def joined(value):
+        if isinstance(value, (list, tuple)):
+            return ", ".join(str(item) for item in value)
+        return str(value or "")
+
+    docinfo = {
+        "title": str(title or "").strip(),
+        "author": joined(author),
+        "creator": "J2P Mobile %s" % APP_VERSION,
+        "keywords": [
+            "%s:%s" % (_KEY_ID, album_id),
+            "%s:%d" % (_KEY_PAGES, int(pages)),
+            "%s:%s" % (_KEY_SOURCE, _norm_source(source)),
+        ],
+    }
+    subject = joined(tags)
+    if subject:
+        docinfo["subject"] = subject
     return docinfo
 
 
@@ -106,6 +191,8 @@ def read_metadata(pdf_path):
         "chapter": fields.get(_KEY_CHAPTER, ""),
         # 元数据里没有 pages 时退回 PDF 的实际页数
         "pages": fields.get(_KEY_PAGES) or str(page_count),
+        # 旧 PDF 没有 source: 关键字时按禁漫识别
+        "source": _norm_source(fields.get(_KEY_SOURCE)),
     }
 
 
@@ -131,6 +218,7 @@ def write_import_metadata(pdf_path, album_id, fallback_title=""):
             "%s:%s" % (_KEY_ID, album_id),
             "%s:%d" % (_KEY_PAGES, len(reader.pages)),
             "%s:%d" % (_KEY_CHAPTER, 1),
+            "%s:%s" % (_KEY_SOURCE, DEFAULT_SOURCE),
         ],
     }
     author = _text(info.get("/Author"))
@@ -170,6 +258,7 @@ class MetaImg2pdfPlugin(jmcomic.Img2pdfPlugin):
             # 与父类 invoke 用的是同一套参数，算出的路径完全一致
             pdf_path = self.decide_filepath(album, photo, filename_rule, "pdf", pdf_dir, dir_rule)
             if os.path.isfile(pdf_path):
+                remember_pdf_path(photo.photo_id, pdf_path)
                 apply_docinfo(pdf_path, build_docinfo(photo.from_album, photo))
         except Exception as exc:      # 元数据写入失败不能影响下载主流程
             self.log("写入 PDF 元数据失败：%s" % exc, "error")

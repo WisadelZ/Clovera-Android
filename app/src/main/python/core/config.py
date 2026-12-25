@@ -31,18 +31,26 @@ import yaml
 CONF_FILENAME = "conf.yml"
 CONFIG_DIRNAME = "config"
 
+# 配置文件**格式版本**（与软件版本 APP_VERSION 无关）：每当配置结构发生变化
+# （新增 / 改名 / 调整默认值）就 +1，并在这里补充升级逻辑（见 :func:`_migrate`）。
+# 启动时会自动把旧格式升级并写回，用户不必手动改配置。
+CONF_VERSION = 3
+
 CONF_HEADER = """# J2P Mobile 配置文件
 # 界面中的任何修改都会自动同步保存到本文件；也可手动编辑后重启程序生效。
-# 相对路径基于应用数据目录解析。
+# 相对路径基于应用数据目录解析。conf_version 为格式版本，升级时自动更新。
 
 """
 
 # 程序内兜底默认配置：磁盘配置缺失字段时以此补齐
 DEFAULT_CONF_TEXT = """
-version: v2.6.1
+version: v2.6.2
+conf_version: 3
 app:
   download_dir: ./download
   to_pdf: true
+  discard_images: false
+  merge_chapters: false
   thread_image: 30
   thread_photo: 16
   task_concurrency: 2
@@ -52,6 +60,33 @@ app:
   update_channel: stable
   auto_update: false
   preview_pages: true
+network:
+  proxy:
+    enabled: false
+    type: http
+    host: 127.0.0.1
+    port: 7890
+providers:
+  jm:
+    concurrency:
+      tasks: 2
+      images: 30
+      photos: 16
+    rate_limit:
+      max_retries: 3
+      base_delay_ms: 800
+      max_delay_ms: 20000
+  pixiv:
+    concurrency:
+      tasks: 1
+      images: 5
+    rate_limit:
+      min_interval_ms: 400
+      max_retries: 4
+      base_delay_ms: 1000
+      max_delay_ms: 30000
+    reading:
+      quality: regular
 mail:
   enable: false
   server: smtp.qq.com
@@ -154,6 +189,34 @@ def _deep_merge(base, override):
     return out
 
 
+def _int_or_zero(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _migrate(data):
+    """把旧格式配置就地升级到当前 :data:`CONF_VERSION`；返回是否有改动。
+
+    升级规则（每加一条就补一段，不要删旧的）：
+
+    - **→ 2**：v2.6.2 前无 ``conf_version`` 字段。本次只登记格式版本；
+      ``app`` 段新增的字段（``discard_images`` / ``merge_chapters`` /
+      ``preview_pages`` 等）由 :func:`load_conf` 的**深合并**自动补齐默认值，
+      用户原有的设置（下载目录 / 开关 / 并发数 / 主题 / 语言 / 自动登录等）**原样保留**。
+    - **→ 3**：多源接入（Pixiv 等）。新增 ``network.proxy``（应用内代理）与
+      ``providers.{jm,pixiv}``（分源并发 / 限流 / 阅读画质）两段；仍由 :func:`load_conf`
+      的深合并补齐默认值，旧配置既有字段零丢失。
+    """
+    version = _int_or_zero(data.get("conf_version"))
+    if version >= CONF_VERSION:
+        return False
+    # 未来的逐版本升级写在这里；当前只需登记格式版本
+    data["conf_version"] = CONF_VERSION
+    return True
+
+
 def _dump_conf(conf):
     return CONF_HEADER + yaml.safe_dump(
         conf, allow_unicode=True, sort_keys=False, default_flow_style=False)
@@ -190,7 +253,11 @@ def ensure_conf_file():
 
 
 def load_conf():
-    """读取配置并与默认值深度合并，保证调用方拿到的字段完整。"""
+    """读取配置并与默认值深度合并，保证调用方拿到的字段完整。
+
+    若磁盘上是旧格式（``conf_version`` 落后），顺手升级并写回一次 ——
+    新版本新增的字段因此总能拿到默认值，而用户原有设置不受影响。
+    """
     defaults = yaml.safe_load(DEFAULT_CONF_TEXT)
     path = ensure_conf_file()
     try:
@@ -200,15 +267,22 @@ def load_conf():
         data = {}
     if not isinstance(data, dict):
         data = {}
+    if _migrate(data):
+        try:
+            # 升级后立刻落盘：下次启动就是新格式，界面读到的也总是完整配置
+            save_conf(_deep_merge(defaults, data))
+        except OSError:
+            pass
     return _deep_merge(defaults, data)
 
 
 def save_conf(conf):
-    """写回 conf.yml，并始终把 version 更新为当前程序版本。"""
+    """写回 conf.yml，并始终把 version / conf_version 更新为当前值。"""
     from core.constants import APP_VERSION
 
     data = _strip_credentials(copy.deepcopy(conf))
     data["version"] = APP_VERSION
+    data["conf_version"] = CONF_VERSION
     with open(conf_path(), "w", encoding="utf-8") as f:
         f.write(_dump_conf(data))
 
@@ -229,6 +303,7 @@ def export_conf(conf, target_path):
 
     data = _strip_credentials(copy.deepcopy(conf))
     data["version"] = APP_VERSION
+    data["conf_version"] = CONF_VERSION
     with open(target_path, "w", encoding="utf-8") as f:
         f.write(_dump_conf(data))
 

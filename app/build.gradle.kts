@@ -6,6 +6,8 @@ plugins {
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
     id("com.chaquo.python")
+    // 界面截图预览：recordRoborazziDebug 生成 PNG 画廊，不产出 APK
+    id("io.github.takahirom.roborazzi")
 }
 
 android {
@@ -16,8 +18,8 @@ android {
         applicationId = "com.j2pmobile.android"
         minSdk = 24          // Chaquopy 17.0 requires minSdk >= 24
         targetSdk = 36
-        versionCode = 2060100
-        versionName = "v2.6.1"
+        versionCode = 2060200
+        versionName = "v2.6.2"
 
         // Chaquopy 强制要求 ndk.abiFilters 写在 defaultConfig（写进 buildType 会直接报错），
         // 这里声明「支持的 ABI 全集」；最终产出哪几个包由下面的 splits 决定。
@@ -62,6 +64,24 @@ android {
                 storePassword = "android"
                 keyAlias = "androiddebugkey"
                 keyPassword = "android"
+            }
+        }
+    }
+
+    // 无设备 Compose 渲染预览（仅测试源集，不进 APK）：
+    // - isIncludeAndroidResources：Robolectric 需要读取真实资源；
+    // - isReturnDefaultValues：保持 false，避免 android.jar 桩方法静默返回 0/null；
+    // - 截图按输出目录内相对路径落盘；pixelCopyRenderMode=hardware 供 Robolectric 截图使用。
+    testOptions {
+        unitTests {
+            isIncludeAndroidResources = true
+            isReturnDefaultValues = false
+            all {
+                it.systemProperty(
+                    "roborazzi.record.filePathStrategy",
+                    "relativePathFromRoborazziContextOutputDirectory"
+                )
+                it.systemProperty("robolectric.pixelCopyRenderMode", "hardware")
             }
         }
     }
@@ -138,6 +158,9 @@ chaquopy {
             install("certifi")             // requests 依赖
             install("img2pdf")             // 图片合成 PDF
             install("pypdf")               // 替代 pikepdf：元数据 + 取页图
+
+            // 应用内 SOCKS5 代理（纯 Python、无原生代码；仅 requests 走 socks5h:// 时使用）
+            install("PySocks==1.7.1")
         }
     }
 }
@@ -168,4 +191,37 @@ dependencies {
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
     debugImplementation("androidx.compose.ui:ui-tooling")
+
+    // ---- 无设备渲染预览（仅测试源集，不进 APK）----
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.16")
+    testImplementation("androidx.test:core:1.7.0")
+    testImplementation("androidx.test.ext:junit:1.3.0")
+    testImplementation("io.github.takahirom.roborazzi:roborazzi:1.80.0")
+    testImplementation("io.github.takahirom.roborazzi:roborazzi-compose:1.80.0")
+    testImplementation("io.github.takahirom.roborazzi:roborazzi-junit-rule:1.80.0")
+    testImplementation(platform("androidx.compose:compose-bom:2026.09.00"))
+    testImplementation("androidx.compose.ui:ui-test-junit4")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
+}
+
+// 预览报告默认按原图尺寸展示，3 倍密度截图在桌面浏览器里过大。
+// 记录完成后只给报告注入展示宽度样式，PNG 本身保持原分辨率。
+val roborazziReportFile = layout.buildDirectory.file("reports/roborazzi/debug/index.html")
+tasks.matching { it.name == "recordRoborazziDebug" }.configureEach {
+    val reportFile = roborazziReportFile.get().asFile
+    doLast {
+        if (reportFile.isFile) {
+            val style =
+                "<style id=\"j2p-preview-style\">img{max-width:281px!important;height:auto!important;}</style>"
+            val html = reportFile.readText()
+            val existing = Regex("<style id=\"j2p-preview-style\">.*?</style>")
+            val updated = if (existing.containsMatchIn(html)) {
+                existing.replace(html, style)
+            } else {
+                html.replace("</head>", "$style</head>")
+            }
+            reportFile.writeText(updated)
+        }
+    }
 }

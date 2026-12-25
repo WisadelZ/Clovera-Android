@@ -69,7 +69,9 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.j2pmobile.android.ApiBridge
 import com.j2pmobile.android.ApiResult
+import com.j2pmobile.android.MediaKind
 import com.j2pmobile.android.NoticeCenter
+import com.j2pmobile.android.ProviderState
 import com.j2pmobile.android.NoticeData
 import com.j2pmobile.android.PdfMeta
 import com.j2pmobile.android.Platform
@@ -110,13 +112,17 @@ fun AppShell(onRecreate: () -> Unit) {
     var themeMode by remember { mutableStateOf(ThemeMode.SYSTEM) }
     var stack by remember { mutableStateOf(listOf(AppRoute.Explore)) }
     val explore = remember { ExploreState() }
+    val pixivExplore = remember { PixivExploreState() }
     val download = remember { DownloadState() }
     val queue = remember { QueueState() }
     val account = remember { AccountState() }
     val sync = remember { SyncState() }
     val favorite = remember { FavoriteState() }
     val search = remember { SearchState() }
+    val pixivSearch = remember { PixivSearchState() }
+    val pixivResults = remember { PixivSearchResultsState() }
     val ranking = remember { RankingState() }
+    val artist = remember { ArtistState() }
     val tagFavorite = remember { TagFavoriteState() }
     val history = remember { HistoryState() }
     val explorer = remember { ExplorerState() }
@@ -125,6 +131,9 @@ fun AppShell(onRecreate: () -> Unit) {
     val pageCache = remember { PageCache() }
     val updateCenter = remember { UpdateCenter(context, scope) }
     var albumId by remember { mutableStateOf("") }
+    var albumSource by remember { mutableStateOf("jm") }
+    var exploreSource by remember { mutableStateOf("jm") }
+    var providers by remember { mutableStateOf<List<ProviderState>>(emptyList()) }
     val current = stack.last()
 
     // 阅读器标题点击后的资料弹窗（在线本子 / 本地 PDF / 图片文件夹统一成同一组字段）
@@ -147,6 +156,70 @@ fun AppShell(onRecreate: () -> Unit) {
     /** 删除已下载的热更补丁目录（清除补丁的唯一落点；删除后必须重启）。 */
     fun clearHotfixDir() {
         File(Platform.configDir(), "hotfix").deleteRecursively()
+    }
+
+    /** 打开作品详情：同步记录来源，供详情页按源请求与隐藏 JM 专有动作。 */
+    fun openAlbum(source: String, id: String) {
+        albumSource = source
+        albumId = id
+        stack = stack + AppRoute.Album
+    }
+
+    /** 打开榜单页：按来源与类别进入（Pixiv 主页的「查看更多」/ 禁漫日周月榜共用）。 */
+    fun openRanking(source: String, kind: String, content: String) {
+        ranking.open(kind, source, content)
+        stack = stack + AppRoute.Ranking
+    }
+
+    /** 打开画师主页：栈里只保留一份画师页，避免「画师 A → 作品 → 画师 B」返回时看到错位数据。 */
+    fun openArtist(uid: String) {
+        val id = uid.trim()
+        if (id.isEmpty()) return
+        artist.open(id)
+        stack = stack.filterNot { it == AppRoute.Artist || it == AppRoute.ArtistWorks } + AppRoute.Artist
+    }
+
+    /** 画师页「查看全部」：进入该画师的全部作品子页（标签筛选 + 加载更多）。 */
+    fun openArtistWorks() {
+        if (artist.uid.isBlank()) return
+        stack = stack + AppRoute.ArtistWorks
+    }
+
+    /** 记录 Pixiv 搜索历史并进入结果页（标签进入带标签页头；关键词默认插画 tab）。 */
+    fun openPixivResults(keyword: String, category: String = MediaKind.ILLUST, fromTag: Boolean = false) {
+        val word = keyword.trim()
+        if (word.isEmpty()) return
+        pixivSearch.history = PixivSearchHistory.add(context, word)
+        pixivSearch.input = word
+        pixivResults.open(word, category, fromTag)
+        stack = stack + AppRoute.PixivSearchResults
+    }
+
+    /** 结果页内点击相关标签：原地重新搜索，不重复压栈。 */
+    fun switchPixivResultTag(tag: String) {
+        val word = tag.trim()
+        if (word.isEmpty()) return
+        pixivSearch.history = PixivSearchHistory.add(context, word)
+        pixivSearch.input = word
+        pixivResults.open(word, pixivResults.category, true)
+    }
+
+    /** 打开 Pixiv 搜索落地页（AppBar 搜索图标进入）。 */
+    fun openPixivSearchLanding() {
+        pixivSearch.input = ""
+        pixivSearch.typed = PixivTypedSuggest()
+        stack = stack + AppRoute.PixivSearch
+    }
+
+    /** 结果页清空：有关联落地页就退回，否则用落地页替换当前结果页。 */
+    fun clearPixivSearch() {
+        pixivSearch.input = ""
+        pixivSearch.typed = PixivTypedSuggest()
+        if (stack.size >= 2 && stack[stack.size - 2] == AppRoute.PixivSearch) {
+            stack = stack.dropLast(1)
+        } else {
+            stack = stack.dropLast(1) + AppRoute.PixivSearch
+        }
     }
 
     /** 关掉阅读会话：清掉状态并让 Python 释放句柄（缓存随之回收）。 */
@@ -214,6 +287,14 @@ fun AppShell(onRecreate: () -> Unit) {
             delay(AUTO_UPDATE_DELAY_MS)
             val channel = app.optString("update_channel").ifEmpty { Updater.CHANNEL_STABLE }
             updateCenter.check(channel, manual = false)
+        }
+    }
+
+    // 内容源能力清单：供探索页来源胶囊渲染（失败时 UI 用内置「禁漫 / Pixiv」兜底）
+    LaunchedEffect(Unit) {
+        when (val result = ApiBridge.providersState()) {
+            is ApiResult.Ok -> providers = result.value
+            is ApiResult.Err -> Unit
         }
     }
 
@@ -302,6 +383,14 @@ fun AppShell(onRecreate: () -> Unit) {
                                     overflow = TextOverflow.Ellipsis,
                                 )
 
+                                current == AppRoute.PixivSearchResults &&
+                                    pixivResults.keyword.isNotEmpty() -> Text(
+                                    text = pixivResults.keyword,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+
                                 else -> Text(stringResource(current.titleRes))
                             }
                         },
@@ -316,6 +405,15 @@ fun AppShell(onRecreate: () -> Unit) {
                             }
                         },
                         actions = {
+                            // Pixiv 探索主页：顶栏搜索入口（禁漫探索沿用页内搜索框，不在此重复）
+                            if (current == AppRoute.Explore && exploreSource == "pixiv") {
+                                IconButton(onClick = { openPixivSearchLanding() }) {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_search),
+                                        contentDescription = stringResource(R.string.btn_search),
+                                    )
+                                }
+                            }
                             if (current == AppRoute.Account) {
                                 // 顶栏右侧：同步（云朵，不带文字无底框）在设置齿轮左侧
                                 IconButton(onClick = { stack = stack + AppRoute.Sync }) {
@@ -348,7 +446,7 @@ fun AppShell(onRecreate: () -> Unit) {
                                 }
                             }
                             // 切换加载源：资源管理器除外；阅读相关页面只在看在线本子时显示
-                            if (showsSourceButton(current, reader)) {
+                            if (showsSourceButton(current, reader, exploreSource, albumSource, ranking.source)) {
                                 IconButton(onClick = { sourceOpen = true }) {
                                     Icon(
                                         painter = painterResource(R.drawable.ic_bolt),
@@ -391,28 +489,44 @@ fun AppShell(onRecreate: () -> Unit) {
                     .padding(padding)
             ) {
                 when (current) {
-                    AppRoute.Explore -> ExploreScreen(
-                        state = explore,
-                        onOpenAlbum = { id ->
-                            albumId = id
-                            stack = stack + AppRoute.Album
+                    AppRoute.Explore -> ExploreHubScreen(
+                        providers = providers,
+                        selectedSource = exploreSource,
+                        onSelectSource = { exploreSource = it },
+                        jmContent = {
+                            ExploreScreen(
+                                state = explore,
+                                onOpenAlbum = { id -> openAlbum("jm", id) },
+                                // 主页只做榜单入口（保持 SFW），进入榜单页才拉取内容
+                                onOpenRanking = { kind -> openRanking("jm", kind, "illust") },
+                                modifier = Modifier.fillMaxSize(),
+                            )
                         },
-                        // 主页只做榜单入口（保持 SFW），进入榜单页才拉取内容
-                        onOpenRanking = { kind ->
-                            ranking.open(kind)
-                            stack = stack + AppRoute.Ranking
+                        pixivContent = {
+                            PixivExploreScreen(
+                                state = pixivExplore,
+                                onOpenAlbum = { id -> openAlbum("pixiv", id) },
+                                onOpenRanking = { content -> openRanking("pixiv", "day", content) },
+                                onOpenTagSearch = { tag, category ->
+                                    openPixivResults(tag, category, fromTag = true)
+                                },
+                                modifier = Modifier.fillMaxSize(),
+                            )
                         },
                         modifier = Modifier.fillMaxSize(),
                     )
 
                     AppRoute.Album -> AlbumScreen(
                         albumId = albumId,
+                        source = albumSource,
                         cache = pageCache,
                         queue = queue,
                         // 下载选项只在下载页真正加载过之后才落盘：否则会把默认值覆盖到用户配置上
                         saveDownloadConf = {
                             if (download.loaded) ApiBridge.updateConfig(download.confPatch())
                         },
+                        // 单章节本子直接下载时用下载页的「合并所有章节」开关决定模式
+                        mergeMode = { download.mergeChapters },
                         onAddToDownloadList = { id ->
                             val ids = parseIds(download.idsText)
                             if (!ids.contains(id)) {
@@ -425,6 +539,27 @@ fun AppShell(onRecreate: () -> Unit) {
                             stack = stack + AppRoute.Search
                         },
                         onOpenReader = { openReader(it) },
+                        onPixivTag = { tag, category ->
+                            openPixivResults(tag, category, fromTag = true)
+                        },
+                        onOpenRelatedAlbum = { id -> openAlbum("pixiv", id) },
+                        onOpenArtist = { uid -> openArtist(uid) },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+
+                    AppRoute.Artist -> ArtistScreen(
+                        state = artist,
+                        allWorks = false,
+                        onOpenAlbum = { id -> openAlbum("pixiv", id) },
+                        onOpenAllWorks = { openArtistWorks() },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+
+                    AppRoute.ArtistWorks -> ArtistScreen(
+                        state = artist,
+                        allWorks = true,
+                        onOpenAlbum = { id -> openAlbum("pixiv", id) },
+                        onOpenAllWorks = {},
                         modifier = Modifier.fillMaxSize(),
                     )
 
@@ -442,10 +577,7 @@ fun AppShell(onRecreate: () -> Unit) {
 
                     AppRoute.Account -> AccountScreen(
                         state = account,
-                        onOpenAlbum = { id ->
-                            albumId = id
-                            stack = stack + AppRoute.Album
-                        },
+                        onOpenAlbum = { id -> openAlbum("jm", id) },
                         onOpenFavorites = { stack = stack + AppRoute.Favorite },
                         onOpenTagFavorites = {
                             tagFavorite.reset()
@@ -465,28 +597,42 @@ fun AppShell(onRecreate: () -> Unit) {
 
                     AppRoute.Favorite -> FavoriteScreen(
                         state = favorite,
-                        onOpenAlbum = { id ->
-                            albumId = id
-                            stack = stack + AppRoute.Album
-                        },
+                        onOpenAlbum = { id -> openAlbum("jm", id) },
                         modifier = Modifier.fillMaxSize(),
                     )
 
                     AppRoute.Search -> SearchScreen(
                         state = search,
-                        onOpenAlbum = { id ->
-                            albumId = id
-                            stack = stack + AppRoute.Album
+                        onOpenAlbum = { id -> openAlbum("jm", id) },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+
+                    AppRoute.PixivSearch -> PixivSearchScreen(
+                        state = pixivSearch,
+                        onSearchKeyword = { word ->
+                            openPixivResults(word, MediaKind.ILLUST, fromTag = false)
                         },
+                        onSearchTag = { tag, category ->
+                            openPixivResults(tag, category, fromTag = true)
+                        },
+                        onOpenAlbum = { id -> openAlbum("pixiv", id) },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+
+                    AppRoute.PixivSearchResults -> SearchResultsScreen(
+                        state = pixivResults,
+                        onOpenAlbum = { id -> openAlbum("pixiv", id) },
+                        onClear = { clearPixivSearch() },
+                        onSwitchTag = { tag -> switchPixivResultTag(tag) },
+                        // Task 2.13 画师页接通
+                        onOpenArtist = { uid, _ -> openArtist(uid) },
                         modifier = Modifier.fillMaxSize(),
                     )
 
                     AppRoute.Ranking -> RankingScreen(
                         state = ranking,
-                        onOpenAlbum = { id ->
-                            albumId = id
-                            stack = stack + AppRoute.Album
-                        },
+                        onOpenAlbum = { source, id -> openAlbum(source, id) },
+                        providers = providers,
                         modifier = Modifier.fillMaxSize(),
                     )
 
@@ -502,10 +648,7 @@ fun AppShell(onRecreate: () -> Unit) {
 
                     AppRoute.History -> HistoryScreen(
                         state = history,
-                        onOpenAlbum = { id ->
-                            albumId = id
-                            stack = stack + AppRoute.Album
-                        },
+                        onOpenAlbum = { id -> openAlbum("jm", id) },
                         modifier = Modifier.fillMaxSize(),
                     )
 
@@ -556,6 +699,9 @@ fun AppShell(onRecreate: () -> Unit) {
                             pageCache.clear()
                             ExplorerCoverCache.clear()
                             explore.reset()
+                            pixivExplore.reset()
+                            pixivSearch.reset()
+                            pixivResults.reset()
                             account.preview = null
                             account.previewError = null
                             account.tagPreview = null
@@ -793,8 +939,20 @@ private const val AUTO_UPDATE_DELAY_MS = 2500L
  * 探索 / 下载 / 账号及其所有子页面都有；资源管理器除外（本地文件不联网）。
  * 阅读相关页面只在看**在线本子**时显示 —— 经资源管理器打开的本地漫画不显示。
  */
-private fun showsSourceButton(route: AppRoute, reader: ReaderState): Boolean {
+private fun showsSourceButton(
+    route: AppRoute,
+    reader: ReaderState,
+    exploreSource: String,
+    albumSource: String,
+    rankingSource: String,
+): Boolean {
     if (route == AppRoute.Explorer) return false
+    // 加载源是 JM 的域名节点：当前上下文不是禁漫时隐藏（2.9 起探索/Pixiv 详情/榜单）
+    if (route == AppRoute.Explore && exploreSource != "jm") return false
+    if (route == AppRoute.Album && albumSource != "jm") return false
+    if (route == AppRoute.Ranking && rankingSource != "jm") return false
+    if (route == AppRoute.PixivSearch || route == AppRoute.PixivSearchResults) return false
+    if (route == AppRoute.Artist || route == AppRoute.ArtistWorks) return false
     val readerPage = route == AppRoute.Reader || route == AppRoute.ReaderSettings ||
         route == AppRoute.Bookmarks
     if (readerPage) return reader.source?.online == true

@@ -55,11 +55,24 @@ def _ok(**kwargs):
 
 
 def _fail(exc):
-    return json.dumps({
+    payload = {
         "ok": False,
         "error": "%s: %s" % (type(exc).__name__, exc),
         "traceback": traceback.format_exc(),
-    }, ensure_ascii=False)
+    }
+    # Provider 统一错误分类随 JSON 回传给界面（code：auth_required / challenge_required /
+    # rate_limited / not_found / network / unsupported；429 另带 retry_after 秒数）
+    try:
+        from core.net import ProviderError
+        if isinstance(exc, ProviderError):
+            payload["code"] = exc.kind
+            payload["retry_after"] = exc.retry_after
+            payload["status"] = exc.status
+            if exc.message:
+                payload["message"] = exc.message
+    except Exception:
+        pass
+    return json.dumps(payload, ensure_ascii=False)
 
 
 def _remove_quietly(path):
@@ -85,7 +98,15 @@ _LOG_TEXTS = {
         "log_task_done": "已完成 [{id}]：{pdfs} 个 PDF",
         "log_download_failed": "下载失败 [{id}]：{error}",
         "log_retry_with_login": "以下本子需要登录才能查看，正用登录状态重试：{ids}",
-        "log_cancel_cleaned": "已取消 [{id}]，并清理本任务未完成的文件：{images} 张图片、{pdfs} 个 PDF（已移入回收站）",
+        "log_merge_retry": "重新合并 [{id}]（不重新下载）",
+        "log_merge_failed": "合并失败 [{id}]：{error}（可在任务中心选择重试或跳过）",
+        "log_merge_skipped": "已跳过合并 [{id}]，各章产物按单独下载保留",
+        "log_abort_skip_finalize": "已按暂停 / 取消要求停下 [{id}]：不再整理产物，暂存内容留待继续",
+        "log_resume_cache_hits": "[{id}] 本轮复用已下好的图片 {count} 张（命中缓存，不重复下载）",
+        "log_auto_retry_gaps": "[{id}] 有页面没下成（{error}），自动再补一轮：已下好的走缓存，只补缺失的页",
+        "log_enqueued_merge": "已加入下载队列：合并整本 [{ids}]（整本 1 条任务）",
+        "log_enqueued_separate": "已加入下载队列：按章节单独下载 [{ids}]（共 {count} 条任务）",
+        "log_cancel_cleaned": "已取消 [{id}]，并清理本任务未完成的文件：{images} 张图片、{pdfs} 个 PDF（已删除）",
         "log_cancel_kept_folder": "以下文件夹里还有本任务没写过、属于既有下载的文件，已保留：{path}",
         "log_cancel_clean_failed": "清理取消任务的未完成文件失败（可到资源管理器手动删除）：{error}",
         "log_sending_mail": "正在发送邮件...",
@@ -102,7 +123,15 @@ _LOG_TEXTS = {
         "log_task_done": "已完成 [{id}]：{pdfs} 個 PDF",
         "log_download_failed": "下載失敗 [{id}]：{error}",
         "log_retry_with_login": "以下本子需要登入才能查看，正用登入狀態重試：{ids}",
-        "log_cancel_cleaned": "已取消 [{id}]，並清理本任務未完成的檔案：{images} 張圖片、{pdfs} 個 PDF（已移入資源回收筒）",
+        "log_merge_retry": "重新合併 [{id}]（不重新下載）",
+        "log_merge_failed": "合併失敗 [{id}]：{error}（可在任務中心選擇重試或略過）",
+        "log_merge_skipped": "已略過合併 [{id}]，各章產物按單獨下載保留",
+        "log_abort_skip_finalize": "已依暫停 / 取消要求停下 [{id}]：不再整理產物，暫存內容留待繼續",
+        "log_resume_cache_hits": "[{id}] 本輪重用已下好的圖片 {count} 張（命中快取，不重複下載）",
+        "log_auto_retry_gaps": "[{id}] 有頁面沒下成（{error}），自動再補一輪：已下好的走快取，只補缺失的頁",
+        "log_enqueued_merge": "已加入下載佇列：合併整本 [{ids}]（整本 1 條任務）",
+        "log_enqueued_separate": "已加入下載佇列：按章節單獨下載 [{ids}]（共 {count} 條任務）",
+        "log_cancel_cleaned": "已取消 [{id}]，並清理本任務未完成的檔案：{images} 張圖片、{pdfs} 個 PDF（已刪除）",
         "log_cancel_kept_folder": "以下資料夾裡還有本任務沒寫過、屬於既有下載的檔案，已保留：{path}",
         "log_cancel_clean_failed": "清理取消任務的未完成檔案失敗（可到資源管理器手動刪除）：{error}",
         "log_sending_mail": "正在傳送郵件...",
@@ -119,7 +148,15 @@ _LOG_TEXTS = {
         "log_task_done": "Finished [{id}]: {pdfs} PDF(s)",
         "log_download_failed": "Download failed [{id}]: {error}",
         "log_retry_with_login": "These comics need sign-in, retrying with your account: {ids}",
-        "log_cancel_cleaned": "Canceled [{id}] and cleaned this task's unfinished files: {images} image(s), {pdfs} PDF(s) (moved to Recycle Bin)",
+        "log_merge_retry": "Re-merging [{id}] (no re-download)",
+        "log_merge_failed": "Merge failed [{id}]: {error} (retry or skip it in the Task Center)",
+        "log_merge_skipped": "Skipped merging [{id}]; chapter outputs kept as separate downloads",
+        "log_abort_skip_finalize": "Stopped [{id}] as requested (pause/cancel): no finalizing, partial content kept for resuming",
+        "log_resume_cache_hits": "[{id}] reused {count} already-downloaded image(s) from the cache (no re-download)",
+        "log_auto_retry_gaps": "[{id}] some pages failed ({error}); retrying once more — cached pages are reused, only the missing ones are fetched",
+        "log_enqueued_merge": "Queued: merge whole album [{ids}] (1 task for the album)",
+        "log_enqueued_separate": "Queued: download chapter by chapter [{ids}] ({count} tasks)",
+        "log_cancel_cleaned": "Canceled [{id}] and deleted this task's unfinished files: {images} image(s), {pdfs} PDF(s)",
         "log_cancel_kept_folder": "Kept a folder that still holds files not written by this task (previously downloaded): {path}",
         "log_cancel_clean_failed": "Failed to clean unfinished files of the canceled task (delete them manually in the Explorer): {error}",
         "log_sending_mail": "Sending email...",
@@ -187,6 +224,17 @@ def init(base_dir, config_dir, log_level="INFO"):
         python_version = sys.version.split()[0]
         _logger.info("Python %s 就绪", python_version)
         _logger.info("配置目录：%s", config.config_dir())
+        # 配置文件格式自动升级（旧版配置补齐新字段）在 config.load_conf() 里完成，
+        # 这里先读一次触发升级，避免首次用到配置的时机过晚。
+        try:
+            config.load_conf()
+        except Exception:
+            _logger.debug("配置读取失败", exc_info=True)
+        # 旧版本把书签写在下载目录根，这里自动迁进 .bookmark/（失败不影响启动）
+        try:
+            migrate_bookmarks()
+        except Exception:
+            _logger.debug("书签目录迁移失败", exc_info=True)
         # 队列在首次用到时惰性创建（见 _queue_instance），这里提前建好以便启动即恢复
         _queue_instance()
         # 把已保存账号的凭据装进内存：否则重启后界面显示「已登录」，实际请求却是游客
@@ -226,12 +274,24 @@ def update_config(partial_json):
         return _fail(exc)
 
 
+def proxy_test():
+    """测试当前 ``network.proxy`` 配置的连通性。
+
+    结果放在 ``result`` 子对象里（``{ok, type, host, port, message}``）；
+    外层 ``ok=True`` 只表示调用成功，避免与代理连通与否的 ``ok`` 混淆。
+    """
+    try:
+        from core import net
+        result = net.proxy_test(config.load_conf())
+        return _ok(result=result, config_path=config.conf_path())
+    except Exception as exc:
+        return _fail(exc)
+
+
 # ---------------------------------------------------------------------------
 # 探索页（检索）
 # ---------------------------------------------------------------------------
 
-_search_client = None
-_search_epoch = -1              # 建上面这个客户端时的加载源代次（切源后重建）
 _search_cache = {}              # (key, lib_page) -> (items, total)：检索库页缓存
 _ranking_cache = {}             # (key, lib_page) -> (items, total)：榜单库页缓存
 _SEARCH_CACHE_MAX = 12          # 检索库页缓存上限（一库页 80 条）
@@ -242,20 +302,20 @@ _SEARCH_CACHE_MAX = 12          # 检索库页缓存上限（一库页 80 条）
 _SEARCH_PER_UI_PAGE = 18        # 界面每页条数（库每页 80 条，非整除，需跨库页拼接）
 
 
+def _provider(source="jm"):
+    """按内容源取 Provider（未知来源抛 ``ProviderError``，由调用方的 ``_fail`` 映射）。"""
+    from core.providers import registry
+    return registry.get(source)
+
+
 def _search_client_instance():
-    """复用同一个检索客户端。
+    """复用同一个检索客户端（禁漫 Provider 持有的那个）。
 
     每次 ``new_jm_client`` 都要先请求一次 ``/setting``（还要维护域名与 cookies），
     逐页新建的代价不小；检索只读，复用一个是安全的。切换加载源后按代次重建，
     否则新请求仍会走旧域名。
     """
-    global _search_client, _search_epoch
-    from core import sources
-    from core import explore as explore_mod
-    if _search_client is None or _search_epoch != sources.epoch():
-        _search_client = explore_mod.new_client(config.load_conf())
-        _search_epoch = sources.epoch()
-    return _search_client
+    return _provider("jm").jm_client()
 
 
 def _cached_lib_page(cache, key, lib_page, loader, max_size=_SEARCH_CACHE_MAX):
@@ -269,19 +329,21 @@ def _cached_lib_page(cache, key, lib_page, loader, max_size=_SEARCH_CACHE_MAX):
     return entry
 
 
-def _ui_window(cache, key, ui_page, loader):
-    """把「库每页 80 条」切成界面第 ui_page 页（每页 18 条）。
+def _ui_window(cache, key, ui_page, loader, lib_page_size, per=_SEARCH_PER_UI_PAGE):
+    """把「源每页 ``lib_page_size`` 条」切成界面第 ``ui_page`` 页（每页 ``per`` 条）。
 
-    80 不是 18 的整数倍，窗口可能跨两个库页，因此按全局偏移取、必要时拼接下一库页。
+    ``loader(lib_page)`` 返回统一的 ``SearchPage``（items/total/last_page/has_more/capped）。
+    库页大小不是 18 的整数倍时，界面窗口可能跨两个库页，因此按全局偏移取、必要时拼接下一库页。
 
     **必须去重**：结果很少的检索（例如某个角色全站只有 1 本）在越界库页上，
     站点会把同一本又返回一次；若原样拼进窗口，界面就会拿到两条 id 相同的条目，
     而网格按 id 作 key —— 重复 key 会让 Compose 直接抛异常闪退。
     这里按 id 去重，并在某页没有新条目时立即停止，避免无谓请求与死循环。
+
+    返回 ``(items, meta)``；``meta`` 含 total / last_page / accessible_total / capped /
+    has_more / max_pages / extra（最后一个库页的页面级附加信息，如榜单日期）。
     """
-    from core import explore as explore_mod
-    per = _SEARCH_PER_UI_PAGE
-    lib_page_size = explore_mod.LIB_PAGE_SIZE
+    lib_page_size = max(1, int(lib_page_size or 1))
     global_start = (ui_page - 1) * per
     lib_page = global_start // lib_page_size + 1
     offset = global_start % lib_page_size
@@ -289,72 +351,488 @@ def _ui_window(cache, key, ui_page, loader):
     window = []
     seen = set()
     probe = lib_page
-    total = 0
+    meta = {
+        "total": 0,
+        "last_page": 0,
+        "accessible_total": None,
+        "capped": False,
+        "has_more": False,
+        "max_pages": None,
+        "extra": {},
+    }
+    reached_end = False
     while len(window) < offset + per:
-        items, total = _cached_lib_page(cache, key, probe, loader)
+        page = _cached_lib_page(cache, key, probe, loader)
+        if page is None:
+            reached_end = True
+            break
+        meta["total"] = int(getattr(page, "total", 0) or 0)
+        meta["last_page"] = int(getattr(page, "last_page", 0) or 0)
+        if getattr(page, "accessible_total", None) is not None:
+            meta["accessible_total"] = page.accessible_total
+        meta["capped"] = bool(getattr(page, "capped", False))
+        page_extra = getattr(page, "extra", None) or {}
+        if page_extra:
+            meta["extra"] = dict(page_extra)
+        if page_extra.get("max_pages"):
+            meta["max_pages"] = int(page_extra["max_pages"])
+        elif meta["last_page"]:
+            meta["max_pages"] = meta["last_page"]
         fresh = []
-        for item in items:
-            album_id = str(item.get("id") or "")
-            if album_id in seen:
+        for item in (getattr(page, "items", None) or []):
+            item_id = str(getattr(item, "id", "") or "")
+            if item_id in seen:
                 continue
-            seen.add(album_id)
+            seen.add(item_id)
             fresh.append(item)
         if not fresh:
+            reached_end = True
             break
         window.extend(fresh)
+        last_page = meta["last_page"]
+        has_more_flag = getattr(page, "has_more", None)
+        if last_page and probe >= last_page:
+            reached_end = True
+            break
+        if has_more_flag is False:
+            reached_end = True
+            break
         probe += 1
-    return window[offset:offset + per], total
+    out = window[offset:offset + per]
+    limit_total = meta["accessible_total"] if meta["accessible_total"] is not None else meta["total"]
+    if len(out) < per:
+        has_more = False
+    elif limit_total:
+        has_more = (global_start + per) < limit_total
+    else:
+        has_more = not reached_end
+    meta["has_more"] = bool(has_more)
+    return out, meta
 
 
-def _search_lib_page(explore_mod, mode, keyword, sort, time, lib_page):
-    page_obj = explore_mod.search(_search_client_instance(), mode, keyword,
-                                  lib_page, sort, time)
-    return explore_mod.to_items(page_obj), int(getattr(page_obj, "total", 0) or 0)
+def _work_json(item):
+    """统一 ``WorkItem`` → 界面条目 dict（带来源/类型/封面与卡片所需字段）。"""
+    extra = item.extra or {}
+    data = {
+        "id": str(item.id or ""),
+        "name": item.title or "",
+        "author": item.author or "",
+        "author_id": item.author_id or "",
+        "cover_url": item.cover_url or "",
+        "source": item.source or "",
+        "kind": item.kind or "",
+    }
+    if item.illust_type is not None:
+        data["illust_type"] = int(item.illust_type)
+    data["r18"] = bool(item.r18)
+    if item.tags:
+        data["tags"] = list(item.tags)
+    for key in (
+        "rank", "yes_rank", "page_count", "width", "height", "view_count",
+        "bookmark_count", "rating_count", "text_count", "word_count",
+        "reading_time", "create_date", "update_date", "date_text",
+        "series_title", "genre", "series_id", "is_original", "ai_type",
+        "description", "profile_image_url", "is_bookmarked", "upload_timestamp",
+    ):
+        if key in extra and extra[key] is not None:
+            data[key] = extra[key]
+    return data
 
 
-def explore_search(mode, keyword, ui_page, sort, time):
-    """探索页检索：按「库页 80 条 / 界面页 18 条」取一页。
+def _legacy_search_items(page):
+    """``SearchPage.items``（统一 WorkItem）→ 检索条目 dict（``_item_json`` 消费）。
+
+    禁漫保持旧结构（id/name/author/cover），其它源带来源与卡片字段。
+    """
+    rows = []
+    for item in page.items:
+        if str(getattr(item, "source", "") or "jm") == "jm":
+            rows.append({"id": item.id, "name": item.title, "author": item.author, "cover": None})
+        else:
+            rows.append(_work_json(item))
+    return rows
+
+
+def _search_page_meta_json(meta):
+    """``_ui_window`` 的 meta → 界面附加字段（仅非禁漫返回，避免改动 JM 旧输出）。"""
+    return {
+        "capped": bool(meta.get("capped")),
+        "accessible_total": meta.get("accessible_total"),
+        "last_page": int(meta.get("last_page") or 0),
+        "max_pages": meta.get("max_pages"),
+        "has_more": bool(meta.get("has_more")),
+    }
+
+
+def explore_search(mode, keyword, ui_page, sort, time, source="jm", date_start="", date_end=""):
+    """探索页检索：按「源库页 / 界面页 18 条」取一页。
 
     **封面只回传 URL**，由 Kotlin 侧原生取图并缓存 —— 图片处理优先原生，
-    也避免把图片字节来回跨 JNI。
+    也避免把图片字节来回跨 JNI。``source`` 缺省 ``jm``（兼容旧调用方）。
+    ``date_start``/``date_end``（``YYYY-MM-DD``，可选）用于支持日期范围筛选的源（Pixiv）。
     """
     try:
         from core import explore as explore_mod
 
+        provider = _provider(source)
         ui_page = max(1, int(ui_page))
-        key = (str(mode), str(keyword), str(sort), str(time))
-        loader = lambda lib_page: _search_lib_page(  # noqa: E731
-            explore_mod, mode, keyword, sort, time, lib_page)
-        window, total = _ui_window(_search_cache, key, ui_page, loader)
-        return _ok(items=[_item_json(item) for item in window],
-                   total=total, ui_page=ui_page)
+        date_range = None
+        if str(date_start or "").strip() or str(date_end or "").strip():
+            date_range = {"start": str(date_start or "").strip(), "end": str(date_end or "").strip()}
+        key = (str(source), str(mode), str(keyword), str(sort), str(time),
+               str(date_start or ""), str(date_end or ""))
+        lib_page_size = int(getattr(provider, "search_page_size", explore_mod.LIB_PAGE_SIZE))
+
+        def loader(lib_page):
+            return provider.search(keyword=keyword, page=lib_page, sort=sort, time=time,
+                                   mode=mode, date_range=date_range)
+
+        window, meta = _ui_window(_search_cache, key, ui_page, loader, lib_page_size)
+        payload = dict(items=[_item_json_from_work(item) for item in window],
+                       total=meta["total"], ui_page=ui_page)
+        if str(getattr(provider, "source", "") or "jm") != "jm":
+            payload.update(_search_page_meta_json(meta))
+            payload["source"] = provider.source
+        return _ok(**payload)
     except Exception as exc:
         return _fail(exc)
 
 
-def ranking(kind, ui_page=1):
-    """榜单（日 / 周 / 月）：取一页（界面每页 18 条，库每页 80 条）。"""
+def ranking(kind, ui_page=1, source="jm", content="illust", date=""):
+    """榜单：取一页（界面每页 18 条；禁漫库每页 80 条、Pixiv 每页 50 条）。
+
+    ``source`` 缺省 ``jm``；``content``（``illust``/``manga``/``novel``）与 ``date``
+    仅对支持多类别/往期日期的源（Pixiv）生效，禁漫忽略。
+    """
     try:
         from core import explore as explore_mod
 
+        provider = _provider(source)
+        is_jm = str(getattr(provider, "source", "") or "jm") == "jm"
         kind = str(kind or explore_mod.DEFAULT_RANKING)
         ui_page = max(1, int(ui_page))
+        lib_page_size = int(getattr(provider, "ranking_page_size", explore_mod.LIB_PAGE_SIZE))
+        cache_key = (str(source), kind) if is_jm else (
+            str(source), kind, str(content), str(date or ""))
 
         def loader(lib_page):
-            page_obj = explore_mod.ranking(_search_client_instance(), kind, lib_page)
-            return (explore_mod.to_items(page_obj),
-                    int(getattr(page_obj, "total", 0) or 0))
+            if is_jm:
+                return provider.ranking(kind=kind, page=lib_page)
+            return provider.ranking(kind=kind, page=lib_page, content=content,
+                                    date=(str(date).strip() or None))
 
-        window, total = _ui_window(_ranking_cache, kind, ui_page, loader)
-        return _ok(items=[_item_json(item) for item in window],
-                   total=total, ui_page=ui_page)
+        window, meta = _ui_window(_ranking_cache, cache_key, ui_page, loader, lib_page_size)
+        payload = dict(items=[_item_json_from_work(item) for item in window],
+                       total=meta["total"], ui_page=ui_page)
+        if not is_jm:
+            payload.update(_search_page_meta_json(meta))
+            payload["source"] = provider.source
+            page_extra = meta.get("extra") or {}
+            for key in ("content", "mode", "date", "prev_date", "next_date",
+                        "date_range_text", "rank_total", "start", "end",
+                        "h_title", "title"):
+                if page_extra.get(key) not in (None, ""):
+                    payload[key] = page_extra[key]
+        return _ok(**payload)
     except Exception as exc:
         return _fail(exc)
 
 
+def providers_state():
+    """内容源能力清单（界面据此渲染源切换与控件显隐）；字段见 core/providers/base.py Capabilities。"""
+    try:
+        from core.providers import registry
+        return _ok(providers=registry.providers_state())
+    except Exception as exc:
+        return _fail(exc)
 
 
+# ---------------------------------------------------------------------------
+# Pixiv 数据层接口（探索主页 / 搜索 / 排行榜 / 详情相关推荐 / 画师页；
+# 由 core/providers/pixiv/client.py 的 AJAX 能力映射为 JSON，供 UI 任务调用）
+# ---------------------------------------------------------------------------
 
+def _jsonable(value):
+    """把统一数据结构（WorkItem / Tag / dataclass / dict / list）转成 JSON 友好对象。"""
+    from core.providers.base import Tag, WorkItem
+    if isinstance(value, WorkItem):
+        return _work_json(value)
+    if isinstance(value, Tag):
+        return value.to_dict()
+    if hasattr(value, "to_dict"):
+        return _jsonable(value.to_dict())
+    if isinstance(value, dict):
+        return {str(key): _jsonable(val) for key, val in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(val) for val in value]
+    return value
+
+
+def _item_json_from_work(item):
+    """Provider ``WorkItem`` → 界面条目 dict（禁漫走旧结构，其它源带扩展字段）。"""
+    if str(getattr(item, "source", "") or "jm") == "jm":
+        return _item_json({"id": item.id, "name": item.title, "author": item.author})
+    return _item_json(_work_json(item))
+
+
+def _parse_id_list(value):
+    """解析 ID 列表参数：JSON 数组字符串 / 逗号分隔字符串 / 列表。"""
+    if isinstance(value, (list, tuple)):
+        return [str(x).strip() for x in value if str(x or "").strip()]
+    text = str(value or "").strip()
+    if not text:
+        return []
+    if text.startswith("["):
+        try:
+            data = json.loads(text)
+            if isinstance(data, list):
+                return [str(x).strip() for x in data if str(x or "").strip()]
+        except ValueError:
+            pass
+    return [part.strip() for part in text.split(",") if part.strip()]
+
+
+def pixiv_search(keyword, category="artworks", ui_page=1, sort="latest", time="all",
+                 mode="tag", date_start="", date_end=""):
+    """Pixiv 分类搜索（artworks 插画+漫画混合 / manga 仅漫画 / novels 小说）。
+
+    界面每页 18 条；源侧每页 60（小说 30）、最多 10 页。返回附带 ``capped``
+    （是否还有超出源侧上限的结果）与 ``accessible_total``（实际可达条数）及
+    ``has_more``，用于 600 条（小说 300 条）上限提示。
+    """
+    try:
+        provider = _provider("pixiv")
+        cat = str(category or "artworks").strip().lower()
+        if cat not in ("artworks", "illust", "manga", "novels", "novel"):
+            raise ValueError("不支持的搜索分类：%s" % category)
+        ui_page = max(1, int(ui_page))
+        date_range = None
+        if str(date_start or "").strip() or str(date_end or "").strip():
+            date_range = {"start": str(date_start or "").strip(), "end": str(date_end or "").strip()}
+        lib_page_size = 30 if cat in ("novels", "novel") else 60
+        key = ("pixiv-search", cat, str(keyword), str(sort), str(time), str(mode),
+               str(date_start or ""), str(date_end or ""))
+
+        def loader(lib_page):
+            return provider.search_by_category(
+                keyword=keyword, category=cat, page=lib_page, sort=sort, time=time,
+                mode=mode, date_range=date_range)
+
+        window, meta = _ui_window(_search_cache, key, ui_page, loader, lib_page_size)
+        payload = dict(items=[_item_json_from_work(item) for item in window],
+                       total=meta["total"], ui_page=ui_page, source="pixiv",
+                       category=cat)
+        payload.update(_search_page_meta_json(meta))
+        return _ok(**payload)
+    except Exception as exc:
+        return _fail(exc)
+
+
+def pixiv_search_suggestion(word=""):
+    """搜索联想：热门/推荐标签组、推荐作品（经缩略图表映射）与缩略图表。"""
+    try:
+        client = _provider("pixiv").client(config.load_conf())
+        return _ok(**(_jsonable(client.search_suggestion(word=word))))
+    except Exception as exc:
+        return _fail(exc)
+
+
+def pixiv_search_top(word):
+    """搜索落地页：插画/漫画/小说头部结果 + 热门/相关标签 + 标签译名。"""
+    try:
+        client = _provider("pixiv").client(config.load_conf())
+        return _ok(**(_jsonable(client.search_top(word=word))))
+    except Exception as exc:
+        return _fail(exc)
+
+
+def pixiv_search_tags(tag):
+    """标签页头：pixipedia 简介、面包屑相关标签、译名。"""
+    try:
+        client = _provider("pixiv").client(config.load_conf())
+        return _ok(**(_jsonable(client.search_tags(tag=tag))))
+    except Exception as exc:
+        return _fail(exc)
+
+
+def pixiv_home_illust():
+    """探索页插画主页数据：日榜（前 50）+ 随机推荐 10 条 + 热门/推荐标签。"""
+    try:
+        client = _provider("pixiv").client(config.load_conf())
+        ranking = client.ranking(content="illust", mode="daily", p=1)
+        recommend = client.illust_discovery(mode="all", limit=10)
+        suggestion = client.search_suggestion(word="")
+        popular_tags = [row["tag"] for row in (suggestion.get("popular_tags", {}).get("illust") or []) if row.get("tag")]
+        recommend_tags = [row["tag"] for row in (suggestion.get("recommend_tags", {}).get("illust") or []) if row.get("tag")]
+        return _ok(
+            ranking={
+                "date": str((ranking.extra or {}).get("date") or ""),
+                "date_range_text": str((ranking.extra or {}).get("date_range_text") or ""),
+                "items": [_work_json(item) for item in ranking.items],
+                "total": int(ranking.total or 0),
+            },
+            recommend=[_work_json(item) for item in recommend],
+            tags={"popular": popular_tags, "recommend": recommend_tags},
+            source="pixiv",
+        )
+    except Exception as exc:
+        return _fail(exc)
+
+
+def pixiv_home_manga():
+    """探索页漫画主页数据：``/ajax/top/manga``（榜单/标签/分类/编辑推荐 + 缩略图映射）。"""
+    try:
+        client = _provider("pixiv").client(config.load_conf())
+        return _ok(**(_jsonable(client.top_manga(mode="all"))), source="pixiv")
+    except Exception as exc:
+        return _fail(exc)
+
+
+def pixiv_home_novel():
+    """探索页小说主页数据：``/ajax/top/novel``（榜单/推荐/新作/标签/编辑推荐等）。"""
+    try:
+        client = _provider("pixiv").client(config.load_conf())
+        return _ok(**(_jsonable(client.top_novel(mode="all"))), source="pixiv")
+    except Exception as exc:
+        return _fail(exc)
+
+
+def pixiv_artist_info(uid):
+    """画师主页资料：昵称/头像/横幅/签名/外链/关注数/会员标志/关注状态。"""
+    try:
+        client = _provider("pixiv").client(config.load_conf())
+        profile = client.user_info(uid, full=1)
+        return _ok(profile=_jsonable(profile))
+    except Exception as exc:
+        return _fail(exc)
+
+
+def pixiv_artist_works(uid, category="illustmanga", tag="", offset=0, limit=48):
+    """画师作品分页（illustmanga / illust / manga / novels；``tag`` 留空=全部；匿名可用）。"""
+    try:
+        client = _provider("pixiv").client(config.load_conf())
+        cat = str(category or "illustmanga").strip().lower()
+        if cat == "illust":
+            page = client.user_illusts_tag(uid, tag=tag, offset=offset, limit=limit)
+        elif cat == "illustmanga":
+            page = client.user_illustmanga_tag(uid, tag=tag, offset=offset, limit=limit)
+        elif cat == "manga":
+            page = client.user_manga_tag(uid, tag=tag, offset=offset, limit=limit)
+        elif cat in ("novels", "novel"):
+            page = client.user_novels_tag(uid, tag=tag, offset=offset, limit=limit)
+        else:
+            raise ValueError("不支持的画师作品分类：%s" % category)
+        payload = _jsonable(page)
+        payload["items"] = [_work_json(item) for item in page.items]
+        payload["source"] = "pixiv"
+        payload["category"] = cat
+        extra = page.extra or {}
+        payload["offset"] = int(extra.get("offset") or offset or 0)
+        payload["limit"] = int(extra.get("limit") or limit or 48)
+        payload["tag"] = str(extra.get("tag") or tag or "")
+        return _ok(**payload)
+    except Exception as exc:
+        return _fail(exc)
+
+
+def pixiv_artist_tags(uid):
+    """画师标签云（标签 / 译名 / 假名 / 作品数）。"""
+    try:
+        client = _provider("pixiv").client(config.load_conf())
+        return _ok(tags=_jsonable(client.user_tags(uid)), source="pixiv")
+    except Exception as exc:
+        return _fail(exc)
+
+
+def pixiv_artist_latest(uid):
+    """画师最新投稿（插画/漫画 + 小说，仅含详情完整的条目）。"""
+    try:
+        client = _provider("pixiv").client(config.load_conf())
+        latest = client.user_works_latest(uid)
+        return _ok(
+            illusts=[_work_json(item) for item in latest["illusts"]],
+            novels=[_work_json(item) for item in latest["novels"]],
+            source="pixiv",
+        )
+    except Exception as exc:
+        return _fail(exc)
+
+
+def pixiv_artist_profile_top(uid):
+    """画师首屏作品（profile/top：插画 24 + 漫画 2 + 小说）。"""
+    try:
+        client = _provider("pixiv").client(config.load_conf())
+        top = client.user_profile_top(uid)
+        return _ok(
+            illusts=[_work_json(item) for item in top["illusts"]],
+            manga=[_work_json(item) for item in top["manga"]],
+            novels=[_work_json(item) for item in top["novels"]],
+            source="pixiv",
+        )
+    except Exception as exc:
+        return _fail(exc)
+
+
+def pixiv_artist_all_ids(uid):
+    """画师全部作品 ID（profile/all：插画/漫画/小说 + 书签数）。"""
+    try:
+        client = _provider("pixiv").client(config.load_conf())
+        return _ok(**(_jsonable(client.user_profile_all(uid))), source="pixiv")
+    except Exception as exc:
+        return _fail(exc)
+
+
+def pixiv_artist_batch(uid, ids, mode="illusts", work_category="illustManga"):
+    """按 ID 批量取画师作品：``mode="illusts"``（user/{uid}/illusts）或 ``"profile"``（profile/illusts）。"""
+    try:
+        client = _provider("pixiv").client(config.load_conf())
+        id_list = _parse_id_list(ids)
+        if str(mode or "illusts").strip().lower() == "profile":
+            items = client.user_profile_illusts(uid, id_list, work_category=work_category)
+        else:
+            items = client.user_illusts_batch(uid, id_list)
+        return _ok(items=[_work_json(item) for item in items], source="pixiv")
+    except Exception as exc:
+        return _fail(exc)
+
+
+def pixiv_recommend(kind, work_id, limit=10):
+    """详情页相关推荐：``kind="illust"``（插画/漫画相关）或 ``"novel"``（小说相关）。"""
+    try:
+        client = _provider("pixiv").client(config.load_conf())
+        k = str(kind or "illust").strip().lower()
+        if k in ("illust", "artwork", "manga"):
+            data = client.illust_recommend_init(work_id, limit=limit)
+        elif k in ("novel", "novels"):
+            data = client.novel_recommend_init(work_id, limit=limit)
+        else:
+            raise ValueError("不支持的推荐类型：%s" % kind)
+        return _ok(
+            items=[_work_json(item) for item in data["items"]],
+            next_ids=list(data.get("next_ids") or []),
+            details=_jsonable(data.get("details") or {}),
+            kind=k,
+            source="pixiv",
+        )
+    except Exception as exc:
+        return _fail(exc)
+
+
+def pixiv_recommend_batch(kind, ids):
+    """批量取相关推荐（按 ``pixiv_recommend`` 返回的 ``next_ids`` 续批）。"""
+    try:
+        client = _provider("pixiv").client(config.load_conf())
+        id_list = _parse_id_list(ids)
+        k = str(kind or "illust").strip().lower()
+        if k in ("illust", "artwork", "manga"):
+            items = client.illust_recommend_batch(id_list)
+        elif k in ("novel", "novels"):
+            items = client.novel_recommend_batch(id_list)
+        else:
+            raise ValueError("不支持的推荐类型：%s" % kind)
+        return _ok(items=[_work_json(item) for item in items], kind=k, source="pixiv")
+    except Exception as exc:
+        return _fail(exc)
 # ---------------------------------------------------------------------------
 # 设置页：配置导入导出 / 清缓存 / 启动自动签到（第 4 步切片 4b）
 # ---------------------------------------------------------------------------
@@ -465,28 +943,86 @@ def auto_checkin():
 # 本子 ID 搜索（下载页「搜索 ID」）
 # ---------------------------------------------------------------------------
 
-def album_search(album_id):
+_PIXIV_PREFIX_RE = re.compile(r"^pixiv\s*[:：]\s*(\d+)$", re.IGNORECASE)
+_PIXIV_ARTWORK_URL_RE = re.compile(r"pixiv\.net/(?:[a-z]{2}/)?artworks/(\d+)", re.IGNORECASE)
+_PIXIV_NOVEL_URL_RE = re.compile(r"pixiv\.net/(?:[a-z]{2}/)?novel/show\.php\?(?:[^#]*&)?id=(\d+)", re.IGNORECASE)
+
+
+def _parse_pixiv_ref(text):
+    """解析 Pixiv 输入引用：``pixiv:ID`` / 作品 URL / 小说 URL → ``(media, id)``。
+
+    ``media`` 为 ``"illust"`` / ``"novel"`` 或 ``None``（未指定，按插画优先再回退小说）。
+    纯数字不在这里处理（由调用方按当前 source 决定）。
+    """
+    value = str(text or "").strip()
+    if not value:
+        return None
+    match = _PIXIV_PREFIX_RE.match(value)
+    if match:
+        return None, match.group(1)
+    match = _PIXIV_NOVEL_URL_RE.search(value)
+    if match:
+        return "novel", match.group(1)
+    match = _PIXIV_ARTWORK_URL_RE.search(value)
+    if match:
+        return "illust", match.group(1)
+    return None
+
+
+def album_search(album_id, source="jm"):
     """按 ID 取本子详情：返回名称、页数、章节数、标签、官网链接与封面 URL。
 
-    **封面只回传 URL**（由 Kotlin 原生取图），与探索页保持一致。
+    **封面只回传 URL**（由 Kotlin 原生取图），与探索页保持一致。``source`` 缺省 ``jm``。
+    ``album_id`` 支持 Pixiv 引用：``pixiv:ID``、``https://www.pixiv.net/artworks/ID``、
+    ``https://www.pixiv.net/novel/show.php?id=ID``（带这些前缀/链接时自动按 Pixiv 解析）。
     """
     try:
-        aid = str(album_id or "").strip()
-        if not aid:
+        query = str(album_id or "").strip()
+        if not query:
             raise ValueError("请先输入本子 ID")
-        from core.downloader import album_url, cover_url
-        client = _search_client_instance()
-        detail = client.get_album_detail(aid)
-        tags = _extract_tags(detail)
+        source_key = str(source or "jm").strip().lower() or "jm"
+        media = None
+        aid = query
+        pixiv_ref = None
+        if source_key == "pixiv":
+            pixiv_ref = _parse_pixiv_ref(query) if not query.isdigit() else (None, query)
+            if pixiv_ref is None:
+                aid = query
+            else:
+                media, aid = pixiv_ref
+        elif "pixiv" in query.lower():
+            pixiv_ref = _parse_pixiv_ref(query)
+            if pixiv_ref is not None:
+                source_key = "pixiv"
+                media, aid = pixiv_ref
+        provider = _provider(source_key)
+        if str(getattr(provider, "source", "") or "jm") == "pixiv":
+            detail = provider.detail(aid, media=media)
+        else:
+            detail = provider.detail(aid)
+        tag_names = [tag.name for tag in detail.tags]
         result = {
             "id": str(detail.id),
             "name": detail.title,
-            "pages": int(getattr(detail, "page_count", 0) or 0),
-            "chapters": len(detail),
-            "tags": tags,
-            "url": album_url(detail.id),
-            "cover_url": cover_url(detail.id),
+            "pages": int(detail.pages or 0),
+            "chapters": int(detail.chapters or 0),
+            "tags": _tags_text(tag_names, limit=10),
+            "url": detail.url,
+            "cover_url": detail.cover_url,
         }
+        if str(detail.source or "jm") != "jm":
+            extra = detail.extra or {}
+            result.update({
+                "source": detail.source,
+                "kind": detail.kind,
+                "media_type": extra.get("media_type") or ("text" if detail.kind == "novel" else "images"),
+                "illust_type": detail.illust_type,
+                "is_animated": detail.illust_type == 2,
+                "is_r18": bool(detail.is_r18),
+                "reading_time": int(detail.reading_time or 0),
+                "text_count": int(detail.text_count or 0),
+                "downloadable": bool((detail.capabilities or {}).get("download", True)),
+            })
         _logger.info(_t("log_search_result", text="%s %s" % (result["id"], result["name"])))
         return _ok(**result)
     except Exception as exc:
@@ -540,48 +1076,237 @@ _PREVIEW_CACHE_MAX = 3
 _preview_cache = {}
 
 
-def _cache_preview(album_id, pages):
+def _cache_preview(cache_key, pages):
     """把一本本子的预览放进缓存（最近使用排最后），超出上限时丢掉最久没用的那本。"""
-    _preview_cache.pop(album_id, None)
-    _preview_cache[album_id] = pages
+    _preview_cache.pop(cache_key, None)
+    _preview_cache[cache_key] = pages
     while len(_preview_cache) > _PREVIEW_CACHE_MAX:
         _preview_cache.pop(next(iter(_preview_cache)))
 
 
-def album_detail(album_id):
+def _preview_key(source, album_id):
+    """预览缓存键：禁漫保持旧键（仅本子 ID），其它源加前缀避免与禁漫 ID 撞车。"""
+    return album_id if str(source or "jm") == "jm" else "%s:%s" % (source, album_id)
+
+
+def album_detail(album_id, source="jm"):
     """本子详情：标题 / 作者 / 标签 / 角色 / 点赞数 / 观看数 / 页数 / 章节数 / 收藏与点赞状态 + 链接。
 
     标签、作者、角色都回**字符串列表**（供界面渲染成可点击的圆角标签并跳转对应检索）；
     另外保留 ``author``（拼成一行的作者名）与 ``tags``（拼成一行的标签）以兼容旧调用方。
     **封面只回传 URL**（由 Kotlin 原生取图），与探索页、下载页的「搜索 ID」一致。
+    ``source`` 缺省 ``jm``。
     """
     try:
         aid = str(album_id or "").strip()
         if not aid:
             raise ValueError("本子 ID 为空")
-        from core.downloader import album_url, cover_url
-        album = _search_client_instance().get_album_detail(aid)
-        tags = _str_list(getattr(album, "tags", None))
-        authors = _str_list(getattr(album, "authors", None))
-        actors = _str_list(getattr(album, "actors", None))
-        return _ok(
-            id=str(album.album_id),
-            title=album.name or "",
+        provider = _provider(source)
+        detail = provider.detail(aid)
+        tags = _str_list([tag.name for tag in detail.tags])
+        authors = _str_list(detail.author_list)
+        actors = _str_list(detail.actor_list)
+        cached = _chapter_title_cache.get(str(detail.id)) or {}
+        chapter_list = [
+            {
+                "index": row["index"],
+                "photo_id": row["photo_id"],
+                "title": row.get("title") or cached.get(row["photo_id"], ""),
+            }
+            for row in (detail.chapter_list or [])
+        ]
+        result = dict(
+            id=str(detail.id),
+            title=detail.title or "",
             author=", ".join(authors),
             tags=", ".join(tags),
             tag_list=tags,
             author_list=authors,
             actor_list=actors,
-            likes=_count_text(album.likes),
-            views=_count_text(album.views),
-            liked=bool(getattr(album, "liked", False)),
-            comment_count=int(getattr(album, "comment_count", 0) or 0),
-            pages=int(getattr(album, "page_count", 0) or 0),
-            chapters=len(album),
-            favorited=bool(getattr(album, "is_favorite", False)),
-            cover_url=cover_url(album.album_id),
-            url=album_url(album.album_id),
+            likes=detail.extra.get("likes_text", _count_text(detail.likes)),
+            views=detail.extra.get("views_text", _count_text(detail.views)),
+            liked=bool(detail.liked),
+            comment_count=int(detail.comments or 0),
+            pages=int(detail.pages or 0),
+            chapters=int(detail.chapters or 0),
+            chapter_list=chapter_list,
+            favorited=bool(detail.favorited),
+            cover_url=detail.cover_url,
+            url=detail.url,
         )
+        if str(detail.source or "jm") != "jm":
+            result.update(_detail_extra_json(detail))
+        return _ok(**result)
+    except Exception as exc:
+        return _fail(exc)
+
+
+def _detail_extra_json(detail):
+    """非禁漫详情附加字段：统一输出（kind / mediaType / 阅读时长 / 字数 / 能力标志 等）。"""
+    extra = detail.extra or {}
+    media_type = extra.get("media_type") or ("text" if detail.kind == "novel" else "images")
+    return {
+        "source": detail.source,
+        "kind": detail.kind,
+        "media_type": media_type,
+        "author_id": detail.author_id or "",
+        "author_url": detail.author_url or "",
+        "description": detail.description or "",
+        "tags_detail": [tag.to_dict() for tag in (detail.tags or [])],
+        "bookmarks": int(detail.bookmarks or 0),
+        "likes_count": int(detail.likes or 0),
+        "views_count": int(detail.views or 0),
+        "illust_type": detail.illust_type,
+        "is_animated": detail.illust_type == 2,
+        "is_r18": bool(detail.is_r18),
+        "created_at": detail.created_at or "",
+        "reading_time": int(detail.reading_time or 0),
+        "text_count": int(detail.text_count or 0),
+        "word_count": int(detail.word_count or 0),
+        "is_login_only": bool(extra.get("is_login_only")),
+        "series_nav": extra.get("series_nav"),
+        "capabilities": dict(detail.capabilities or {}),
+        "urls": extra.get("urls"),
+    }
+
+
+def novel_detail(album_id, source="pixiv"):
+    """小说详情与正文（含段落块与内嵌图清单）：Pixiv 专用，禁漫不支持。
+
+    返回 ``content``（原文）、``blocks``（换行/``<br />``/``[pixivimage:ID]`` 解析后的
+    渲染块）、``embedded_images`` 与字数/阅读时长/分级/登录门控标志。
+    """
+    try:
+        aid = str(album_id or "").strip()
+        if not aid:
+            raise ValueError("小说 ID 为空")
+        provider = _provider(source or "pixiv")
+        nd = provider.novel_detail(aid)
+        tags = _str_list([tag.name for tag in (nd.tags or [])])
+        result = {
+            "id": str(nd.id),
+            "title": nd.title or "",
+            "author": nd.author or "",
+            "author_id": nd.author_id or "",
+            "author_url": ("https://www.pixiv.net/users/%s" % nd.author_id) if nd.author_id else "",
+            "url": "https://www.pixiv.net/novel/show.php?id=%s" % nd.id,
+            "content": nd.content or "",
+            "blocks": list(nd.text_blocks or []),
+            "embedded_images": dict(nd.embedded_images or {}),
+            "word_count": int(nd.word_count or 0),
+            "character_count": int(nd.character_count or 0),
+            "text_count": int(nd.text_count or 0),
+            "reading_time": int(nd.reading_time or 0),
+            "pages": int(nd.pages or 0),
+            "cover_url": nd.cover_url or "",
+            "description": nd.description or "",
+            "tags": tags,
+            "tag_list": tags,
+            "tags_detail": [tag.to_dict() for tag in (nd.tags or [])],
+            "is_r18": bool(nd.is_r18),
+            "is_login_only": bool(nd.is_login_only),
+            "created_at": nd.created_at or "",
+            "source": nd.source or source or "pixiv",
+            "kind": "novel",
+            "media_type": "text",
+            "extra": dict(nd.extra or {}),
+        }
+        return _ok(**result)
+    except Exception as exc:
+        return _fail(exc)
+
+
+def _chapter_rows(album, selected=()):
+    """本子的章节列表 ``[(章节 ID, 章节序号, 标题), ...]``（可按选中的 ID 过滤）。
+
+    **不联网**：章节列表本来就在本子详情里（jmcomic 的 ``episode_list``）。
+    """
+    if album is None:
+        return []
+    wanted = {str(item) for item in (selected or [])}
+    rows = []
+    try:
+        total = len(album)
+    except Exception:
+        total = 0
+    for index in range(total):
+        try:
+            photo = album.getindex(index)
+        except Exception:
+            continue
+        photo_id = str(getattr(photo, "photo_id", "") or "")
+        if not photo_id or (wanted and photo_id not in wanted):
+            continue
+        rows.append((photo_id, int(getattr(photo, "album_index", 0) or (index + 1)),
+                     str(getattr(photo, "name", "") or "")))
+    return rows
+
+
+def _chapter_list(album):
+    """章节列表（界面选章弹窗用）：序号 / 章节 ID / 标题。
+
+    标题优先用 :func:`album_chapter_titles` 并发取回并缓存的那一份（站点对本子的
+    章节列表常常只给序号，真正的章节名要查一次章节详情才有）。
+    """
+    cached = _chapter_title_cache.get(str(getattr(album, "album_id", ""))) or {}
+    return [{"index": index, "photo_id": photo_id,
+             "title": title or cached.get(photo_id, "")}
+            for photo_id, index, title in _chapter_rows(album)]
+
+
+# 章节标题缓存：album_id -> {photo_id: title}（最近几本，避免无上限增长）
+_chapter_title_cache = {}
+_CHAPTER_TITLE_MAX = 6
+
+
+def _cache_chapter_titles(album_id, titles):
+    cache = _chapter_title_cache.setdefault(str(album_id), {})
+    cache.update(titles or {})
+    while len(_chapter_title_cache) > _CHAPTER_TITLE_MAX:
+        _chapter_title_cache.pop(next(iter(_chapter_title_cache)))
+
+
+def album_chapter_titles(album_id):
+    """并发取本子各章的**真实标题**，返回 ``{章节ID: 标题}``。
+
+    站点对本子的章节列表常常只给序号（真正的章节名要逐章查一次章节详情才有），
+    详情页因此先显示「#序号」。界面在进入详情页时后台调一次，把标题补上 ——
+    并发取（见 ``core.downloader.fetch_chapter_infos``，结果按章节 ID 缓存），
+    几十章也只等最慢那一章。
+
+    顺带把**完整章节列表**（标题 / 起始页 / 页数）写进 :mod:`core.online_reader` 的共享
+    缓存：之后在阅读器里点「章节」或「下载本子」直接命中，**不再重新联网**
+    （用户反馈的「进过详情页，阅读器里还要重新加载章节列表」）。
+    只有全部章节都拿到页数时才写缓存，避免起始页算错。取不到的章节跳过。
+    """
+    try:
+        from core import downloader as downloader_mod
+        from core import online_reader
+        aid = str(album_id or "").strip()
+        if not aid:
+            raise ValueError("本子 ID 为空")
+        album = _search_client_instance().get_album_detail(aid)
+        rows = _chapter_rows(album)
+        infos = downloader_mod.fetch_chapter_infos([row[0] for row in rows])
+        titles = {photo_id: str(info.get("title") or "")
+                  for photo_id, info in infos.items()}
+        titles = {photo_id: title for photo_id, title in titles.items() if title}
+        _cache_chapter_titles(aid, titles)
+        if rows and all(row[0] in infos and infos[row[0]].get("pages") for row in rows):
+            full = []
+            offset = 0
+            for photo_id, index, name in rows:
+                pages = int(infos[photo_id].get("pages") or 0)
+                full.append({
+                    "title": titles.get(photo_id) or name,
+                    "start": offset,
+                    "pages": pages,
+                    "photo_id": photo_id,
+                    "index": index,
+                })
+                offset += pages
+            online_reader.cache_rows(aid, full)
+        return _ok(titles=titles)
     except Exception as exc:
         return _fail(exc)
 
@@ -729,18 +1454,19 @@ def comment_warmup():
         return _ok(warmed=False)
 
 
-def album_preview(album_id):
+def album_preview(album_id, source="jm"):
     """取本子第一话的前几页预览（解码 + 解扰走平台层），缓存字节并只回传每页尺寸。
 
     图片字节留待 :func:`album_preview_page` 逐页取，避免一次调用传几 MB。
+    ``source`` 缺省 ``jm``。
     """
     try:
-        from core.downloader import fetch_preview_images
         aid = str(album_id or "").strip()
         if not aid:
             raise ValueError("本子 ID 为空")
-        pages = fetch_preview_images(config.load_conf(), aid)
-        _cache_preview(aid, pages)
+        provider = _provider(source)
+        pages = provider.preview_pages(aid, conf=config.load_conf())
+        _cache_preview(_preview_key(source, aid), pages)
         return _ok(pages=[
             {"width": int(page["size"][0]), "height": int(page["size"][1])}
             for page in pages
@@ -749,15 +1475,16 @@ def album_preview(album_id):
         return _fail(exc)
 
 
-def album_preview_page(album_id, index):
-    """回传第 index 页预览图的 base64 与尺寸（逐页取，调用方负责解码）。"""
+def album_preview_page(album_id, index, source="jm"):
+    """回传第 index 页预览图的 base64 与尺寸（逐页取，调用方负责解码）。``source`` 缺省 ``jm``。"""
     try:
         aid = str(album_id or "").strip()
-        pages = _preview_cache.get(aid)
+        key = _preview_key(source, aid)
+        pages = _preview_cache.get(key)
         if not pages:
             raise ValueError("预览尚未加载")
         # 读一次就当成「最近使用」：把它挪到末尾，淘汰时不会先丢它
-        _cache_preview(aid, pages)
+        _cache_preview(key, pages)
         page = pages[int(index)]
         return _ok(
             data=base64.b64encode(page["data"]).decode("ascii"),
@@ -1036,19 +1763,37 @@ def account_checkin():
 # ---------------------------------------------------------------------------
 
 def _item_json(item):
-    """搜索 / 收藏条目：封面只回 URL，由 Kotlin 原生取图。"""
+    """搜索 / 收藏条目：封面只回 URL，由 Kotlin 原生取图。
+
+    禁漫输出保持旧结构（id/name/author/cover_url）；其它来源附带
+    ``source/kind/author_id/...`` 等卡片字段（见 :func:`_work_json`）。
+    """
     from core.downloader import cover_url
+    source = str(item.get("source") or "jm")
     album_id = str(item.get("id") or "")
-    try:
-        cover = cover_url(album_id)
-    except Exception:
-        cover = ""
-    return {
+    if source == "jm":
+        try:
+            cover = cover_url(album_id)
+        except Exception:
+            cover = ""
+        return {
+            "id": album_id,
+            "name": item.get("name") or "",
+            "author": item.get("author") or "",
+            "cover_url": cover,
+        }
+    payload = {
         "id": album_id,
         "name": item.get("name") or "",
         "author": item.get("author") or "",
-        "cover_url": cover,
+        "cover_url": item.get("cover_url") or "",
+        "source": source,
     }
+    for key, value in item.items():
+        if key in ("id", "name", "author", "cover_url", "source"):
+            continue
+        payload[key] = value
+    return payload
 
 
 def favorite_preview(limit=0):
@@ -1124,30 +1869,33 @@ def tag_preview(limit=0):
         return _fail(exc)
 
 
-def tag_add(name, folder_id="1"):
-    """收藏一个 tag（可指定收藏夹）。"""
+def tag_add(name, folder_id="1", source="jm"):
+    """收藏一个 tag（可指定收藏夹与来源；同名异源互不覆盖）。"""
     try:
         from core import collection
-        collection.add_tag(str(name or ""), str(folder_id or collection.DEFAULT_FOLDER_ID))
+        collection.add_tag(str(name or ""), str(folder_id or collection.DEFAULT_FOLDER_ID),
+                           source=str(source or collection.DEFAULT_SOURCE))
         return _ok()
     except Exception as exc:
         return _fail(exc)
 
 
-def tag_remove(name):
-    """取消收藏一个 tag。"""
+def tag_remove(name, source="jm"):
+    """取消收藏一个 tag（按来源定位）。"""
     try:
         from core import collection
-        return _ok(removed=collection.remove_tag(str(name or "")))
+        return _ok(removed=collection.remove_tag(str(name or ""),
+                                                 source=str(source or collection.DEFAULT_SOURCE)))
     except Exception as exc:
         return _fail(exc)
 
 
-def tag_move(name, folder_id):
-    """把一个 tag 移到指定收藏夹。"""
+def tag_move(name, folder_id, source="jm"):
+    """把一个 tag 移到指定收藏夹（按来源定位）。"""
     try:
         from core import collection
-        return _ok(moved=collection.move_tag(str(name or ""), str(folder_id or "")))
+        return _ok(moved=collection.move_tag(str(name or ""), str(folder_id or ""),
+                                             source=str(source or collection.DEFAULT_SOURCE)))
     except Exception as exc:
         return _fail(exc)
 
@@ -1172,11 +1920,12 @@ def tag_page(page=1, folder_id="0"):
 # 浏览历史（本地存储，只记本子）
 # ---------------------------------------------------------------------------
 
-def history_add(album_id, name="", author=""):
-    """记录一次本子浏览（详情页加载成功时调用）；重复浏览提到最前。"""
+def history_add(album_id, name="", author="", source="jm"):
+    """记录一次本子浏览（详情页加载成功时调用）；同来源同 ID 重复浏览提到最前。"""
     try:
         from core import collection
-        return _ok(added=collection.history_add(str(album_id or ""), name, author))
+        return _ok(added=collection.history_add(str(album_id or ""), name, author,
+                                                source=str(source or collection.DEFAULT_SOURCE)))
     except Exception as exc:
         return _fail(exc)
 
@@ -1236,10 +1985,13 @@ def local_data_import_text(text):
 # 把下载目录解析出来、在需要时把 PDF 元数据一起读完、把结果转成界面要的 JSON。
 # ---------------------------------------------------------------------------
 
-def library_list(keyword="", mode="all", sort_key="name", desc=None):
-    """扫描下载目录，按「搜索方式 + 关键词 + 排序」返回条目。
+def library_list(keyword="", mode="all", sort_key="name", desc=None, subdir=""):
+    """扫描下载目录（或它里面的某个子目录），按「搜索方式 + 关键词 + 排序」返回条目。
 
-    **需要 PDF 元数据时在同一次调用里读完**（按作者 / 标签 / 本子 ID / 全部搜索，
+    ``subdir`` 用于「进入总文件夹」后看里面的章节产物：只接受下载目录**内部**的路径，
+    其它一律退回下载目录本身（界面只可能把扫描出来的路径传进来）。
+
+    **需要元数据时在同一次调用里读完**（按作者 / 标签 / 本子 ID / 全部搜索，
     或按页数排序）：桌面版是丢到后台线程分批判读、界面先显示原列表；安卓端一次
     JNI 往返更省事，界面在等待期间显示「正在读取元数据…」即可。
     """
@@ -1247,17 +1999,23 @@ def library_list(keyword="", mode="all", sort_key="name", desc=None):
         from core import library
         conf = config.load_conf()
         base_dir = config.resolve_path((conf.get("app") or {}).get("download_dir"))
-        entries = library.scan_library(base_dir)
+        target = _subdir_of(base_dir, subdir)
+        entries = library.scan_library(target)
         info = {}
         if _library_needs_info(library, keyword, mode, sort_key):
             for entry in entries:
-                pdf = entry.get("pdf") or ""
-                if pdf and pdf not in info:
-                    info[pdf] = library.read_pdf_info(pdf)
+                key = library.info_key(entry)
+                if key and key not in info:
+                    info[key] = library.read_entry_info(entry)
         visible = library.sort_entries(
             library.filter_entries(entries, keyword, mode, info), sort_key, desc, info)
+        # 读过元数据的条目把来源同步到列表项（PDF 的来源在元数据里；未读时缺省 jm）
+        for entry in visible:
+            meta = info.get(library.info_key(entry))
+            if meta and meta.get("source"):
+                entry["source"] = meta["source"]
         return _ok(
-            dir=base_dir,
+            dir=target,
             total=len(entries),
             shown=len(visible),
             needs_metadata=bool(info),
@@ -1265,6 +2023,19 @@ def library_list(keyword="", mode="all", sort_key="name", desc=None):
         )
     except Exception as exc:
         return _fail(exc)
+
+
+def _subdir_of(base_dir, subdir):
+    """把界面传来的子目录路径收敛到「下载目录内部」；不合法就退回下载目录本身。"""
+    text = str(subdir or "").strip()
+    if not text:
+        return base_dir
+    root = os.path.abspath(base_dir)
+    candidate = os.path.abspath(text)
+    if os.path.normcase(candidate).startswith(os.path.normcase(root) + os.sep) \
+            and os.path.isdir(candidate):
+        return candidate
+    return base_dir
 
 
 def _library_needs_info(library, keyword, mode, sort_key):
@@ -1275,29 +2046,38 @@ def _library_needs_info(library, keyword, mode, sort_key):
 
 
 def _library_entry_json(entry):
-    """一条扫描结果：同一本漫画的 PDF 与图片文件夹归为一项。"""
+    """一条扫描结果：同一本漫画的 PDF 与图片文件夹归为一项。
+
+    ``bundle`` 为真表示这是多章节本子的**总文件夹**（内部还有各章产物）：
+    资源管理器据此「进入」它查看内部章节，而不是直接当图片文件夹打开。
+    ``has_pdf`` / ``has_folder`` 描述总文件夹内部的构成，供「仅 PDF / 仅文件夹」筛选。
+    """
     return {
         "name": entry.get("name") or "",
         "pdf": entry.get("pdf") or "",
         "folder": entry.get("folder") or "",
+        "bundle": bool(entry.get("bundle")),
+        "has_pdf": bool(entry.get("has_pdf")),
+        "has_folder": bool(entry.get("has_folder")),
         "size": int(entry.get("size") or 0),
+        "source": str(entry.get("source") or "jm"),
     }
 
 
 def library_pdf_meta(pdf_path):
-    """读一个 PDF 的漫画元数据（资源管理器的元数据面板）；没有元数据时 ``meta`` 为 null。"""
+    """读一个 PDF（或总文件夹）的漫画元数据；没有元数据时 ``meta`` 为 null。"""
     try:
-        from core import pdf_metadata
+        from core import library
         path = str(pdf_path or "").strip()
         if not path:
             raise ValueError("路径为空")
-        return _ok(meta=pdf_metadata.read_metadata(path))
+        return _ok(meta=library.read_meta(path))
     except Exception as exc:
         return _fail(exc)
 
 
 def library_delete(paths_json):
-    """把选中的文件 / 文件夹移入回收站（可从回收站还原）。
+    """把选中的文件 / 文件夹**直接删除**（不再有回收站）。
 
     删 PDF 时顺手清掉它的书签文件（同一本子还有其它 PDF 时保留）。
     """
@@ -1309,9 +2089,9 @@ def library_delete(paths_json):
         paths = [str(path) for path in paths if str(path).strip()]
         if not paths:
             raise ValueError("请先勾选要删除的项目")
-        # 书签要在删除前按 PDF 元数据定位（移进回收站后就读不到了）
+        # 书签要在删除前按 PDF 元数据定位（删掉后就读不到了）
         album_ids = _pdf_album_ids(paths)
-        library.delete_to_recycle_bin(paths)
+        library.delete_paths(paths)
         _drop_orphan_bookmarks(album_ids)
         return _ok(count=len(paths))
     except Exception as exc:
@@ -1319,7 +2099,7 @@ def library_delete(paths_json):
 
 
 def _pdf_album_ids(paths):
-    """待删除路径里 PDF 对应的本子 ID（读不到元数据的忽略）。"""
+    """待删除路径里 PDF 对应的 ``(source, 本子ID)`` 集合（读不到元数据的忽略）。"""
     ids = set()
     try:
         from core import pdf_metadata
@@ -1332,14 +2112,15 @@ def _pdf_album_ids(paths):
             meta = pdf_metadata.read_metadata(path) or {}
             album_id = str(meta.get("album_id") or "").strip()
             if album_id:
-                ids.add(album_id)
+                source = str(meta.get("source") or "jm").strip().lower() or "jm"
+                ids.add((source, album_id))
         except Exception:
             continue
     return ids
 
 
 def _drop_orphan_bookmarks(album_ids):
-    """PDF 删除后，下载目录里已无同一本子的 PDF 时，删掉它的书签文件。"""
+    """PDF 删除后，下载目录里已无同一来源同一本子的 PDF 时，删掉它的书签文件。"""
     if not album_ids:
         return
     try:
@@ -1359,13 +2140,15 @@ def _drop_orphan_bookmarks(album_ids):
             meta = pdf_metadata.read_metadata(os.path.join(base, name)) or {}
             album_id = str(meta.get("album_id") or "").strip()
             if album_id:
-                remaining.add(album_id)
+                source = str(meta.get("source") or "jm").strip().lower() or "jm"
+                remaining.add((source, album_id))
         except Exception:
             continue
-    for album_id in album_ids - remaining:
-        safe = _safe_filename(album_id)
+    bookmark_dir = os.path.join(base, BOOKMARKS_DIRNAME)
+    for source, album_id in album_ids - remaining:
+        safe = _bookmark_filename(source, album_id)
         if safe:
-            _remove_quietly(os.path.join(base, "%s.json" % safe))
+            _remove_quietly(os.path.join(bookmark_dir, "%s.json" % safe))
 
 
 # ---------------------------------------------------------------------------
@@ -1552,12 +2335,27 @@ def _reader_first_size(doc):
 
 
 def _reader_chapter_count(doc):
-    """会话里的章节数（本地 PDF / 图片文件夹都是单章；在线本子取章节列表长度）。
+    """会话里的章节数（本地合并产物读内置章节清单 / PDF 大纲，在线本子取章节列表长度）。
 
-    只用来决定底栏「章节」按钮是否可用，不触发任何联网请求。
+    只用来决定底栏「章节」按钮是否可用，**不能触发任何联网请求**：
+    在线本子的 ``chapters()`` 会逐章取详情（较慢），因此这里只对本地产物调用它
+    （纯读盘），在线本子仍用本子详情里的章节数；无 ``_album`` 的 Provider 在线对象
+    （如 Pixiv 单章本地章节表）可直接用 ``chapter_count`` 属性或纯本地 ``chapters()``。
     """
     album = getattr(doc, "_album", None)
     if album is None:
+        known = getattr(doc, "chapter_count", None)
+        if known is not None:
+            try:
+                return max(1, int(known))
+            except (TypeError, ValueError):
+                pass
+        try:
+            chapters = doc.chapters() if hasattr(doc, "chapters") else None
+            if chapters:
+                return max(1, len(chapters))
+        except Exception:
+            pass
         return 1
     try:
         return max(1, len(album))
@@ -1603,16 +2401,15 @@ def reader_open_local(path):
         return _fail(exc)
 
 
-def reader_open_online(album_id):
-    """打开在线本子（按需取页，逐页解密），返回会话句柄与总页数。"""
+def reader_open_online(album_id, source="jm"):
+    """打开在线本子（按需取页，逐页解密），返回会话句柄与总页数。``source`` 缺省 ``jm``。"""
     try:
-        from core.online_reader import OnlineAlbum
         aid = str(album_id or "").strip()
         if not aid:
             raise ValueError("本子 ID 为空")
-        doc = OnlineAlbum(config.load_conf(), aid)
+        doc = _provider(source).open_online(config.load_conf(), aid)
         width, height = _reader_first_size(doc)
-        return _ok(
+        result = dict(
             handle=_reader_register(doc),
             name=doc.name or "",
             album_id=str(getattr(doc, "album_id", "") or aid),
@@ -1623,6 +2420,15 @@ def reader_open_online(album_id):
             width=width,
             height=height,
         )
+        if str(getattr(doc, "source", "") or "jm") != "jm":
+            result.update({
+                "source": doc.source,
+                "kind": str(getattr(doc, "kind", "images") or "images"),
+                "media_type": str(getattr(doc, "media_type", "images") or "images"),
+                "illust_type": getattr(doc, "illust_type", None),
+                "is_animated": bool(getattr(doc, "is_animated", False)),
+            })
+        return _ok(**result)
     except Exception as exc:
         return _fail(exc)
 
@@ -1690,6 +2496,13 @@ def reader_meta(handle):
                 title = str(getattr(album, "name", "") or title)
                 author = ", ".join(str(name) for name in (getattr(album, "authors", None) or []))
                 tags = _tags_text(getattr(album, "tags", None))
+            else:
+                # 无 _album 的 Provider 在线对象（如 PixivAlbum）：优先读 Provider 元数据
+                meta = getattr(doc, "meta", None)
+                if isinstance(meta, dict):
+                    title = str(meta.get("title") or title)
+                    author = str(meta.get("author") or "")
+                    tags = str(meta.get("tags") or "")
         return _ok(meta={
             "title": title,
             "album_id": album_id,
@@ -1713,16 +2526,126 @@ def reader_chapters(handle):
         return _fail(exc)
 
 
+def reader_source(handle):
+    """阅读会话的来源/媒体信息：来源、类型、插图类型与是否动图（供阅读器状态机判定）。"""
+    try:
+        doc = _reader_session(handle)
+        source = str(getattr(doc, "source", "") or "jm")
+        illustrator_type = getattr(doc, "illust_type", None)
+        return _ok(
+            source=source,
+            mediaType=str(getattr(doc, "media_type", "images") or "images"),
+            kind=str(getattr(doc, "kind", "images") or "images"),
+            illustType=illustrator_type,
+            isAnimated=bool(getattr(doc, "is_animated", False)),
+        )
+    except Exception as exc:
+        return _fail(exc)
+
+
+def ugoira_open(album_id, source="pixiv"):
+    """打开动图（Pixiv ugoira）：首次下载并解压帧缓存，返回帧清单/延迟/尺寸。
+
+    不一次性回传帧字节；播放时由 :func:`ugoira_frame` 按需逐帧取。
+    """
+    try:
+        if str(source or "pixiv").strip().lower() != "pixiv":
+            raise ValueError("仅 Pixiv 支持动图")
+        from core.providers.pixiv import reader as pixiv_reader
+        meta = pixiv_reader.ugoira_open(album_id, conf=config.load_conf())
+        return _ok(
+            id=str(meta.get("id") or ""),
+            title=str(meta.get("title") or ""),
+            mime_type=str(meta.get("mime_type") or "image/jpeg"),
+            width=int(meta.get("width") or 0),
+            height=int(meta.get("height") or 0),
+            frames=[{"file": f["file"], "delay": int(f["delay"])} for f in (meta.get("frames") or [])],
+            frame_count=int(meta.get("frame_count") or len(meta.get("frames") or [])),
+            source="pixiv",
+        )
+    except Exception as exc:
+        return _fail(exc)
+
+
+def ugoira_frame(album_id, index, source="pixiv"):
+    """按需取动图某一帧（base64 字节 + 该帧延迟）；需先调 :func:`ugoira_open` 准备缓存。"""
+    try:
+        if str(source or "pixiv").strip().lower() != "pixiv":
+            raise ValueError("仅 Pixiv 支持动图")
+        from core.providers.pixiv import reader as pixiv_reader
+        frame = pixiv_reader.ugoira_frame(album_id, index, conf=config.load_conf())
+        return _ok(
+            index=int(frame["index"]),
+            file=str(frame.get("file") or ""),
+            delay=int(frame.get("delay") or 0),
+            mime_type=str(frame.get("mime_type") or "image/jpeg"),
+            frame_count=int(frame.get("frame_count") or 0),
+            data=base64.b64encode(frame["data"]).decode("ascii"),
+        )
+    except Exception as exc:
+        return _fail(exc)
+
+
 # ---------------------------------------------------------------------------
-# 书签（在线阅读页与本地浏览共用；按本子 ID 落一个 JSON 到下载目录）
+# 书签（在线阅读页与本地浏览共用；按本子 ID 落一个 JSON 到下载目录的 .bookmark/）
 #
-# 文件形如 ``<下载目录>/<本子ID>.json``：``{"album_id": "...", "items": [...]}``，
+# 文件形如 ``<下载目录>/.bookmark/<本子ID>.json``：``{"album_id": "...", "items": [...]}``，
 # 每条书签记录 ``id / page（0 起的页号）/ note / created / updated``（时间戳为秒）。
 # 首次新增书签时才创建文件；删到没有书签时把文件一并删掉。
+#
+# 【为什么收进 .bookmark/】旧版本把书签直接写在下载目录根，与漫画产物混在一起；
+# v2.6.2 起统一放进 ``.bookmark/``（点号开头 → 资源管理器自动跳过，下载目录保持整洁）。
+# 启动时会把旧版本留在根目录的书签**自动迁入**该文件夹（见 :func:`migrate_bookmarks`）。
 # ---------------------------------------------------------------------------
 
+BOOKMARKS_DIRNAME = ".bookmark"
+
+
+def _bookmarks_dir(create=False):
+    """书签目录（下载目录下的 ``.bookmark``）。"""
+    base = config.resolve_path((config.load_conf().get("app") or {}).get("download_dir"))
+    path = os.path.join(base, BOOKMARKS_DIRNAME)
+    if create:
+        try:
+            os.makedirs(path, exist_ok=True)
+        except OSError:
+            pass
+    return path
+
+
+def _reader_doc_source(doc):
+    """当前阅读文档的来源：PDF 取元数据 source，其余取文档的 source 属性，缺省 jm。"""
+    source = ""
+    if getattr(doc, "kind", "") == "pdf":
+        try:
+            from core import pdf_metadata
+            meta = pdf_metadata.read_metadata(getattr(doc, "path", "")) or {}
+            source = str(meta.get("source") or "").strip().lower()
+        except Exception:
+            source = ""
+    if not source:
+        source = str(getattr(doc, "source", "") or "").strip().lower()
+    return source or "jm"
+
+
+def _bookmark_filename(source, album_id):
+    """书签文件名（不含 .json）：禁漫用 ``<id>``，非禁漫用 ``<source>-<id>``，避免同 ID 串书签。"""
+    source = str(source or "jm").strip().lower() or "jm"
+    key = str(album_id or "").strip()
+    if not key:
+        return ""
+    value = "%s-%s" % (source, key) if source != "jm" else key
+    return _safe_filename(value)
+
+
 def _bookmark_key(doc):
-    """书签文件名用的标识：优先本子 ID，取不到退回文件 / 文件夹名。"""
+    """书签文件名用的标识：优先本子 ID，取不到退回文件 / 文件夹名；非禁漫带来源前缀。
+
+    合并下载（整本一个 PDF / 一个图片文件夹）与总文件夹都用**系列 ID**，
+    单独下载的章节用**该章节 ID** —— 编号来源见 :mod:`core.task_queue`
+    （``album_docinfo`` 写系列 ID；章节 PDF 的 DocInfo 与图片文件夹标记写章节 ID）。
+    """
+    source = _reader_doc_source(doc)
     key = ""
     if getattr(doc, "kind", "") == "pdf":
         try:
@@ -1737,7 +2660,7 @@ def _bookmark_key(doc):
         name = os.path.basename(str(getattr(doc, "path", "") or "")) \
             or str(getattr(doc, "name", "") or "")
         key = os.path.splitext(name)[0]
-    return _safe_filename(key) or "bookmarks"
+    return _bookmark_filename(source, key) or "bookmarks"
 
 
 def _safe_filename(name):
@@ -1746,9 +2669,61 @@ def _safe_filename(name):
 
 
 def _bookmark_file(doc):
-    """书签文件路径（下载目录下、以本子 ID 命名）。"""
+    """书签文件路径（下载目录的 .bookmark/ 下、以本子 ID 命名）。"""
+    return os.path.join(_bookmarks_dir(create=True), "%s.json" % _bookmark_key(doc))
+
+
+def migrate_bookmarks():
+    """把旧版本留在下载目录根的书签 JSON 迁进 ``.bookmark/``（启动时调用一次）。
+
+    只有「看起来像书签文件」的 JSON 才搬（内容里有 items 列表，或文件名是纯数字 ID），
+    其它 JSON（用户自己放的东西）一律不动，避免误迁。已在 ``.bookmark/`` 里有同名文件时
+    以已存在的那份为准（不覆盖），只把根目录的副本删掉。
+    """
     base = config.resolve_path((config.load_conf().get("app") or {}).get("download_dir"))
-    return os.path.join(base, "%s.json" % _bookmark_key(doc))
+    if not os.path.isdir(base):
+        return 0
+    target_dir = os.path.join(base, BOOKMARKS_DIRNAME)
+    moved = 0
+    try:
+        names = os.listdir(base)
+    except OSError:
+        return 0
+    for name in names:
+        if not name.lower().endswith(".json") or name.startswith("."):
+            continue
+        path = os.path.join(base, name)
+        if not os.path.isfile(path) or not _looks_like_bookmarks(path, name):
+            continue
+        try:
+            os.makedirs(target_dir, exist_ok=True)
+        except OSError:
+            return moved
+        target = os.path.join(target_dir, name)
+        try:
+            if os.path.exists(target):
+                _remove_quietly(path)        # 已迁过：删掉根目录的旧副本
+            else:
+                os.replace(path, target)
+            moved += 1
+        except OSError:
+            continue
+    if moved:
+        _logger.info("已把 %d 个旧书签文件迁入 %s", moved, BOOKMARKS_DIRNAME)
+    return moved
+
+
+def _looks_like_bookmarks(path, name):
+    """判断下载目录根的一个 JSON 是不是旧版书签文件。"""
+    stem = os.path.splitext(name)[0]
+    if stem.isdigit() or stem.startswith("1"):
+        return True                       # 本子 ID：纯数字（导入的 PDF 也是八位数字）
+    try:
+        with open(path, "r", encoding="utf-8") as file:
+            data = json.load(file)
+    except Exception:
+        return False
+    return isinstance(data, dict) and isinstance(data.get("items"), list)
 
 
 def _read_bookmarks(path):
@@ -1776,14 +2751,21 @@ def _read_bookmarks(path):
     return items
 
 
-def _write_bookmarks(path, album_id, items):
-    """原子写回书签文件（先写临时文件再替换，避免中途失败留下半个文件）。"""
+def _write_bookmarks(path, album_id, items, source="jm"):
+    """原子写回书签文件（先写临时文件再替换，避免中途失败留下半个文件）。
+
+    禁漫保持旧载荷 ``{"album_id", "items"}``；非禁漫额外写 ``source`` 字段。
+    """
     base_dir = os.path.dirname(path)
     if base_dir and not os.path.isdir(base_dir):
         os.makedirs(base_dir, exist_ok=True)
+    payload = {"album_id": album_id, "items": items}
+    source = str(source or "jm").strip().lower() or "jm"
+    if source != "jm":
+        payload["source"] = source
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as file:
-        json.dump({"album_id": album_id, "items": items}, file, ensure_ascii=False, indent=2)
+        json.dump(payload, file, ensure_ascii=False, indent=2)
     os.replace(tmp, path)
 
 
@@ -1811,7 +2793,8 @@ def bookmark_add(handle, page, note=""):
             "updated": now,
         }
         items.append(item)
-        _write_bookmarks(path, str(getattr(doc, "album_id", "") or ""), items)
+        _write_bookmarks(path, str(getattr(doc, "album_id", "") or ""), items,
+                         _reader_doc_source(doc))
         return _ok(item=item)
     except Exception as exc:
         return _fail(exc)
@@ -1831,7 +2814,8 @@ def bookmark_update(handle, bookmark_id, note=""):
                 item["updated"] = now
                 found = True
         if found:
-            _write_bookmarks(path, str(getattr(doc, "album_id", "") or ""), items)
+            _write_bookmarks(path, str(getattr(doc, "album_id", "") or ""), items,
+                             _reader_doc_source(doc))
         return _ok(updated=found)
     except Exception as exc:
         return _fail(exc)
@@ -1844,7 +2828,8 @@ def bookmark_delete(handle, bookmark_id):
         path = _bookmark_file(doc)
         items = [item for item in _read_bookmarks(path) if item["id"] != str(bookmark_id)]
         if items:
-            _write_bookmarks(path, str(getattr(doc, "album_id", "") or ""), items)
+            _write_bookmarks(path, str(getattr(doc, "album_id", "") or ""), items,
+                             _reader_doc_source(doc))
         else:
             _remove_quietly(path)
         return _ok()
@@ -1957,12 +2942,17 @@ def _task_json(task):
         "id": task.id,
         "seq": task.seq,
         "album_id": task.album_id,
+        "source": getattr(task, "source", "jm") or "jm",
         "name": task.name or "",
+        "mode": task.mode,
+        "chapter": task.chapter_label(),
+        "to_pdf": bool(task.to_pdf),
         "status": task.status,
         "pages_done": task.pages_done,
         "pages_total": task.pages_total,
         "progress": progress,
         "byte_rate": task.byte_rate,
+        "bytes_done": task.bytes_done,
         "eta": eta,
         "error": task.error or "",
         "pdf_count": len(task.pdfs),
@@ -1992,49 +2982,149 @@ def queue_snapshot(keyword="", status="all", sort_key="added", desc=None):
         return _fail(exc)
 
 
-def queue_enqueue(ids_json):
-    """把一批本子 ID 加入下载队列，返回真正新增与重复的 ID 列表。"""
+def _fetch_album(album_id):
+    """取本子详情（含章节列表）；取不到时返回 None（由调用方决定报错还是兜底）。"""
     try:
-        ids = json.loads(ids_json) if ids_json else []
-        if not isinstance(ids, list):
-            raise ValueError("ids must be a JSON array")
-        ids = [str(item).strip() for item in ids if str(item).strip()]
-        if not ids:
+        return _search_client_instance().get_album_detail(str(album_id))
+    except Exception:
+        return None
+
+
+def _album_title(album, fallback=""):
+    """任务的展示名称：多章节本子用「整本名」（系列名），单章就是本子名。"""
+    if album is None:
+        return ""
+    from core import album_info
+    try:
+        return album_info.series_name(album)
+    except Exception:
+        return str(getattr(album, "name", "") or fallback)
+
+
+def _expand_jobs(jobs, to_pdf, discard_images=False):
+    """把界面给的任务描述展开成队列任务（单独下载按章节拆成多条）。
+
+    单独下载必须先拿到章节列表（本子详情里就有），取不到时直接报错让用户重试；
+    合并下载只有一条任务，取不到详情也能照常入队（下载时会再取一次）。
+    """
+    from core import task_queue as tq
+
+    expanded = []
+    for job in jobs:
+        if not isinstance(job, dict):
+            continue
+        album_id = str(job.get("album_id") or "").strip()
+        if not album_id:
+            continue
+        source = str(job.get("source") or "jm").strip().lower() or "jm"
+        mode = tq.MODE_MERGE if str(job.get("mode") or "") == tq.MODE_MERGE else tq.MODE_SEPARATE
+        if source != "jm":
+            # 非禁漫：取 Provider 准备信息（详情 + 下载计划），恒定 1 个单元
+            from core.providers import registry
+            provider = registry.get(source)
+            detail = provider.detail(album_id)
+            plan = provider.download_plan(detail)
+            title = str(plan.title or detail.title or album_id)
+            expanded.append({
+                "album_id": str(plan.id or album_id),
+                "source": source,
+                "mode": mode,
+                "photo_ids": [],
+                "photo_id": "",
+                "name": title,
+                "pages_total": int(plan.page_count or getattr(detail, "pages", 0) or 0),
+                "album_chapters": 1,
+                "to_pdf": to_pdf,
+                "discard_images": discard_images,
+            })
+            continue
+        selected = [str(item).strip() for item in (job.get("photo_ids") or [])
+                    if str(item).strip()]
+        album = _fetch_album(album_id)
+        # 整本章节数（入队时已取到本子详情）：任务据此决定「多章节」的整理方式，
+        # 不必等下载时再查一次；取不到时留 0（按单章节处理）。
+        chapters_total = len(album) if album is not None else 0
+
+        if mode == tq.MODE_MERGE:
+            expanded.append({
+                "album_id": album_id,
+                "source": "jm",
+                "mode": tq.MODE_MERGE,
+                "photo_ids": selected,
+                "name": _album_title(album, album_id),
+                "pages_total": int(getattr(album, "page_count", 0) or 0) if album else 0,
+                "album_chapters": chapters_total,
+                "to_pdf": to_pdf,
+                "discard_images": discard_images,
+            })
+            continue
+
+        chapters = _chapter_rows(album, selected)
+        if not chapters:
+            if album is None:
+                raise ValueError("取本子章节列表失败，请检查网络后重试：%s" % album_id)
+            raise ValueError("这个本子没有可下载的章节：%s" % album_id)
+        title = _album_title(album, album_id)
+        for photo_id, index, chapter_title in chapters:
+            expanded.append({
+                "album_id": album_id,
+                "source": "jm",
+                "mode": tq.MODE_SEPARATE,
+                "photo_id": photo_id,
+                "chapter_index": index,
+                "chapter_title": chapter_title,
+                "name": title,
+                "album_chapters": chapters_total,
+                "to_pdf": to_pdf,
+                "discard_images": discard_images,
+            })
+    return expanded
+
+
+def queue_enqueue(jobs_json):
+    """把一批下载任务加入队列，返回真正新增与重复的本子 ID 列表。
+
+    ``jobs_json`` 是任务描述的 JSON 数组，每项形如::
+
+        {"album_id": "1482803", "mode": "merge"|"separate", "photo_ids": ["1482805"]}
+
+    - ``mode="separate"``：按章节各建一条任务（``photo_ids`` 空 = 整本都下）；
+    - ``mode="merge"``：整本只建一条任务（``photo_ids`` 空 = 整本都下）。
+
+    是否生成 PDF 按**入队时** conf.yml 里的 ``app.to_pdf`` 快照（界面在入队前已落盘）；
+    「不保留图片」（``app.discard_images``）同样在此快照 —— 它只在生成了 PDF 的前提下
+    才会真的把图片目录清掉（见 core.task_queue），因此与「生成 PDF」是绑定的。
+    """
+    try:
+        jobs = json.loads(jobs_json) if jobs_json else []
+        if not isinstance(jobs, list):
+            raise ValueError("jobs must be a JSON array")
+        conf = config.load_conf()
+        app_conf = conf.get("app") or {}
+        to_pdf = bool(app_conf.get("to_pdf", True))
+        discard_images = bool(app_conf.get("discard_images", False)) and to_pdf
+        expanded = _expand_jobs(jobs, to_pdf, discard_images)
+        if not expanded:
             raise ValueError("请先输入至少一个本子 ID")
+        from core import task_queue as tq_mod
         queue = _queue_instance()
-        added, duplicated = queue.enqueue(ids)
+        added, duplicated = queue.enqueue(expanded)
+        # 入队后立刻把「实际入队的形态」写进日志：合并整本 1 条 / 按章节单独 N 条。
+        # 用户一眼就能看出这次到底排了什么（也便于发现模式判断出岔子的情况）。
         if added:
-            threading.Thread(target=_prefetch_details, args=(added,),
-                             name="jm2pdf-prefetch", daemon=True).start()
+            merged = [job for job in expanded if job.get("mode") == tq_mod.MODE_MERGE]
+            if merged:
+                _logger.info(_t("log_enqueued_merge", ids="、".join(added)))
+            else:
+                _logger.info(_t("log_enqueued_separate", ids="、".join(added),
+                               count=len(expanded)))
         return _ok(added=added, duplicated=duplicated)
     except Exception as exc:
         return _fail(exc)
 
 
-def _prefetch_details(ids):
-    """后台给刚入队的任务补名称与总页数（取不到就跳过，不影响下载）。"""
-    try:
-        from core.downloader import build_option
-        client = build_option(config.load_conf(), with_login=False).new_jm_client()
-    except Exception:
-        return
-    queue = _queue
-    if queue is None:
-        return
-    for album_id in ids:
-        try:
-            detail = client.get_album_detail(album_id)
-        except Exception:
-            continue
-        try:
-            queue.update_meta(album_id, getattr(detail, "name", ""),
-                              getattr(detail, "page_count", 0))
-        except Exception:
-            continue
-
-
 def queue_control(action, task_id=""):
-    """队列操作：暂停 / 继续 / 重试 / 取消 / 移除单条，以及暂停全部 / 继续全部 / 清空已完成。"""
+    """队列操作：暂停 / 继续 / 重试 / 取消 / 移除单条，以及暂停全部 / 继续全部 / 取消全部 / 清空已完成。"""
     try:
         queue = _queue_instance()
         action = str(action or "")
@@ -2046,19 +3136,52 @@ def queue_control(action, task_id=""):
             queue.resume_all()
             queue.start()          # 若此前没有调度线程（例如刚恢复队列），这里补上
             return _ok(applied=True)
+        if action == "cancel_all":
+            return _ok(applied=True, count=queue.cancel_all())
         if action == "clear_finished":
             return _ok(removed=queue.clear_finished())
+        if action == "reconfigure":
+            # 并发数等配置刚改过：立刻重新分配调度线程数（无需重启）
+            queue.reconfigure()
+            return _ok(applied=True)
         handlers = {
             "pause": queue.pause_task,
             "resume": queue.resume_task,
             "retry": queue.retry_task,
             "cancel": queue.cancel_task,
             "remove": queue.remove_task,
+            # 合并失败后的两个专属动作：只重跑合并 / 放弃合并保留分章产物
+            "merge_retry": queue.merge_retry,
+            "merge_skip": queue.merge_skip,
         }
         handler = handlers.get(action)
         if handler is None:
             raise ValueError("unknown queue action: %s" % action)
         return _ok(applied=bool(handler(task_id)))
+    except Exception as exc:
+        return _fail(exc)
+
+
+def queue_batch(action, ids_json):
+    """对多选的一批任务统一执行动作（任务中心的批量暂停 / 继续 / 取消）。
+
+    ``action`` 取 ``pause`` / ``resume`` / ``cancel``；``ids_json`` 是任务 ID 的
+    JSON 数组。返回实际生效的条数。
+    """
+    try:
+        queue = _queue_instance()
+        ids = json.loads(ids_json) if ids_json else []
+        if not isinstance(ids, list):
+            raise ValueError("ids must be a JSON array")
+        ids = [str(item) for item in ids if str(item).strip()]
+        handler = {
+            "pause": queue.pause_many,
+            "resume": queue.resume_many,
+            "cancel": queue.cancel_many,
+        }.get(str(action or ""))
+        if handler is None:
+            raise ValueError("unknown batch action: %s" % action)
+        return _ok(count=handler(ids))
     except Exception as exc:
         return _fail(exc)
 

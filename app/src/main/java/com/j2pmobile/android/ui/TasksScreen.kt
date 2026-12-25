@@ -32,12 +32,14 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -48,7 +50,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
+import androidx.compose.material3.TriStateCheckbox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -60,6 +64,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -87,6 +92,10 @@ fun TasksScreen(
 ) {
     val scope = rememberCoroutineScope()
     var cancelTarget by remember { mutableStateOf<TaskItem?>(null) }
+    /** 多选的任务 id（批量暂停 / 继续 / 取消用）。 */
+    var selected by remember { mutableStateOf<Set<String>>(emptySet()) }
+    /** 批量取消的确认框是否打开（取消会清掉半成品，需要用户确认）。 */
+    var batchCancelOpen by remember { mutableStateOf(false) }
 
     /** 执行一个队列操作，刷新快照并给出提示。 */
     fun control(action: String, taskId: String, statusRes: Int, arg: String?, kind: StatusKind) {
@@ -94,6 +103,57 @@ fun TasksScreen(
             when (val result = ApiBridge.queueControl(action, taskId)) {
                 is ApiResult.Ok -> {
                     queue.setStatus(statusRes, kind, arg)
+                }
+
+                is ApiResult.Err -> {
+                    queue.setStatus(R.string.status_error_hint, StatusKind.ERR, result.message)
+                    LogBridge.append("ERR", result.message)
+                }
+            }
+            queue.refresh()
+        }
+    }
+
+    /**
+     * 批量操作选中的任务（暂停 / 继续 / 取消）。
+     *
+     * 取消会清掉这些任务本轮写下的半成品，因此先弹确认框；暂停 / 继续直接执行。
+     */
+    fun batchControl(action: String, statusRes: Int, kind: StatusKind) {
+        val ids = selected.toList()
+        if (ids.isEmpty()) return
+        scope.launch {
+            when (val result = ApiBridge.queueBatch(action, ids)) {
+                is ApiResult.Ok -> {
+                    selected = emptySet()
+                    queue.setStatus(statusRes, kind, result.value.count.toString())
+                }
+
+                is ApiResult.Err -> {
+                    queue.setStatus(R.string.status_error_hint, StatusKind.ERR, result.message)
+                    LogBridge.append("ERR", result.message)
+                }
+            }
+            queue.refresh()
+        }
+    }
+
+    /** 取消全部未完成任务（会逐一清掉各自本轮写下的半成品）。 */
+    fun cancelAll() {
+        scope.launch {
+            when (val result = ApiBridge.queueControl("cancel_all")) {
+                is ApiResult.Ok -> {
+                    val count = result.value.count
+                    if (count > 0) {
+                        queue.setStatus(
+                            R.string.status_tasks_canceled_all,
+                            StatusKind.IDLE,
+                            count.toString(),
+                        )
+                    } else {
+                        queue.setStatus(R.string.status_tasks_cancel_all_none, StatusKind.IDLE)
+                    }
+                    selected = emptySet()
                 }
 
                 is ApiResult.Err -> {
@@ -140,6 +200,38 @@ fun TasksScreen(
         }
     }
 
+    // ---- 合并失败（下载成功、只是合并 PDF 失败）：提示 + 重试 / 跳过 ----
+    //
+    // 弹窗对「还没处理过」的合并失败任务自动弹一次；关掉后不再打扰（卡片上的按钮仍可随时用）。
+    // 选「重试」若又失败，会重新弹出来，因此可以无限次重试；选「跳过」则保留分章产物并完成任务。
+    var mergePrompt by remember { mutableStateOf<String?>(null) }
+    var mergePromptShown by remember { mutableStateOf<Set<String>>(emptySet()) }
+
+    /** 合并失败的两个专属动作（与 Python 侧 queue_control 的 merge_retry / merge_skip 对应）。 */
+    fun mergeAction(task: TaskItem, action: String, statusRes: Int) {
+        mergePromptShown = if (action == "merge_retry") {
+            mergePromptShown - task.id           // 再失败要能重新提示
+        } else {
+            mergePromptShown + task.id
+        }
+        mergePrompt = null
+        control(action, task.id, statusRes, task.albumId, StatusKind.OK)
+    }
+
+    LaunchedEffect(queue.tasks) {
+        if (mergePrompt != null) return@LaunchedEffect
+        mergePrompt = queue.tasks.firstOrNull {
+            it.status == TaskStatus.MERGE_FAILED && it.id !in mergePromptShown
+        }?.id
+    }
+    val mergePromptTask = mergePrompt?.let { id -> queue.tasks.firstOrNull { it.id == id } }
+
+    // 快照刷新后清掉已不存在的勾选（被移除 / 被清空的任务不该留在多选集合里）
+    LaunchedEffect(queue.tasks) {
+        val alive = queue.tasks.map { it.id }.toSet()
+        selected = selected.intersect(alive)
+    }
+
     Column(modifier = modifier.fillMaxSize().padding(horizontal = 8.dp, vertical = 6.dp)) {
         // ---------------- 队列级操作 ----------------
         Row(
@@ -176,6 +268,15 @@ fun TasksScreen(
                 )
             }
             IconButton(
+                onClick = { cancelAll() },
+                enabled = stats.waiting > 0 || stats.running > 0 || stats.paused > 0,
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_close),
+                    contentDescription = stringResource(R.string.btn_cancel_all),
+                )
+            }
+            IconButton(
                 onClick = { clearFinished() },
                 enabled = stats.done > 0 || stats.canceled > 0,
             ) {
@@ -183,6 +284,54 @@ fun TasksScreen(
                     painter = painterResource(R.drawable.ic_clear_all),
                     contentDescription = stringResource(R.string.btn_clear_done),
                 )
+            }
+        }
+
+        // ---------------- 多选 + 批量操作 ----------------
+        // 全选框在最左（与资源管理器的三态框同款：未选 / 部分 / 全选），
+        // 右侧三个按钮对选中的任务统一暂停 / 继续 / 取消。
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            TriStateCheckbox(
+                state = when {
+                    selected.isEmpty() || queue.tasks.isEmpty() -> ToggleableState.Off
+                    queue.tasks.all { it.id in selected } -> ToggleableState.On
+                    else -> ToggleableState.Indeterminate
+                },
+                onClick = {
+                    selected = if (selected.isEmpty()) {
+                        queue.tasks.map { it.id }.toSet()
+                    } else {
+                        emptySet()
+                    }
+                },
+                modifier = Modifier.size(36.dp),
+            )
+            Text(
+                text = stringResource(R.string.task_select_all),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.weight(1f))
+            TextButton(
+                onClick = { batchControl("pause", R.string.status_tasks_paused, StatusKind.IDLE) },
+                enabled = selected.isNotEmpty(),
+            ) {
+                Text(stringResource(R.string.btn_pause), maxLines = 1)
+            }
+            TextButton(
+                onClick = { batchControl("resume", R.string.status_tasks_resumed, StatusKind.OK) },
+                enabled = selected.isNotEmpty(),
+            ) {
+                Text(stringResource(R.string.btn_resume), maxLines = 1)
+            }
+            TextButton(
+                onClick = { batchCancelOpen = true },
+                enabled = selected.isNotEmpty(),
+            ) {
+                Text(stringResource(R.string.btn_cancel_task), maxLines = 1)
             }
         }
 
@@ -265,6 +414,11 @@ fun TasksScreen(
                     items(queue.tasks, key = { it.id }) { task ->
                         TaskCard(
                             task = task,
+                            checked = task.id in selected,
+                            onToggle = {
+                                selected = if (task.id in selected) selected - task.id
+                                else selected + task.id
+                            },
                             onPause = {
                                 control(
                                     "pause", task.id, R.string.status_task_paused,
@@ -301,6 +455,8 @@ fun TasksScreen(
                                 }
                             },
                             onOpenFolder = { openFolder(task) },
+                            onMergeRetry = { mergeAction(task, "merge_retry", R.string.status_merge_retried) },
+                            onMergeSkip = { mergeAction(task, "merge_skip", R.string.status_merge_skipped) },
                         )
                     }
                 }
@@ -330,6 +486,91 @@ fun TasksScreen(
             dismissButton = {
                 TextButton(onClick = { cancelTarget = null }) {
                     Text(stringResource(R.string.btn_cancel))
+                }
+            },
+        )
+    }
+
+    // 批量取消确认：选中的每一条都会清掉半成品
+    if (batchCancelOpen) {
+        AlertDialog(
+            onDismissRequest = { batchCancelOpen = false },
+            title = { Text(stringResource(R.string.task_confirm_cancel_title)) },
+            text = {
+                Text(stringResource(R.string.task_confirm_cancel_body, selected.size.toString()))
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    batchCancelOpen = false
+                    batchControl(
+                        "cancel", R.string.status_tasks_canceled, StatusKind.IDLE
+                    )
+                }) {
+                    Text(stringResource(R.string.btn_confirm))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { batchCancelOpen = false }) {
+                    Text(stringResource(R.string.btn_cancel))
+                }
+            },
+        )
+    }
+
+    // ---------------- 合并失败提示：重试（只重跑合并）/ 跳过（保留分章产物） ----------------
+    mergePromptTask?.let { task ->
+        AlertDialog(
+            onDismissRequest = {
+                mergePromptShown = mergePromptShown + task.id
+                mergePrompt = null
+            },
+            modifier = Modifier.widthIn(max = 360.dp),
+            title = { Text(stringResource(R.string.task_merge_failed_title)) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = if (task.chapter.isEmpty()) {
+                            task.name.ifEmpty { task.albumId }
+                        } else {
+                            "%s · %s".format(task.name.ifEmpty { task.albumId }, task.chapter)
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Text(
+                        text = task.error.ifEmpty {
+                            stringResource(R.string.task_merge_failed_detail, "")
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = stringResource(R.string.task_merge_failed_hint),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            },
+            confirmButton = {
+                Row(
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    TextButton(
+                        onClick = {
+                            mergeAction(task, "merge_retry", R.string.status_merge_retried)
+                        },
+                    ) {
+                        Text(stringResource(R.string.btn_merge_retry))
+                    }
+                    Spacer(Modifier.width(4.dp))
+                    TextButton(
+                        onClick = {
+                            mergeAction(task, "merge_skip", R.string.status_merge_skipped)
+                        },
+                    ) {
+                        Text(stringResource(R.string.btn_merge_skip))
+                    }
                 }
             },
         )
@@ -478,16 +719,20 @@ private fun ToolBox(onClick: () -> Unit, content: @Composable () -> Unit) {
     }
 }
 
-/** 一张任务卡片：序号 + 名称 + 状态、进度条、详情行与操作按钮。 */
+/** 一张任务卡片：勾选框 + 序号 + 名称 + 状态、进度条、详情行与操作按钮。 */
 @Composable
 private fun TaskCard(
     task: TaskItem,
+    checked: Boolean,
+    onToggle: () -> Unit,
     onPause: () -> Unit,
     onResume: () -> Unit,
     onRetry: () -> Unit,
     onRemove: () -> Unit,
     onCancel: () -> Unit,
     onOpenFolder: () -> Unit,
+    onMergeRetry: () -> Unit,
+    onMergeSkip: () -> Unit,
 ) {
     Column(
         modifier = Modifier
@@ -497,6 +742,8 @@ private fun TaskCard(
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
+            // 勾选框：用于批量暂停 / 继续 / 取消（页面上方有全选框）
+            Checkbox(checked = checked, onCheckedChange = { onToggle() })
             Text(
                 text = "#%04d".format(task.seq),
                 style = MaterialTheme.typography.labelSmall,
@@ -504,7 +751,12 @@ private fun TaskCard(
             )
             Spacer(Modifier.width(6.dp))
             Text(
-                text = task.name.ifEmpty { task.albumId },
+                // 单章任务在名称后面补上章节，一眼能分出是同一本子的哪一章
+                text = if (task.chapter.isEmpty()) {
+                    task.name.ifEmpty { task.albumId }
+                } else {
+                    "%s · %s".format(task.name.ifEmpty { task.albumId }, task.chapter)
+                },
                 style = MaterialTheme.typography.bodyMedium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -544,6 +796,13 @@ private fun TaskCard(
 
                     TaskStatus.FAILED, TaskStatus.CANCELED -> {
                         IconAction(R.drawable.ic_refresh, R.string.btn_retry, onRetry)
+                        IconAction(R.drawable.ic_delete, R.string.btn_remove, onRemove)
+                    }
+
+                    TaskStatus.MERGE_FAILED -> {
+                        // 下载成功、只是合并失败：只重跑合并，或放弃合并保留分章产物
+                        IconAction(R.drawable.ic_refresh, R.string.btn_merge_retry, onMergeRetry)
+                        IconAction(R.drawable.ic_check, R.string.btn_merge_skip, onMergeSkip)
                         IconAction(R.drawable.ic_delete, R.string.btn_remove, onRemove)
                     }
 
@@ -617,6 +876,9 @@ private fun detailText(task: TaskItem): String {
     if (task.status == TaskStatus.FAILED) {
         return task.error.ifEmpty { stringResource(R.string.status_error_hint, "") }
     }
+    if (task.status == TaskStatus.MERGE_FAILED) {
+        return stringResource(R.string.task_merge_failed_detail, task.error)
+    }
     val parts = mutableListOf<String>()
     when (task.status) {
         TaskStatus.WAITING -> {
@@ -658,7 +920,14 @@ private fun detailText(task: TaskItem): String {
 
 @Composable
 private fun pagesText(task: TaskItem): String {
-    if (task.pagesTotal <= 0) return stringResource(R.string.task_pages_unknown)
+    if (task.pagesTotal <= 0) {
+        // 总页数还没拿到时，至少给一个「已下载 X MB」的实感（不再只有干等）
+        return if (task.bytesDone > 0) {
+            stringResource(R.string.task_bytes_done, formatSize(task.bytesDone.toDouble()))
+        } else {
+            stringResource(R.string.task_pages_unknown)
+        }
+    }
     return stringResource(
         R.string.task_pages_progress,
         minOf(task.pagesDone, task.pagesTotal),
@@ -670,6 +939,7 @@ private fun pagesText(task: TaskItem): String {
 private fun statusLabelColor(status: String): Color = when (status) {
     TaskStatus.RUNNING, TaskStatus.DONE -> Color(0xFF27AE60)
     TaskStatus.FAILED -> MaterialTheme.colorScheme.error
+    TaskStatus.MERGE_FAILED -> Color(0xFFE08A00)
     else -> MaterialTheme.colorScheme.onSurfaceVariant
 }
 
@@ -678,6 +948,7 @@ private fun statusLabelRes(status: String): Int = when (status) {
     TaskStatus.PAUSED -> R.string.task_status_paused
     TaskStatus.DONE -> R.string.task_status_done
     TaskStatus.FAILED -> R.string.task_status_failed
+    TaskStatus.MERGE_FAILED -> R.string.task_status_merge_failed
     TaskStatus.CANCELED -> R.string.task_status_canceled
     else -> R.string.task_status_waiting
 }
