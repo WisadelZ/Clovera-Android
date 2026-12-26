@@ -17,6 +17,7 @@
 package com.j2pmobile.android.ui
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -39,18 +40,27 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DatePicker
+import androidx.compose.material3.DatePickerDialog
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.SelectableDates
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -58,16 +68,22 @@ import androidx.compose.ui.unit.dp
 import com.j2pmobile.android.AlbumItem
 import com.j2pmobile.android.ApiBridge
 import com.j2pmobile.android.ApiResult
+import com.j2pmobile.android.LocalWorkStatesData
 import com.j2pmobile.android.MediaKind
 import com.j2pmobile.android.ProviderState
 import com.j2pmobile.android.R
 import com.j2pmobile.android.ui.components.AlbumCard
 import com.j2pmobile.android.ui.components.EmptySection
+import com.j2pmobile.android.ui.components.HideDownloadedChip
 import com.j2pmobile.android.ui.components.ImageFirstWorkCard
 import com.j2pmobile.android.ui.components.NovelRankRowCard
 import com.j2pmobile.android.ui.components.NovelRowSkeleton
 import com.j2pmobile.android.ui.components.WorkCardSkeleton
 import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Locale
+import java.util.TimeZone
 
 /** 禁漫榜单类型（与 `core.explore.RANKING_KINDS` 一致）。 */
 private val RANKING_KINDS = listOf("day", "week", "month")
@@ -105,6 +121,8 @@ class RankingState : SearchUiState {
 
     // Pixiv 榜单附加元信息与加载更多状态
     var date by mutableStateOf("")
+    /** 用户选择的往期日期（YYYYMMDD；空串 = 最新榜，仅 Pixiv 使用，Task 5.2）。 */
+    var pickedDate by mutableStateOf("")
     var prevDate by mutableStateOf("")
     var nextDate by mutableStateOf("")
     var dateRangeText by mutableStateOf("")
@@ -137,6 +155,7 @@ class RankingState : SearchUiState {
         statusRes = R.string.status_ready
         statusKind = StatusKind.IDLE
         date = ""
+        pickedDate = ""
         prevDate = ""
         nextDate = ""
         dateRangeText = ""
@@ -164,16 +183,27 @@ class RankingState : SearchUiState {
 fun RankingScreen(
     state: RankingState,
     onOpenAlbum: (String, String) -> Unit,
+    /** 小说榜单点击：进入小说详情页（缺省回落 [onOpenAlbum] 兼容旧调用）。 */
+    onOpenNovel: (String) -> Unit = { id -> onOpenAlbum("pixiv", id) },
     /** 各来源能力（来自 `providersState()`；空则用内置默认周期）。 */
     providers: List<ProviderState> = emptyList(),
     modifier: Modifier = Modifier,
+    workStates: LocalWorkStatesData = LocalWorkStatesData(),
+    hideDownloaded: Boolean = false,
+    onToggleHideDownloaded: (() -> Unit)? = null,
+    onPixivError: PixivErrorReporter? = null,
 ) {
     if (state.source == "pixiv") {
         PixivRankingContent(
             state = state,
             onOpenAlbum = onOpenAlbum,
+            onOpenNovel = onOpenNovel,
             providers = providers,
             modifier = modifier,
+            workStates = workStates,
+            hideDownloaded = hideDownloaded,
+            onToggleHideDownloaded = onToggleHideDownloaded,
+            onPixivError = onPixivError,
         )
     } else {
         JmRankingContent(
@@ -340,14 +370,24 @@ private fun RankingChoice(
 // Pixiv 榜单
 // ---------------------------------------------------------------------------
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun PixivRankingContent(
     state: RankingState,
     onOpenAlbum: (String, String) -> Unit,
+    onOpenNovel: (String) -> Unit,
     providers: List<ProviderState>,
     modifier: Modifier = Modifier,
+    workStates: LocalWorkStatesData = LocalWorkStatesData(),
+    hideDownloaded: Boolean = false,
+    onToggleHideDownloaded: (() -> Unit)? = null,
+    onPixivError: PixivErrorReporter? = null,
 ) {
     val scope = rememberCoroutineScope()
+    var datePickerOpen by remember { mutableStateOf(false) }
+
+    /** 当前生效的往期日期参数：原创榜不支持往期（Task 5.2 裁决）。 */
+    fun dateArg(): String = if (state.kind == "original") "" else state.pickedDate
 
     fun resetForNewQuery() {
         state.items = emptyList()
@@ -389,7 +429,7 @@ private fun PixivRankingContent(
         state.statusKind = StatusKind.IDLE
 
         scope.launch {
-            val result = ApiBridge.ranking(state.kind, 1, "pixiv", state.content)
+            val result = ApiBridge.ranking(state.kind, 1, "pixiv", state.content, dateArg())
             if (token != state.epoch()) return@launch
             state.searching = false
             when (result) {
@@ -401,6 +441,7 @@ private fun PixivRankingContent(
                     state.hintVisible = true
                     state.statusRes = R.string.status_search_failed
                     state.statusKind = StatusKind.ERR
+                    onPixivError?.invoke(result) { loadFirst() }
                 }
 
                 is ApiResult.Ok -> {
@@ -439,11 +480,14 @@ private fun PixivRankingContent(
         state.loadingMore = true
         state.loadMoreError = null
         scope.launch {
-            val result = ApiBridge.ranking(state.kind, nextPage, "pixiv", state.content)
+            val result = ApiBridge.ranking(state.kind, nextPage, "pixiv", state.content, dateArg())
             if (token != state.epoch()) return@launch
             state.loadingMore = false
             when (result) {
-                is ApiResult.Err -> state.loadMoreError = result.message
+                is ApiResult.Err -> {
+                    state.loadMoreError = result.message
+                    onPixivError?.invoke(result) { loadMore() }
+                }
                 is ApiResult.Ok -> {
                     val page = result.value
                     state.uiPage = page.uiPage
@@ -466,6 +510,8 @@ private fun PixivRankingContent(
         if (kind == state.kind) return
         if (state.content == MediaKind.NOVEL && kind == "original") return
         state.kind = kind
+        // 原创榜不支持往期日期：切到原创榜时清掉已选日期（Task 5.2 裁决）
+        if (kind == "original") state.pickedDate = ""
         resetForNewQuery()
         loadFirst()
     }
@@ -485,11 +531,33 @@ private fun PixivRankingContent(
         loadFirst()
     }
 
+    // 「隐藏已下载」/「Pixiv SFW」：过滤当前已加载条目；可见不足 6 条且还有更多时自动补页（最多连补 3 页）
+    val sfwOn = LocalSfw.current.enabled
+    val filterActive = hideDownloaded || sfwOn
+    val visibleItems = workStates.filterVisible(state.items, hideDownloaded, sfwOn)
+    var autoFillCount by remember(
+        state.openSeq, state.kind, state.content, hideDownloaded, sfwOn
+    ) { mutableIntStateOf(0) }
+    LaunchedEffect(
+        hideDownloaded, sfwOn, state.openSeq, state.kind, state.content, state.items,
+        state.hasMore, state.searching, state.loadingMore, state.loadMoreError,
+    ) {
+        if (!filterActive) return@LaunchedEffect
+        if (state.searching || state.loadingMore || !state.hasMore) return@LaunchedEffect
+        if (state.loadMoreError != null) return@LaunchedEffect
+        if (visibleItems.size < 6 && autoFillCount < 3) {
+            autoFillCount++
+            loadMore()
+        }
+    }
+
     val providerKinds = providers.firstOrNull { it.id == "pixiv" }?.ranking?.kinds.orEmpty()
     val baseKinds = providerKinds.ifEmpty { PIXIV_RANKING_KINDS }
     val kinds = if (state.content == MediaKind.NOVEL) baseKinds.filter { it != "original" } else baseKinds
 
     val dateText = formatRankingDate(state.date).ifEmpty { state.dateRangeText.trim() }
+    val canPickDate = state.kind != "original"
+    val displayDateText = formatRankingDate(state.pickedDate).ifEmpty { dateText }
     val sectionTitle = if (state.kind == "original") {
         stringResource(R.string.ranking_original_title)
     } else {
@@ -517,24 +585,62 @@ private fun PixivRankingContent(
                 )
             }
         }
-        if (dateText.isNotEmpty()) {
+        if (onToggleHideDownloaded != null) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 12.dp, end = 12.dp, top = 2.dp),
+                horizontalArrangement = Arrangement.End,
+            ) {
+                HideDownloadedChip(checked = hideDownloaded, onToggle = onToggleHideDownloaded)
+            }
+        }
+        if (displayDateText.isNotEmpty() || canPickDate) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 12.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                // 日期文本：可点 → 弹系统日期选择器（只能选今天及以前，Task 5.2）
                 Surface(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .clickable(enabled = canPickDate) { datePickerOpen = true },
                     shape = RoundedCornerShape(50),
                     color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
                     tonalElevation = 0.dp,
                 ) {
                     Text(
-                        text = dateText,
+                        text = displayDateText.ifEmpty { stringResource(R.string.ranking_date_pick) },
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                         maxLines = 1,
                     )
+                }
+                if (canPickDate && state.pickedDate.isNotEmpty()) {
+                    Surface(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .clickable {
+                                state.pickedDate = ""
+                                resetForNewQuery()
+                                loadFirst()
+                            },
+                        shape = RoundedCornerShape(50),
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        tonalElevation = 0.dp,
+                    ) {
+                        Text(
+                            text = stringResource(R.string.ranking_date_latest),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            maxLines = 1,
+                        )
+                    }
                 }
             }
         }
@@ -558,7 +664,7 @@ private fun PixivRankingContent(
                     onRetry = ::loadFirst,
                 )
 
-                state.items.isEmpty() -> EmptySection(
+                visibleItems.isEmpty() -> EmptySection(
                     message = stringResource(R.string.ranking_empty_pixiv),
                     modifier = Modifier
                         .fillMaxWidth()
@@ -567,16 +673,65 @@ private fun PixivRankingContent(
 
                 state.content == MediaKind.NOVEL -> NovelRankingList(
                     state = state,
-                    onOpenAlbum = onOpenAlbum,
+                    items = visibleItems,
+                    workStates = workStates,
+                    onOpenAlbum = { _, id -> onOpenNovel(id) },
                     onLoadMore = ::loadMore,
                 )
 
                 else -> WorkRankingGrid(
                     state = state,
+                    items = visibleItems,
+                    workStates = workStates,
                     onOpenAlbum = onOpenAlbum,
                     onLoadMore = ::loadMore,
                 )
             }
+        }
+    }
+
+    // 往期日期选择器：只能选今天及以前；确认后加载该日期榜单（Task 5.2）
+    if (datePickerOpen && canPickDate) {
+        val today = remember { todayYmd() }
+        val pickerState = rememberDatePickerState(
+            initialSelectedDateMillis = remember {
+                ymdToMillis(state.pickedDate.ifEmpty { state.date })
+            },
+            selectableDates = remember(today) {
+                object : SelectableDates {
+                    override fun isSelectableDate(utcTimeMillis: Long): Boolean =
+                        millisToYmd(utcTimeMillis) <= today
+
+                    override fun isSelectableYear(year: Int): Boolean =
+                        year <= (today.substring(0, 4).toIntOrNull() ?: year)
+                }
+            },
+        )
+        DatePickerDialog(
+            onDismissRequest = { datePickerOpen = false },
+            confirmButton = {
+                TextButton(onClick = {
+                    val millis = pickerState.selectedDateMillis
+                    datePickerOpen = false
+                    if (millis != null) {
+                        val picked = millisToYmd(millis)
+                        if (picked.isNotEmpty() && picked != state.pickedDate) {
+                            state.pickedDate = picked
+                            resetForNewQuery()
+                            loadFirst()
+                        }
+                    }
+                }) {
+                    Text(stringResource(R.string.btn_confirm))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { datePickerOpen = false }) {
+                    Text(stringResource(R.string.btn_cancel))
+                }
+            },
+        ) {
+            DatePicker(state = pickerState)
         }
     }
 }
@@ -616,6 +771,8 @@ private fun RankingKindChip(
 @Composable
 private fun WorkRankingGrid(
     state: RankingState,
+    items: List<AlbumItem>,
+    workStates: LocalWorkStatesData,
     onOpenAlbum: (String, String) -> Unit,
     onLoadMore: () -> Unit,
 ) {
@@ -627,14 +784,15 @@ private fun WorkRankingGrid(
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         items(
-            count = state.items.size,
-            key = { index -> "${state.items[index].source}|${state.items[index].id}" },
+            count = items.size,
+            key = { index -> "${items[index].source}|${items[index].id}" },
         ) { index ->
-            val item = state.items[index]
+            val item = items[index]
             ImageFirstWorkCard(
                 item = item,
                 onClick = { onOpenAlbum("pixiv", item.id) },
                 rank = item.rank ?: (index + 1),
+                status = workStates.badgeFor(item),
             )
         }
         if (state.hasMore || state.loadMoreError != null) {
@@ -648,6 +806,8 @@ private fun WorkRankingGrid(
 @Composable
 private fun NovelRankingList(
     state: RankingState,
+    items: List<AlbumItem>,
+    workStates: LocalWorkStatesData,
     onOpenAlbum: (String, String) -> Unit,
     onLoadMore: () -> Unit,
 ) {
@@ -656,11 +816,12 @@ private fun NovelRankingList(
         contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        itemsIndexed(state.items, key = { _, item -> "${item.source}|${item.id}" }) { index, item ->
+        itemsIndexed(items, key = { _, item -> "${item.source}|${item.id}" }) { index, item ->
             NovelRankRowCard(
                 item = item,
                 rank = item.rank ?: (index + 1),
                 onClick = { onOpenAlbum("pixiv", item.id) },
+                status = workStates.badgeFor(item),
             )
         }
         if (state.hasMore || state.loadMoreError != null) {
@@ -791,5 +952,39 @@ private fun formatRankingDate(raw: String): String {
         "${text.substring(0, 4)}-${text.substring(4, 6)}-${text.substring(6, 8)}"
     } else {
         text
+    }
+}
+
+/** 设备本地今天的日期（YYYYMMDD；不使用 java.time，minSdk 24 安全）。 */
+private fun todayYmd(): String {
+    val cal = Calendar.getInstance()
+    return String.format(
+        Locale.US, "%04d%02d%02d",
+        cal.get(Calendar.YEAR), cal.get(Calendar.MONTH) + 1, cal.get(Calendar.DAY_OF_MONTH),
+    )
+}
+
+/** 日期选择器给出的 UTC 毫秒 → YYYYMMDD。 */
+private fun millisToYmd(millis: Long): String {
+    val cal = Calendar.getInstance(TimeZone.getTimeZone("UTC"))
+    cal.timeInMillis = millis
+    return String.format(
+        Locale.US, "%04d%02d%02d",
+        cal.get(Calendar.YEAR), cal.get(Calendar.MONTH) + 1, cal.get(Calendar.DAY_OF_MONTH),
+    )
+}
+
+/** YYYYMMDD → 日期选择器用的 UTC 毫秒（非法日期返回 null）。 */
+private fun ymdToMillis(ymd: String): Long? {
+    val text = ymd.trim()
+    if (text.length != 8 || !text.all { it.isDigit() }) return null
+    return try {
+        val format = SimpleDateFormat("yyyyMMdd", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("UTC")
+            isLenient = false
+        }
+        format.parse(text)?.time
+    } catch (_: Exception) {
+        null
     }
 }

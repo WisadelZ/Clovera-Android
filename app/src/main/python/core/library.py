@@ -33,6 +33,7 @@
 """
 
 import os
+import threading
 
 from core import album_info, pdf_metadata, platform_bridge
 
@@ -140,6 +141,92 @@ def scan_library(base_dir):
     return sorted(entries.values(), key=lambda entry: entry["name"].lower())
 
 
+# 本地状态标记用：PDF 元数据按 (路径, mtime, size) 在内存中缓存，避免每次刷新都重读
+_PDF_INFO_CACHE = {}
+_PDF_INFO_LOCK = threading.Lock()
+
+
+def _cached_pdf_info(pdf_path):
+    try:
+        stat = os.stat(pdf_path)
+    except OSError:
+        return None
+    stamp = (stat.st_mtime_ns, stat.st_size)
+    with _PDF_INFO_LOCK:
+        cached = _PDF_INFO_CACHE.get(pdf_path)
+        if cached and cached[0] == stamp:
+            return cached[1]
+    try:
+        info = read_pdf_info(pdf_path)
+    except Exception:
+        info = None
+    with _PDF_INFO_LOCK:
+        _PDF_INFO_CACHE[pdf_path] = (stamp, info)
+    return info
+
+
+def _entry_source_id(entry):
+    """一条扫描结果对应的 (source, album_id)；读不到时返回空串对。
+
+    优先读总文件夹的 ``album.json``、图片文件夹标记（都是小文件）；
+    只有拿不到 ID 且有 PDF 时才解析 PDF 元数据。
+    """
+    folder = entry.get("folder") or ""
+    if folder:
+        if entry.get("bundle") or album_info.is_bundle_folder(folder):
+            meta = album_info.read_bundle_meta(folder) or {}
+            album_id = str(meta.get("album_id") or "").strip()
+            source = str(meta.get("source") or "").strip().lower() \
+                or album_info.DEFAULT_SOURCE
+            if album_id:
+                return source, album_id
+        else:
+            album_id = album_info.read_image_folder_id(folder)
+            if album_id:
+                return album_info.read_image_folder_source(folder), album_id
+    pdf = entry.get("pdf") or ""
+    if pdf:
+        info = _cached_pdf_info(pdf)
+        album_id = str((info or {}).get("album_id") or "").strip()
+        if album_id:
+            source = str((info or {}).get("source") or "").strip().lower() \
+                or album_info.DEFAULT_SOURCE
+            return source, album_id
+    return "", ""
+
+
+def entry_r18(entry, info=None):
+    """一条扫描结果是否 R18：总文件夹读 ``album.json``、有 PDF 读元数据（带缓存）。
+
+    ``info`` 为已读到的 ``{info_key(entry): 元数据}``，给定时直接复用避免重复读盘；
+    两处都取不到按 False（旧产物 / 禁漫恒为 False）。
+    """
+    info = info or {}
+    folder = entry.get("folder") or ""
+    if folder and (entry.get("bundle") or album_info.is_bundle_folder(folder)):
+        meta = info.get(folder)
+        if not (isinstance(meta, dict) and "r18" in meta):
+            meta = album_info.read_bundle_meta(folder) or {}
+        return bool(meta.get("r18"))
+    pdf = entry.get("pdf") or ""
+    if pdf:
+        meta = info.get(pdf)
+        if not isinstance(meta, dict):
+            meta = _cached_pdf_info(pdf) or {}
+        return bool(meta.get("r18"))
+    return False
+
+
+def downloaded_keys(base_dir):
+    """下载目录里所有已下载作品的 ``source|id`` 键（实时扫描，不落盘索引）。"""
+    keys = set()
+    for entry in scan_library(base_dir):
+        source, album_id = _entry_source_id(entry)
+        if source and album_id:
+            keys.add("%s|%s" % (source, album_id))
+    return sorted(keys)
+
+
 def mode_needs_metadata(mode):
     """该搜索方式是否需要元数据（不需要时界面省掉一次读盘）。"""
     return mode in _META_MODES
@@ -173,6 +260,7 @@ def read_pdf_info(pdf_path):
         "album_id": meta.get("album_id") or "",
         "pages": int(pages) if pages.isdigit() else None,
         "source": meta.get("source") or album_info.DEFAULT_SOURCE,
+        "r18": bool(meta.get("r18")),
     }
 
 

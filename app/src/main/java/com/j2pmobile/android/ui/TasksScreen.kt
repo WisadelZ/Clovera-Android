@@ -46,6 +46,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
@@ -70,10 +71,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.j2pmobile.android.ApiBridge
 import com.j2pmobile.android.ApiResult
+import com.j2pmobile.android.IllustType
 import com.j2pmobile.android.LogBridge
 import com.j2pmobile.android.R
 import com.j2pmobile.android.TaskItem
 import com.j2pmobile.android.TaskStatus
+import com.j2pmobile.android.ui.components.UgoiraTextBadge
 import kotlinx.coroutines.launch
 
 /**
@@ -384,6 +387,9 @@ fun TasksScreen(
             }
         }
 
+        // ---------------- 来源筛选（全部 / 禁漫 / Pixiv） ----------------
+        TaskSourceChips(queue)
+
         // ---------------- 排序 / 筛选 / 计数 ----------------
         TaskToolbar(queue)
 
@@ -395,7 +401,8 @@ fun TasksScreen(
                 Text(
                     // 区分「队列本来就是空的」与「只是没匹配上筛选条件」
                     text = if (queue.keyword.isNotEmpty() ||
-                        queue.statusFilter != TaskStatus.FILTER_ALL
+                        queue.statusFilter != TaskStatus.FILTER_ALL ||
+                        queue.sourceFilter != "all"
                     ) {
                         stringResource(R.string.tasks_no_match)
                     } else {
@@ -704,6 +711,68 @@ private fun TaskToolbar(queue: QueueState) {
     }
 }
 
+/** 来源筛选胶囊：全部 / 禁漫 / Pixiv（默认全部）。 */
+@Composable
+private fun TaskSourceChips(queue: QueueState) {
+    val options = listOf(
+        "all" to stringResource(R.string.history_source_all),
+        "jm" to stringResource(R.string.source_name_jm),
+        "pixiv" to stringResource(R.string.source_name_pixiv),
+    )
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        options.forEach { (value, label) ->
+            val active = queue.sourceFilter == value
+            Surface(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .clickable {
+                        if (queue.sourceFilter != value) {
+                            queue.sourceFilter = value
+                        }
+                    },
+                shape = RoundedCornerShape(50),
+                color = if (active) MaterialTheme.colorScheme.primaryContainer
+                else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                tonalElevation = 0.dp,
+            ) {
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (active) MaterialTheme.colorScheme.onPrimaryContainer
+                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
+/** 任务卡上的来源角标（JM / Pixiv）。 */
+@Composable
+private fun TaskSourceBadge(source: String) {
+    val isPixiv = source.equals("pixiv", ignoreCase = true)
+    Surface(
+        shape = RoundedCornerShape(6.dp),
+        color = if (isPixiv) MaterialTheme.colorScheme.secondaryContainer
+        else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
+        tonalElevation = 0.dp,
+    ) {
+        Text(
+            text = stringResource(if (isPixiv) R.string.source_name_pixiv else R.string.source_name_jm),
+            style = MaterialTheme.typography.labelSmall,
+            color = if (isPixiv) MaterialTheme.colorScheme.onSecondaryContainer
+            else MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+            maxLines = 1,
+        )
+    }
+}
+
 /** 工具控件统一的小方框（描边 + 圆角，与探索页一致）。 */
 @Composable
 private fun ToolBox(onClick: () -> Unit, content: @Composable () -> Unit) {
@@ -750,6 +819,8 @@ private fun TaskCard(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Spacer(Modifier.width(6.dp))
+            TaskSourceBadge(task.source)
+            Spacer(Modifier.width(6.dp))
             Text(
                 // 单章任务在名称后面补上章节，一眼能分出是同一本子的哪一章
                 text = if (task.chapter.isEmpty()) {
@@ -762,6 +833,10 @@ private fun TaskCard(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
+            if (task.illustType == IllustType.UGOIRA) {
+                Spacer(Modifier.width(6.dp))
+                UgoiraTextBadge()
+            }
             Spacer(Modifier.width(6.dp))
             Text(
                 text = stringResource(statusLabelRes(task.status)),

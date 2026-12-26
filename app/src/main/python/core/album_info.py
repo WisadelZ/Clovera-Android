@@ -493,11 +493,13 @@ def read_bundle_meta(folder):
         "chapters": int(data.get("chapters") or 0),
         "cover": str(data.get("cover") or ""),
         "source": _norm_source(data.get("source")),
+        # 是否 R18（Pixiv 安全模式用）：旧数据缺字段按 False
+        "r18": bool(data.get("r18")),
     }
 
 
 def write_bundle_meta(folder, album_id, title, author="", tags="", pages=0,
-                      chapters=0, cover="", source="jm"):
+                      chapters=0, cover="", source="jm", r18=False):
     """把整本资料写进总文件夹的 ``album.json``（原子写）。"""
     data = {
         "album_id": str(album_id or ""),
@@ -508,6 +510,7 @@ def write_bundle_meta(folder, album_id, title, author="", tags="", pages=0,
         "chapters": int(chapters or 0),
         "cover": str(cover or ""),
         "source": _norm_source(source),
+        "r18": bool(r18),
     }
     path = os.path.join(folder, BUNDLE_META_NAME)
     tmp = path + ".tmp"

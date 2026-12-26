@@ -16,21 +16,33 @@
  */
 package com.j2pmobile.android.ui
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.j2pmobile.android.AlbumItem
 import com.j2pmobile.android.ApiBridge
@@ -38,6 +50,11 @@ import com.j2pmobile.android.ApiResult
 import com.j2pmobile.android.R
 import com.j2pmobile.android.ui.components.AlbumCard
 import kotlinx.coroutines.launch
+
+/** 浏览历史来源筛选值：空串=全部来源。 */
+private const val HISTORY_SOURCE_ALL = ""
+private const val HISTORY_SOURCE_JM = "jm"
+private const val HISTORY_SOURCE_PIXIV = "pixiv"
 
 /**
  * 浏览历史完整页的可变状态（由 [AppShell] 持有）。
@@ -63,6 +80,9 @@ class HistoryState : SearchUiState {
 
     var loaded by mutableStateOf(false)
 
+    /** 来源筛选（Task 3.6）：空串=全部；进入本页前可由调用方预置（如 Pixiv 个人首页的本地浏览记录入口）。 */
+    var sourceFilter by mutableStateOf(HISTORY_SOURCE_ALL)
+
     override val totalPages: Int get() = maxOf(1, (total + EXPLORE_PAGE_SIZE - 1) / EXPLORE_PAGE_SIZE)
 
     fun reset() {
@@ -71,6 +91,7 @@ class HistoryState : SearchUiState {
         items = emptyList()
         keywordInput = ""
         keyword = ""
+        sourceFilter = HISTORY_SOURCE_ALL
         loaded = false
         searching = false
         hintRes = R.string.history_loading
@@ -85,6 +106,8 @@ fun HistoryScreen(
     state: HistoryState,
     onOpenAlbum: (String) -> Unit,
     modifier: Modifier = Modifier,
+    /** 带来源与 r18 的条目点击（安全模式拦截与多源详情用；缺省回落 onOpenAlbum）。 */
+    onOpenAlbumItem: ((AlbumItem) -> Unit)? = null,
 ) {
     val scope = rememberCoroutineScope()
 
@@ -94,7 +117,7 @@ fun HistoryScreen(
         totalPages = state.totalPages,
         ready = !state.searching && state.items.isNotEmpty(),
         fetchPage = { page ->
-            when (val result = ApiBridge.historyPage(page, state.keyword)) {
+            when (val result = ApiBridge.historyPage(page, state.keyword, state.sourceFilter)) {
                 is ApiResult.Ok -> result.value.items
                 is ApiResult.Err -> null
             }
@@ -113,7 +136,7 @@ fun HistoryScreen(
         state.statusRes = R.string.history_loading
         state.statusKind = StatusKind.IDLE
         scope.launch {
-            when (val result = ApiBridge.historyPage(target, state.keyword)) {
+            when (val result = ApiBridge.historyPage(target, state.keyword, state.sourceFilter)) {
                 is ApiResult.Ok -> {
                     state.total = result.value.total
                     state.items = result.value.items
@@ -149,6 +172,14 @@ fun HistoryScreen(
         startLoad(1)
     }
 
+    /** 切换来源筛选（全部 / JM / Pixiv）：重置到第一页重新加载。 */
+    fun selectSource(source: String) {
+        if (state.sourceFilter == source) return
+        state.sourceFilter = source
+        state.uiPage = 1
+        startLoad(1)
+    }
+
     LaunchedEffect(Unit) {
         if (!state.loaded && !state.searching) startLoad(1)
     }
@@ -166,6 +197,30 @@ fun HistoryScreen(
             onSort = {},
             onOpenDate = {},
         )
+        // 来源筛选（全部 / JM / Pixiv），与关键词叠加（Task 3.6）
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 2.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            HistorySourceChip(
+                text = stringResource(R.string.history_source_all),
+                selected = state.sourceFilter == HISTORY_SOURCE_ALL,
+                onClick = { selectSource(HISTORY_SOURCE_ALL) },
+            )
+            HistorySourceChip(
+                text = stringResource(R.string.source_name_jm),
+                selected = state.sourceFilter == HISTORY_SOURCE_JM,
+                onClick = { selectSource(HISTORY_SOURCE_JM) },
+            )
+            HistorySourceChip(
+                text = stringResource(R.string.source_name_pixiv),
+                selected = state.sourceFilter == HISTORY_SOURCE_PIXIV,
+                onClick = { selectSource(HISTORY_SOURCE_PIXIV) },
+            )
+        }
         SearchHintLine(state)
         LazyVerticalGrid(
             columns = GridCells.Fixed(3),
@@ -177,7 +232,10 @@ fun HistoryScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             items(state.items, key = { it.id }) { item ->
-                AlbumCard(item = item, onClick = { onOpenAlbum(item.id) })
+                AlbumCard(
+                    item = item,
+                    onClick = { onOpenAlbumItem?.invoke(item) ?: onOpenAlbum(item.id) },
+                )
             }
         }
         SearchPagerRow(
@@ -191,4 +249,32 @@ fun HistoryScreen(
         )
         StatusLine(state.statusRes, null, state.statusKind)
     }
+}
+
+/** 来源筛选小胶囊：选中主色高亮，未选中白底描边（与标签收藏页的来源筛选同风格）。 */
+@Composable
+private fun HistorySourceChip(
+    text: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    val shape = RoundedCornerShape(50)
+    val primary = MaterialTheme.colorScheme.primary
+    Text(
+        text = text,
+        style = MaterialTheme.typography.labelMedium,
+        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+        color = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+        maxLines = 1,
+        modifier = Modifier
+            .clip(shape)
+            .background(if (selected) primary else MaterialTheme.colorScheme.surface)
+            .border(
+                1.dp,
+                if (selected) primary else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+                shape,
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+    )
 }

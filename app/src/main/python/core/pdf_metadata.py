@@ -65,11 +65,12 @@ def clear_pdf_paths():
         _pdf_paths.clear()
 
 
-# Keywords 里的四段前缀
+# Keywords 里的五段前缀
 _KEY_ID = "id"
 _KEY_PAGES = "pages"
 _KEY_CHAPTER = "chapter"
 _KEY_SOURCE = "source"
+_KEY_R18 = "r18"
 
 # 来源缺省值：旧 PDF 没有 source: 关键字时按禁漫识别
 DEFAULT_SOURCE = "jm"
@@ -117,27 +118,32 @@ def build_docinfo(album, photo):
     return docinfo
 
 
-def album_docinfo(title, author="", tags="", album_id="", pages=0, source=DEFAULT_SOURCE):
+def album_docinfo(title, author="", tags="", album_id="", pages=0, source=DEFAULT_SOURCE,
+                  r18=False):
     """整本（多章节合并）PDF 的 DocInfo：用**整本**的资料，而不是某一章的资料。
 
     字段直接给（作者 / 标签可为列表或已拼好的字符串），这样「合并失败后重试」时
     不必再联网取一次本子详情。合并出的 PDF 没有「章节序号」这一项，因此不写
-    ``chapter:``，资源管理器的元数据面板会显示为「—」。``source`` 缺省 ``jm``。
+    ``chapter:``，资源管理器的元数据面板会显示为「—」。``source`` 缺省 ``jm``；
+    ``r18`` 为真时追加 ``r18:1`` 关键字（false 时输出与旧版完全一致）。
     """
     def joined(value):
         if isinstance(value, (list, tuple)):
             return ", ".join(str(item) for item in value)
         return str(value or "")
 
+    keywords = [
+        "%s:%s" % (_KEY_ID, album_id),
+        "%s:%d" % (_KEY_PAGES, int(pages)),
+        "%s:%s" % (_KEY_SOURCE, _norm_source(source)),
+    ]
+    if r18:
+        keywords.append("%s:1" % _KEY_R18)
     docinfo = {
         "title": str(title or "").strip(),
         "author": joined(author),
         "creator": "Clovera %s" % APP_VERSION,
-        "keywords": [
-            "%s:%s" % (_KEY_ID, album_id),
-            "%s:%d" % (_KEY_PAGES, int(pages)),
-            "%s:%s" % (_KEY_SOURCE, _norm_source(source)),
-        ],
+        "keywords": keywords,
     }
     subject = joined(tags)
     if subject:
@@ -193,6 +199,8 @@ def read_metadata(pdf_path):
         "pages": fields.get(_KEY_PAGES) or str(page_count),
         # 旧 PDF 没有 source: 关键字时按禁漫识别
         "source": _norm_source(fields.get(_KEY_SOURCE)),
+        # 旧 PDF 没有 r18: 关键字时按 False（非 R18）
+        "r18": _parse_flag(fields.get(_KEY_R18)),
     }
 
 
@@ -228,6 +236,11 @@ def write_import_metadata(pdf_path, album_id, fallback_title=""):
     if subject:
         docinfo["subject"] = subject
     apply_docinfo(pdf_path, docinfo)
+
+
+def _parse_flag(value):
+    """把 Keywords 里的布尔标记（如 ``r18:1``）解析成 bool；缺省 / 其它值按 False。"""
+    return str(value or "").strip().lower() in ("1", "true", "yes")
 
 
 def _parse_keywords(keywords):

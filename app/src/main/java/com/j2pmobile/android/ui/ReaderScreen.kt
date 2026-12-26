@@ -412,6 +412,12 @@ class ReaderState {
     var source by mutableStateOf<ReaderSource?>(null)
         private set
 
+    /** Task 3.4：统一错误回退弹窗上报（由 AppShell 注入；null 表示不接管）。 */
+    var onPixivError: PixivErrorReporter? = null
+
+    /** 阅读器当前组合的协程作用域：错误弹窗点「重试」时用它重新取页。 */
+    internal var retryScope: CoroutineScope? = null
+
     var pageCount by mutableStateOf(0)
         private set
 
@@ -683,7 +689,16 @@ class ReaderState {
                             error = "图片解码失败"
                         }
 
-                        is ApiResult.Err -> error = result.message
+                        is ApiResult.Err -> {
+                            error = result.message
+                            // 自动重试用尽仍失败且是 Pixiv 在线本子：交给统一错误回退弹窗（重试时重新取这一页）
+                            if (attempt >= MAX_ATTEMPTS && source?.source == "pixiv") {
+                                onPixivError?.invoke(result) {
+                                    retry(index)
+                                    retryScope?.launch { ensure(index) }
+                                }
+                            }
+                        }
                     }
                     if (attempt >= MAX_ATTEMPTS) break
                     delay(RETRY_DELAY_MS * attempt)
@@ -806,6 +821,11 @@ fun ReaderScreen(
     }
 
     val scope = rememberCoroutineScope()
+    // Task 3.4：统一错误回退弹窗的「重试」借用本屏作用域重新取页；离开组合即解除
+    DisposableEffect(scope) {
+        state.retryScope = scope
+        onDispose { if (state.retryScope === scope) state.retryScope = null }
+    }
     // 保存当前页到相册：Android 10 起无需权限，更早版本先申请存储权限再保存
     val context = LocalContext.current
     var pendingSavePage by remember { mutableStateOf<Int?>(null) }
@@ -832,8 +852,12 @@ fun ReaderScreen(
         }
     }
     // ---- 在线本子：阅读器内的「下载 / 收藏」（与详情页完全一致的交互；本地阅读不显示）----
+    val sfw = LocalSfw.current
     val albumId = state.source?.albumId.orEmpty()
+    val albumSource = state.source?.source?.takeIf { it.isNotBlank() } ?: "jm"
     val albumActions = state.source?.online == true && albumId.isNotEmpty()
+    // 收藏写操作仅禁漫已接入；Pixiv 写操作能力为 false（2.12 裁决不渲染假按钮），下载仍可用（须带 source）
+    val albumCanFavorite = albumActions && albumSource == "jm"
     var favorited by remember { mutableStateOf(false) }
     // ---- 在线本子的「下载本子」：多章节时先选章节与下载方式 ----
     // 章节列表保留完整字段（start / pages），以便按当前页定位「正在看的是哪一章」
@@ -850,8 +874,8 @@ fun ReaderScreen(
     // 进入本子时取一次收藏状态（与详情页同源；取不到就按未收藏显示，点一下会走「选收藏夹」）
     LaunchedEffect(state.source) {
         favorited = false
-        if (!albumActions) return@LaunchedEffect
-        when (val result = ApiBridge.albumDetail(albumId)) {
+        if (!albumCanFavorite) return@LaunchedEffect
+        when (val result = ApiBridge.albumDetail(albumId, albumSource)) {
             is ApiResult.Ok -> favorited = result.value.favorited
             is ApiResult.Err -> Unit
         }
@@ -908,35 +932,47 @@ fun ReaderScreen(
      * 这种方式只对本次下载生效，与下载页的「合并所有章节」开关无关。
      */
     fun enqueueSelection(mode: String, photoIds: List<String>) {
-        downloadDialogChapters = null
         val target = albumId.ifEmpty { state.source?.albumId.orEmpty() }
         if (target.isEmpty()) return
-        scope.launch {
-            saveDownloadConf()
-            when (val result = ApiBridge.queueEnqueue(
-                listOf(DownloadJob(target, mode, photoIds))
-            )) {
-                is ApiResult.Ok -> {
-                    val text = if (result.value.added.isNotEmpty()) {
-                        context.getString(
-                            R.string.status_task_enqueued, result.value.added.size.toString()
-                        )
-                    } else {
-                        context.getString(
-                            R.string.status_task_duplicated,
-                            result.value.duplicated.distinct().joinToString(", "),
-                        )
+        val proceed = {
+            downloadDialogChapters = null
+            scope.launch {
+                saveDownloadConf()
+                when (val result = ApiBridge.queueEnqueue(
+                    listOf(DownloadJob(target, mode, photoIds, albumSource))
+                )) {
+                    is ApiResult.Ok -> {
+                        val text = if (result.value.added.isNotEmpty()) {
+                            context.getString(
+                                R.string.status_task_enqueued, result.value.added.size.toString()
+                            )
+                        } else {
+                            context.getString(
+                                R.string.status_task_duplicated,
+                                result.value.duplicated.distinct().joinToString(", "),
+                            )
+                        }
+                        Toast.makeText(context, text, Toast.LENGTH_SHORT).show()
+                        queue.refresh()
                     }
-                    Toast.makeText(context, text, Toast.LENGTH_SHORT).show()
-                    queue.refresh()
-                }
 
-                is ApiResult.Err -> Toast.makeText(
-                    context,
-                    context.getString(R.string.status_error_hint, result.message),
-                    Toast.LENGTH_SHORT,
-                ).show()
+                    is ApiResult.Err -> Toast.makeText(
+                        context,
+                        context.getString(R.string.status_error_hint, result.message),
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
             }
+        }
+        // SFW 兜底：新入队前若为 R18 且未获本次允许，先走三选窗（已有/进行中任务不拦）
+        val sfwKey = "$albumSource|$target"
+        val src = state.source
+        if (albumSource == "pixiv" && src?.isR18 == true &&
+            sfw.enabled && sfw.allowedKey != sfwKey
+        ) {
+            sfw.pending = SfwPending(sfwKey, src.name, onAllow = { proceed() })
+        } else {
+            proceed()
         }
     }
 
@@ -966,6 +1002,7 @@ fun ReaderScreen(
 
     /** 收藏按钮：已收藏＝取消，未收藏＝选收藏夹加入（与详情页一致）。 */
     fun toggleFavorite() {
+        if (!albumCanFavorite) return
         if (!favorited) {
             openFavoriteDialog()
             return
@@ -1030,6 +1067,29 @@ fun ReaderScreen(
                 MAX_PREFETCH_AHEAD_HORIZONTAL
             }
             state.startFill(scope, page, cap)
+        }
+    }
+
+    // Task 2.17 继续阅读：翻页后去抖 350ms 写入 collection.dat 的 progress（漫画记页码/总页数）。
+    // 打开阅读器时的首次写入由外壳 openReader 完成；离开时的最终写入由 closeReader 完成。
+    LaunchedEffect(state.source) {
+        val src = state.source ?: return@LaunchedEffect
+        if (state.pageCount <= 0 || src.albumId.isBlank()) return@LaunchedEffect
+        snapshotFlow {
+            if (state.vertical) listState.firstVisibleItemIndex else pagerState.currentPage
+        }.collectLatest { page ->
+            delay(350)
+            ApiBridge.progressSave(
+                source = src.source.ifBlank { "jm" },
+                kind = "manga",
+                albumId = src.albumId,
+                page = page,
+                total = state.pageCount,
+                name = src.name,
+                online = src.online,
+                localPath = src.localPath,
+                r18 = src.isR18,
+            )
         }
     }
 
@@ -1151,7 +1211,8 @@ fun ReaderScreen(
                         else pagerState.scrollToPage(target)
                     }
                 },
-                showAlbumActions = albumActions,
+                showDownload = albumActions,
+                showFavorite = albumCanFavorite,
                 favorited = favorited,
                 onDownload = { downloadAlbum() },
                 onToggleFavorite = { toggleFavorite() },
@@ -1471,8 +1532,10 @@ private fun ReaderControls(
     onJump: (Int) -> Unit,
     onSavePage: () -> Unit,
     onToggleMode: () -> Unit,
-    /** 是否显示「下载 / 收藏」：只对探索页打开的在线本子显示，资源管理器的本地阅读不显示。 */
-    showAlbumActions: Boolean,
+    /** 是否显示「下载」：只对探索页打开的在线本子显示，资源管理器的本地阅读不显示。 */
+    showDownload: Boolean,
+    /** 是否显示「收藏」：按源能力（Pixiv 写操作未接入，不显示假按钮）。 */
+    showFavorite: Boolean,
     /** 当前本子是否已收藏（决定收藏按钮的实心 / 空心图标）。 */
     favorited: Boolean,
     onDownload: () -> Unit,
@@ -1620,7 +1683,7 @@ private fun ReaderControls(
                     )
                 }
                 // 「下载本子 / 收藏」只对探索页打开的在线本子显示（与详情页同名图标与交互）
-                if (showAlbumActions) {
+                if (showDownload) {
                     IconButton(
                         onClick = onDownload,
                         modifier = Modifier.size(36.dp),
@@ -1630,6 +1693,8 @@ private fun ReaderControls(
                             contentDescription = stringResource(R.string.btn_download_now),
                         )
                     }
+                }
+                if (showFavorite) {
                     IconButton(
                         onClick = onToggleFavorite,
                         modifier = Modifier.size(36.dp),

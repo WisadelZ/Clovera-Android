@@ -68,6 +68,7 @@ import androidx.compose.ui.unit.dp
 import com.j2pmobile.android.AlbumItem
 import com.j2pmobile.android.ApiBridge
 import com.j2pmobile.android.ApiResult
+import com.j2pmobile.android.LocalWorkStatesData
 import com.j2pmobile.android.MediaKind
 import com.j2pmobile.android.PixivSuggestData
 import com.j2pmobile.android.R
@@ -76,6 +77,7 @@ import com.j2pmobile.android.ui.components.HomeSectionHeader
 import com.j2pmobile.android.ui.components.ImageFirstWorkCard
 import com.j2pmobile.android.ui.components.SkeletonBox
 import com.j2pmobile.android.ui.components.TagChip
+import com.j2pmobile.android.ui.components.TagCollectDialog
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -169,10 +171,15 @@ fun PixivSearchScreen(
     onSearchTag: (String, String) -> Unit,
     onOpenAlbum: (String) -> Unit,
     modifier: Modifier = Modifier,
+    workStates: LocalWorkStatesData = LocalWorkStatesData(),
+    hideDownloaded: Boolean = false,
+    onPixivError: PixivErrorReporter? = null,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var typedRetry by remember { mutableStateOf(0) }
+    // Task 2.18：热门/相关标签长按收藏（点击仍按原逻辑跳标签搜索）
+    var collectTag by remember { mutableStateOf<String?>(null) }
 
     fun loadLanding() {
         if (state.landing.loading) return
@@ -181,9 +188,12 @@ fun PixivSearchScreen(
         scope.launch {
             val result = state.suggestLoader("")
             if (token != state.epoch) return@launch
-            state.landing = when (result) {
-                is ApiResult.Ok -> PixivHomeLoad(data = result.value)
-                is ApiResult.Err -> PixivHomeLoad(error = result.message)
+            when (result) {
+                is ApiResult.Ok -> state.landing = PixivHomeLoad(data = result.value)
+                is ApiResult.Err -> {
+                    state.landing = PixivHomeLoad(error = result.message)
+                    onPixivError?.invoke(result) { loadLanding() }
+                }
             }
         }
     }
@@ -210,9 +220,12 @@ fun PixivSearchScreen(
         delay(PIXIV_SUGGEST_DEBOUNCE_MS)
         val result = state.suggestLoader(word)
         if (token != state.epoch || state.input.trim() != word) return@LaunchedEffect
-        state.typed = when (result) {
-            is ApiResult.Ok -> PixivTypedSuggest(word = word, data = result.value)
-            is ApiResult.Err -> PixivTypedSuggest(word = word, error = result.message)
+        when (result) {
+            is ApiResult.Ok -> state.typed = PixivTypedSuggest(word = word, data = result.value)
+            is ApiResult.Err -> {
+                state.typed = PixivTypedSuggest(word = word, error = result.message)
+                onPixivError?.invoke(result) { typedRetry += 1 }
+            }
         }
     }
 
@@ -222,6 +235,7 @@ fun PixivSearchScreen(
     }
 
     val typedWord = state.input.trim()
+    val sfwOn = LocalSfw.current.enabled
     Column(modifier = modifier.fillMaxSize()) {
         PixivSearchInputBar(
             value = state.input,
@@ -271,12 +285,15 @@ fun PixivSearchScreen(
                                 SearchTagChips(
                                     tags = hotTags,
                                     onClick = { onSearchTag(it, MediaKind.ILLUST) },
+                                    onLongClick = { collectTag = it },
                                 )
                             }
                         }
-                        val recommends = data.recommendedItems
-                            .ifEmpty { data.thumbnails }
-                            .take(4)
+                        val recommends = workStates.filterVisible(
+                            data.recommendedItems.ifEmpty { data.thumbnails },
+                            hideDownloaded,
+                            sfwOn,
+                        ).take(4)
                         if (recommends.isNotEmpty()) {
                             item(key = "recommend_header") {
                                 HomeSectionHeader(
@@ -288,6 +305,7 @@ fun PixivSearchScreen(
                                 SearchRecommendGrid(
                                     items = recommends,
                                     onOpenAlbum = onOpenAlbum,
+                                    workStates = workStates,
                                 )
                             }
                         }
@@ -343,12 +361,15 @@ fun PixivSearchScreen(
                                 SearchTagChips(
                                     tags = relatedTags,
                                     onClick = { onSearchTag(it, MediaKind.ILLUST) },
+                                    onLongClick = { collectTag = it },
                                 )
                             }
                         }
-                        val recommends = data.recommendedItems
-                            .ifEmpty { data.thumbnails }
-                            .take(4)
+                        val recommends = workStates.filterVisible(
+                            data.recommendedItems.ifEmpty { data.thumbnails },
+                            hideDownloaded,
+                            sfwOn,
+                        ).take(4)
                         if (recommends.isNotEmpty()) {
                             item(key = "typed_recommend_header") {
                                 HomeSectionHeader(
@@ -360,6 +381,7 @@ fun PixivSearchScreen(
                                 SearchRecommendGrid(
                                     items = recommends,
                                     onOpenAlbum = onOpenAlbum,
+                                    workStates = workStates,
                                 )
                             }
                         }
@@ -374,6 +396,9 @@ fun PixivSearchScreen(
                 }
             }
         }
+    }
+    collectTag?.let { tag ->
+        TagCollectDialog(tagName = tag, source = "pixiv", onDismiss = { collectTag = null })
     }
 }
 
@@ -541,12 +566,13 @@ private fun SearchGoRow(
     }
 }
 
-/** 搜索相关标签 chips（落地页 / 结果页标签页头共用）。 */
+/** 搜索相关标签 chips（落地页 / 结果页标签页头共用；长按收藏，点击保持原行为）。 */
 @Composable
 internal fun SearchTagChips(
     tags: List<String>,
     onClick: (String) -> Unit,
     modifier: Modifier = Modifier,
+    onLongClick: ((String) -> Unit)? = null,
 ) {
     FlowRow(
         modifier = modifier,
@@ -554,7 +580,11 @@ internal fun SearchTagChips(
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         tags.forEach { tag ->
-            TagChip(text = tag, onClick = { onClick(tag) })
+            TagChip(
+                text = tag,
+                onClick = { onClick(tag) },
+                onLongClick = onLongClick?.let { { it(tag) } },
+            )
         }
     }
 }
@@ -565,6 +595,7 @@ internal fun SearchRecommendGrid(
     items: List<AlbumItem>,
     onOpenAlbum: (String) -> Unit,
     modifier: Modifier = Modifier,
+    workStates: LocalWorkStatesData = LocalWorkStatesData(),
 ) {
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(10.dp)) {
         items.chunked(2).forEach { row ->
@@ -577,6 +608,7 @@ internal fun SearchRecommendGrid(
                         item = item,
                         onClick = { onOpenAlbum(item.id) },
                         modifier = Modifier.weight(1f),
+                        status = workStates.badgeFor(item),
                     )
                 }
                 repeat(maxOf(0, 2 - row.size)) { Spacer(Modifier.weight(1f)) }

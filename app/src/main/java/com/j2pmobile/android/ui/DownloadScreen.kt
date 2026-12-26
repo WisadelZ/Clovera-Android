@@ -43,6 +43,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -63,6 +64,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -72,9 +74,12 @@ import com.j2pmobile.android.ApiBridge
 import com.j2pmobile.android.ApiResult
 import com.j2pmobile.android.DownloadJob
 import com.j2pmobile.android.DownloadMode
+import com.j2pmobile.android.IllustType
 import com.j2pmobile.android.LogBridge
+import com.j2pmobile.android.MediaKind
 import com.j2pmobile.android.R
 import com.j2pmobile.android.ui.components.CoverImage
+import com.j2pmobile.android.ui.components.UgoiraTextBadge
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 
@@ -85,6 +90,14 @@ private val ID_SEPARATOR = Regex("[\\s,;，；、]+")
 fun parseIds(text: String): List<String> =
     text.split(ID_SEPARATOR).filter { it.isNotEmpty() }.distinct()
 
+/** 输入片段是否明确指向 Pixiv（`pixiv:` 前缀或 Pixiv 链接）。 */
+private fun looksLikePixivRef(token: String): Boolean {
+    val value = token.trim()
+    if (value.isEmpty()) return false
+    return value.startsWith("pixiv:", ignoreCase = true) ||
+        value.contains("pixiv.net", ignoreCase = true)
+}
+
 /**
  * 下载页的可变状态（由 [AppShell] 持有）。
  *
@@ -94,14 +107,52 @@ class DownloadState {
 
     var loaded by mutableStateOf(false)
 
-    /** 待入队的本子 ID 文本。 */
-    var idsText by mutableStateOf("")
+    /** 当前展示的下载模块：`jm` / `pixiv`（任务 4.7.1：两个来源模块各自保存输入与搜索结果，设置共用）。 */
+    var activeSource by mutableStateOf("jm")
+
+    // 两个来源模块各自的 ID 输入、搜索输入、搜索结果与搜索中标记
+    var jmIdsText by mutableStateOf("")
+    var pixivIdsText by mutableStateOf("")
+    var jmSearchId by mutableStateOf("")
+    var pixivSearchId by mutableStateOf("")
+    var jmResult by mutableStateOf<AlbumSearchData?>(null)
+    var pixivResult by mutableStateOf<AlbumSearchData?>(null)
+    var jmSearching by mutableStateOf(false)
+    var pixivSearching by mutableStateOf(false)
+
+    fun idsFor(source: String): String = if (source == "pixiv") pixivIdsText else jmIdsText
+    fun setIdsFor(source: String, value: String) {
+        if (source == "pixiv") pixivIdsText = value else jmIdsText = value
+    }
+
+    fun searchIdFor(source: String): String = if (source == "pixiv") pixivSearchId else jmSearchId
+    fun setSearchIdFor(source: String, value: String) {
+        if (source == "pixiv") pixivSearchId = value else jmSearchId = value
+    }
+
+    fun resultFor(source: String): AlbumSearchData? = if (source == "pixiv") pixivResult else jmResult
+    fun setResultFor(source: String, value: AlbumSearchData?) {
+        if (source == "pixiv") pixivResult = value else jmResult = value
+    }
+
+    fun searchingFor(source: String): Boolean = if (source == "pixiv") pixivSearching else jmSearching
+    fun setSearchingFor(source: String, value: Boolean) {
+        if (source == "pixiv") pixivSearching = value else jmSearching = value
+    }
+
+    /** 当前模块的待入队 ID 文本（界面双向绑定用）。 */
+    var idsText: String
+        get() = idsFor(activeSource)
+        set(value) = setIdsFor(activeSource, value)
 
     var downloadDir by mutableStateOf("")
 
-    var searchId by mutableStateOf("")
-    var searching by mutableStateOf(false)
-    var result by mutableStateOf<AlbumSearchData?>(null)
+    /** 当前模块的搜索框 / 搜索状态 / 结果。 */
+    var searchId: String
+        get() = searchIdFor(activeSource)
+        set(value) = setSearchIdFor(activeSource, value)
+    val searching: Boolean get() = searchingFor(activeSource)
+    val result: AlbumSearchData? get() = resultFor(activeSource)
 
     // ---- 下载选项 / 邮件推送（落地到 conf.yml）
     var toPdf by mutableStateOf(true)
@@ -222,26 +273,27 @@ fun DownloadScreen(
         result.optJSONObject("config")?.let { state.applyConfig(it) }
     }
 
-    /** 搜索本子 ID。 */
+    /** 搜索本子 ID（按当前来源模块；Pixiv 前缀/链接仍自动识别为 Pixiv）。 */
     fun doSearch() {
-        val albumId = state.searchId.trim()
+        val src = state.activeSource
+        val albumId = state.searchIdFor(src).trim()
         if (albumId.isEmpty()) {
             state.setStatus(R.string.status_search_need_id, StatusKind.ERR)
             return
         }
-        state.searching = true
-        state.result = null
+        state.setSearchingFor(src, true)
+        state.setResultFor(src, null)
         state.setStatus(R.string.status_searching, StatusKind.IDLE)
         scope.launch {
-            when (val result = ApiBridge.albumSearch(albumId)) {
+            when (val result = ApiBridge.albumSearch(albumId, src)) {
                 is ApiResult.Ok -> {
-                    state.searching = false
-                    state.result = result.value
+                    state.setSearchingFor(src, false)
+                    state.setResultFor(src, result.value)
                     state.setStatus(R.string.status_search_done, StatusKind.OK)
                 }
 
                 is ApiResult.Err -> {
-                    state.searching = false
+                    state.setSearchingFor(src, false)
                     state.setStatus(R.string.status_search_failed, StatusKind.ERR)
                     LogBridge.append("ERR", result.message)
                 }
@@ -249,20 +301,30 @@ fun DownloadScreen(
         }
     }
 
-    /** 把搜索结果的本子 ID 追加到输入框。 */
+    /** 把搜索结果的本子 ID 追加到对应来源模块的输入框（不混用）。 */
     fun addSearched() {
         val result = state.result
         if (result == null) {
             state.setStatus(R.string.status_add_no_result, StatusKind.ERR)
             return
         }
-        val ids = parseIds(state.idsText)
+        val target = if (result.source.equals("pixiv", ignoreCase = true)) "pixiv" else state.activeSource
+        val ids = parseIds(state.idsFor(target))
         if (ids.contains(result.id)) {
             state.setStatus(R.string.status_add_exists, StatusKind.IDLE, result.id)
             return
         }
-        state.idsText = (ids + result.id).joinToString(", ")
-        state.setStatus(R.string.status_add_ok, StatusKind.OK, result.id)
+        state.setIdsFor(target, (ids + result.id).joinToString(", "))
+        if (target != state.activeSource) {
+            state.setStatus(
+                R.string.status_add_moved_ok,
+                StatusKind.OK,
+                if (target == "pixiv") context.getString(R.string.source_name_pixiv)
+                else context.getString(R.string.source_name_jm),
+            )
+        } else {
+            state.setStatus(R.string.status_add_ok, StatusKind.OK, result.id)
+        }
     }
 
     /**
@@ -295,12 +357,37 @@ fun DownloadScreen(
         }
     }
 
-    /** 加入下载列表：先落盘下载选项与邮件推送，再入队，最后清空输入框。 */
+    /**
+     * 加入下载列表：只提交当前来源模块；混入的其他来源引用（如禁漫模块里的 Pixiv 链接）
+     * 自动挪到对应来源模块的输入框，不混在一次提交里。
+     */
     fun enqueue() {
-        val ids = parseIds(state.idsText)
-        if (ids.isEmpty()) {
+        val src = state.activeSource
+        val raw = parseIds(state.idsText)
+        if (raw.isEmpty()) {
             state.setStatus(R.string.status_need_ids, StatusKind.ERR)
             return
+        }
+        val own = ArrayList<String>()
+        var moved = 0
+        raw.forEach { token ->
+            val target = if (looksLikePixivRef(token)) "pixiv" else src
+            if (target == src) {
+                own.add(token)
+            } else {
+                val existing = parseIds(state.idsFor(target))
+                if (!existing.contains(token)) {
+                    state.setIdsFor(target, (existing + token).joinToString(", "))
+                }
+                moved++
+            }
+        }
+        if (moved > 0) {
+            state.setIdsFor(src, own.joinToString(", "))
+            if (own.isEmpty()) {
+                state.setStatus(R.string.status_ids_moved, StatusKind.IDLE, moved.toString())
+                return
+            }
         }
         if (state.mailEnable && (state.mailSender.isBlank() || state.mailPassword.isBlank())) {
             state.setStatus(R.string.status_mail_incomplete, StatusKind.ERR)
@@ -314,12 +401,12 @@ fun DownloadScreen(
             }
             // 模式按页面上的「合并所有章节」开关走：开启则整本一条任务，关闭则按章节各一条
             val mode = if (state.mergeChapters) DownloadMode.MERGE else DownloadMode.SEPARATE
-            val jobs = ids.map { DownloadJob(albumId = it, mode = mode) }
+            val jobs = own.map { DownloadJob(albumId = it, mode = mode, source = src) }
             when (val result = ApiBridge.queueEnqueue(jobs)) {
                 is ApiResult.Ok -> {
                     val added = result.value.added
                     if (added.isNotEmpty()) {
-                        state.idsText = ""
+                        state.setIdsFor(src, "")
                         state.setStatus(R.string.status_task_enqueued, StatusKind.OK, added.size.toString())
                     } else {
                         state.setStatus(
@@ -358,6 +445,12 @@ fun DownloadScreen(
                 Text(stringResource(R.string.btn_tasks))
             }
         }
+
+        // ---------------- 来源模块（禁漫 / Pixiv）：各自保留输入与搜索结果，设置共用 ----------------
+        DownloadSourceSegment(
+            selected = state.activeSource,
+            onSelect = { state.activeSource = it },
+        )
 
         // ---------------- 本子 ID ----------------
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -412,12 +505,12 @@ fun DownloadScreen(
             }
         }
 
-        // 搜索结果框：文字 + 封面缩略图（3:4）
+        // 搜索结果框：文字 + 封面缩略图（3:4），并标注来源 / 类型 / 页数
         val result = state.result
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(104.dp),
+                .height(126.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(
@@ -428,7 +521,26 @@ fun DownloadScreen(
                     .padding(8.dp),
             ) {
                 if (result != null) {
+                    val sourceLabel = stringResource(
+                        if (result.source.equals("pixiv", ignoreCase = true)) R.string.source_name_pixiv
+                        else R.string.source_name_jm
+                    )
+                    val typeLabel = when {
+                        result.kind == MediaKind.NOVEL -> stringResource(R.string.download_type_novel)
+                        result.illustType == IllustType.UGOIRA || result.isAnimated ->
+                            stringResource(R.string.download_type_anime)
+                        result.kind == MediaKind.ILLUST -> stringResource(R.string.download_type_illust)
+                        else -> stringResource(R.string.download_type_manga)
+                    }
                     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = stringResource(
+                                R.string.download_result_meta, sourceLabel, typeLabel, result.pages
+                            ),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                        )
                         Text(
                             text = if (result.tags.isNotEmpty()) {
                                 stringResource(
@@ -443,6 +555,13 @@ fun DownloadScreen(
                             },
                             style = MaterialTheme.typography.bodySmall,
                         )
+                        if (!result.downloadable) {
+                            Text(
+                                text = stringResource(R.string.download_unsupported),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
                         if (result.url.isNotEmpty()) {
                             Text(
                                 text = stringResource(R.string.search_link),
@@ -461,16 +580,26 @@ fun DownloadScreen(
                 }
             }
             Spacer(Modifier.width(8.dp))
-            CoverImage(
-                url = result?.coverUrl.orEmpty(),
+            Box(
                 modifier = Modifier
-                    .width(78.dp)
-                    .height(104.dp)
+                    .width(90.dp)
+                    .height(120.dp)
                     .clip(RoundedCornerShape(4.dp)),
-            )
+            ) {
+                CoverImage(
+                    url = result?.coverUrl.orEmpty(),
+                    modifier = Modifier.fillMaxSize(),
+                )
+                if (result != null && (result.isAnimated || result.illustType == IllustType.UGOIRA)) {
+                    UgoiraTextBadge(
+                        modifier = Modifier.align(Alignment.TopEnd).padding(4.dp),
+                    )
+                }
+            }
         }
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-            TextButton(onClick = { addSearched() }, enabled = result != null) {
+            // 不支持下载的类型（如小说）在结果内拦截，不给「加入」
+            TextButton(onClick = { addSearched() }, enabled = result != null && result.downloadable) {
                 Text(stringResource(R.string.btn_add))
             }
         }
@@ -703,6 +832,53 @@ private fun QueueOverview(queue: QueueState) {
         style = MaterialTheme.typography.labelSmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
     )
+}
+
+/** 下载页来源模块切换：禁漫 / Pixiv（各自独立输入与搜索，设置共用）。 */
+@Composable
+private fun DownloadSourceSegment(selected: String, onSelect: (String) -> Unit) {
+    val tabs = listOf(
+        "jm" to stringResource(R.string.download_module_jm),
+        "pixiv" to stringResource(R.string.download_module_pixiv),
+    )
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+        tonalElevation = 0.dp,
+    ) {
+        Row(Modifier.padding(3.dp)) {
+            tabs.forEach { (value, label) ->
+                val active = value == selected
+                Surface(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(9.dp))
+                        .clickable { onSelect(value) },
+                    shape = RoundedCornerShape(9.dp),
+                    color = if (active) MaterialTheme.colorScheme.surface else Color.Transparent,
+                    tonalElevation = 0.dp,
+                ) {
+                    Box(
+                        modifier = Modifier.padding(vertical = 8.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                            color = if (active) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+        }
+    }
 }
 
 /** 折叠分组：标题 + 展开箭头，内容用 [AnimatedVisibility] 展开（不引实验性组件）。 */

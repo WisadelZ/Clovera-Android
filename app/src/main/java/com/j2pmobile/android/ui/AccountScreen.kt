@@ -16,6 +16,7 @@
  */
 package com.j2pmobile.android.ui
 
+import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -62,24 +63,37 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.j2pmobile.android.AccountProfile
 import com.j2pmobile.android.AlbumItem
 import com.j2pmobile.android.ApiBridge
 import com.j2pmobile.android.ApiResult
 import com.j2pmobile.android.CheckinResult
+import com.j2pmobile.android.PixivLoginState
 import com.j2pmobile.android.R
+import com.j2pmobile.android.ShelfItem
 import com.j2pmobile.android.TagItem
 import com.j2pmobile.android.ui.components.AlbumCard
 import com.j2pmobile.android.ui.components.CoverImage
+import com.j2pmobile.android.ui.components.NeutralBadge
+import com.j2pmobile.android.ui.components.ShelfGridRows
+import com.j2pmobile.android.ui.components.SourceBadge
+import com.j2pmobile.android.ui.components.TagSearchChoiceDialog
 import kotlinx.coroutines.launch
 
 /** 签到结果码（与 `core/checkin.py` 一致）。 */
@@ -89,6 +103,9 @@ private const val CHECKIN_ALREADY = 1
 /** 「已登录账号」框的高度与条目高度（与桌面版一致）。 */
 private val SAVED_ACCOUNTS_HEIGHT = 140.dp
 private val AVATAR_SIZE = 72.dp
+
+/** 账号中心来源卡头像直径（Task 3.5，按 `draft/account.html` 的 `.avatar.md`）。 */
+private val ACCOUNT_SOURCE_AVATAR = 36.dp
 
 /**
  * 账号页的可变状态（由 [AppShell] 持有，切走再回来不会丢）。
@@ -137,6 +154,14 @@ class AccountState {
     var historyPreviewError by mutableStateOf<String?>(null)
     var historyExpanded by mutableStateOf(true)
 
+    // ---- 继续阅读 / 待读预览（Task 2.17；折叠菜单默认收起，展开前 4 条 2×2）
+    var continuePreview by mutableStateOf<List<ShelfItem>?>(null)
+    var continuePreviewError by mutableStateOf<String?>(null)
+    var continueExpanded by mutableStateOf(false)
+    var laterPreview by mutableStateOf<List<ShelfItem>?>(null)
+    var laterPreviewError by mutableStateOf<String?>(null)
+    var laterExpanded by mutableStateOf(false)
+
     var statusRes by mutableStateOf(R.string.status_ready)
     var statusArg by mutableStateOf<String?>(null)
     var statusKind by mutableStateOf(StatusKind.IDLE)
@@ -154,7 +179,544 @@ class AccountState {
 }
 
 /**
- * 账号页：登录 / 账号状态 / 签到 / 切换与退出 / 收藏预览。
+ * 账号中心主屏（Task 3.5 统一账号中心）：
+ * - 「来源账号」分组：JMComic / Pixiv 来源摘要卡（整卡可点，进对应来源详情）+「规划中」占位卡；
+ * - 「本地数据（跨来源统一）」分组：沿用既有四组折叠预览（标签收藏 / 浏览历史 / 继续阅读 / 待读）；
+ * - 顶部不加提示条、底部不加说明（2026-12-25 裁决）；
+ * - Pixiv 卡进主屏即联网校验登录态，联网失败退回本地记录展示（2026-12-25 裁决）。
+ */
+@Composable
+fun AccountScreen(
+    state: AccountState,
+    onOpenJmAccount: () -> Unit,
+    onOpenPixivAccount: () -> Unit,
+    /** 本地标签收藏折叠菜单「查看更多」：进标签收藏完整页。 */
+    onOpenTagFavorites: () -> Unit,
+    /** 本地浏览历史折叠菜单「查看更多」：进浏览历史完整页。 */
+    onOpenHistory: () -> Unit,
+    /** 预览 tag 双选：在 JM 搜索（全部模式）。 */
+    onOpenJmTagSearch: (String) -> Unit,
+    /** 预览 tag 双选：在 Pixiv 标签搜索。 */
+    onOpenPixivTagSearch: (String) -> Unit,
+    /** 「继续阅读」折叠菜单的「查看更多」：进继续阅读完整页（Task 2.17）。 */
+    onOpenContinueReading: () -> Unit = {},
+    /** 「待读」折叠菜单的「查看更多」：进待读完整页。 */
+    onOpenLater: () -> Unit = {},
+    /** 点继续阅读条目：小说直进阅读器 / 漫画发起阅读会话并跳到上次页。 */
+    onContinueItem: (ShelfItem) -> Unit = {},
+    /** 点待读条目：进作品详情页。 */
+    onLaterItem: (ShelfItem) -> Unit = {},
+    /** 点浏览历史里的作品条目（带来源与 r18，供安全模式拦截与多源详情用）。 */
+    onOpenAlbumItem: ((AlbumItem) -> Unit)? = null,
+    /** Task 4.9：进入「画师订阅」页（入口在本地数据区域）。 */
+    onOpenSubscriptions: () -> Unit = {},
+    modifier: Modifier = Modifier,
+) {
+    val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    var pixivLogin by remember { mutableStateOf<PixivLoginState?>(null) }
+
+    // JMComic 摘要卡：首次进入读一次本地账号状态（读加密文件，不走网络）
+    LaunchedEffect(Unit) {
+        if (state.loaded) return@LaunchedEffect
+        state.loading = true
+        when (val result = ApiBridge.accountState()) {
+            is ApiResult.Ok -> {
+                state.profile = result.value.profile
+                state.accounts = result.value.accounts
+            }
+
+            is ApiResult.Err -> state.setStatus(R.string.status_error_hint, StatusKind.ERR, result.message)
+        }
+        state.loaded = true
+        state.loading = false
+    }
+
+    // Pixiv 摘要卡：进入主屏即联网校验登录态；联网失败（网络 / 风控等）退回本地记录，不打断卡片展示
+    LaunchedEffect(state.previewSeq) {
+        when (val result = ApiBridge.pixivLoginState(verify = true)) {
+            is ApiResult.Ok -> pixivLogin = result.value
+            is ApiResult.Err -> when (val local = ApiBridge.pixivLoginState(verify = false)) {
+                is ApiResult.Ok -> pixivLogin = local.value
+                is ApiResult.Err -> pixivLogin = null
+            }
+        }
+    }
+
+    // tag 收藏预览（本地存储，与账号无关）：进账号中心就拉一次，只展示前 8 个
+    LaunchedEffect(state.previewSeq) {
+        when (val result = ApiBridge.tagPreview(8)) {
+            is ApiResult.Ok -> {
+                state.tagPreview = result.value
+                state.tagPreviewError = null
+            }
+
+            is ApiResult.Err -> {
+                state.tagPreview = emptyList()
+                state.tagPreviewError = result.message
+            }
+        }
+    }
+
+    // 浏览历史预览（本地存储，与账号无关）：进账号中心就拉一次，只展示前 9 本
+    LaunchedEffect(state.previewSeq) {
+        when (val result = ApiBridge.historyPreview(9)) {
+            is ApiResult.Ok -> {
+                state.historyPreview = result.value
+                state.historyPreviewError = null
+            }
+
+            is ApiResult.Err -> {
+                state.historyPreview = emptyList()
+                state.historyPreviewError = result.message
+            }
+        }
+    }
+
+    // 继续阅读 / 待读预览（本地存储，与账号无关；Task 2.17）：折叠菜单展开前只取前 4 条
+    suspend fun reloadContinuePreview() {
+        when (val result = ApiBridge.progressList(4)) {
+            is ApiResult.Ok -> {
+                state.continuePreview = result.value
+                state.continuePreviewError = null
+            }
+
+            is ApiResult.Err -> {
+                state.continuePreview = emptyList()
+                state.continuePreviewError = result.message
+            }
+        }
+    }
+
+    suspend fun reloadLaterPreview() {
+        when (val result = ApiBridge.laterList(4)) {
+            is ApiResult.Ok -> {
+                state.laterPreview = result.value
+                state.laterPreviewError = null
+            }
+
+            is ApiResult.Err -> {
+                state.laterPreview = emptyList()
+                state.laterPreviewError = result.message
+            }
+        }
+    }
+
+    LaunchedEffect(state.previewSeq) {
+        reloadContinuePreview()
+        reloadLaterPreview()
+    }
+
+    /** 继续阅读折叠菜单里移除一条：成功后就地更新预览，失败提示并保留。 */
+    fun removeContinueItem(item: ShelfItem) {
+        scope.launch {
+            when (val result = ApiBridge.progressRemove(item.source, item.kind, item.id)) {
+                is ApiResult.Ok -> {
+                    state.continuePreview = state.continuePreview?.filterNot {
+                        it.source == item.source && it.kind == item.kind && it.id == item.id
+                    }
+                    Toast.makeText(context, R.string.shelf_removed, Toast.LENGTH_SHORT).show()
+                }
+
+                is ApiResult.Err -> Toast.makeText(
+                    context,
+                    context.getString(R.string.status_error_hint, result.message),
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
+        }
+    }
+
+    /** 待读折叠菜单里移除一条：成功后就地更新预览，失败提示并保留。 */
+    fun removeLaterItem(item: ShelfItem) {
+        scope.launch {
+            when (val result = ApiBridge.laterRemove(item.id, item.source)) {
+                is ApiResult.Ok -> {
+                    state.laterPreview = state.laterPreview?.filterNot {
+                        it.source == item.source && it.id == item.id
+                    }
+                    Toast.makeText(context, R.string.shelf_removed, Toast.LENGTH_SHORT).show()
+                }
+
+                is ApiResult.Err -> Toast.makeText(
+                    context,
+                    context.getString(R.string.status_error_hint, result.message),
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
+        }
+    }
+
+    AccountCenterContent(
+        state = state,
+        pixivLogin = pixivLogin,
+        onOpenJmAccount = onOpenJmAccount,
+        onOpenPixivAccount = onOpenPixivAccount,
+        onOpenTagFavorites = onOpenTagFavorites,
+        onOpenHistory = onOpenHistory,
+        onOpenJmTagSearch = onOpenJmTagSearch,
+        onOpenPixivTagSearch = onOpenPixivTagSearch,
+        onOpenContinueReading = onOpenContinueReading,
+        onOpenLater = onOpenLater,
+        onContinueItem = onContinueItem,
+        onLaterItem = onLaterItem,
+        onOpenAlbumItem = onOpenAlbumItem,
+        onRemoveContinue = { removeContinueItem(it) },
+        onRemoveLater = { removeLaterItem(it) },
+        onOpenSubscriptions = onOpenSubscriptions,
+        modifier = modifier,
+    )
+}
+
+/**
+ * 账号中心主屏无状态界面（Task 3.5）：来源摘要卡 + 本地数据四组折叠预览。
+ * 供 [AccountScreen] 真状态调用，也供预览测试注入假数据直接出图。
+ */
+@Composable
+fun AccountCenterContent(
+    state: AccountState,
+    pixivLogin: PixivLoginState?,
+    onOpenJmAccount: () -> Unit,
+    onOpenPixivAccount: () -> Unit,
+    onOpenTagFavorites: () -> Unit,
+    onOpenHistory: () -> Unit,
+    onOpenJmTagSearch: (String) -> Unit,
+    onOpenPixivTagSearch: (String) -> Unit,
+    onOpenContinueReading: () -> Unit = {},
+    onOpenLater: () -> Unit = {},
+    onContinueItem: (ShelfItem) -> Unit = {},
+    onLaterItem: (ShelfItem) -> Unit = {},
+    onOpenAlbumItem: ((AlbumItem) -> Unit)? = null,
+    onRemoveContinue: (ShelfItem) -> Unit = {},
+    onRemoveLater: (ShelfItem) -> Unit = {},
+    onOpenSubscriptions: () -> Unit = {},
+    modifier: Modifier = Modifier,
+) {
+    val openItem: (AlbumItem) -> Unit = { item -> onOpenAlbumItem?.invoke(item) }
+    // ---- 来源卡摘要（2026-12-25 裁决：精简摘要；未登录主标题用「来源 + 账号」）
+    val jmProfile = state.profile
+    val jmFallbackTitle = stringResource(R.string.account_jm_title)
+    val jmTitle = jmProfile
+        ?.let { p -> p.nickname.ifBlank { p.username }.ifBlank { jmFallbackTitle } }
+        ?: jmFallbackTitle
+    val jmSubtitle = if (jmProfile == null) {
+        stringResource(R.string.account_jm_sub_logged_out)
+    } else {
+        stringResource(
+            R.string.account_jm_sub_logged_in,
+            jmProfile.level?.let { "Lv.$it" } ?: "—",
+            jmProfile.uid.ifBlank { "—" },
+        )
+    }
+    val pixivFallbackTitle = stringResource(R.string.account_pixiv_title)
+    val pixiv = pixivLogin
+    val pixivLogged = pixiv != null && (pixiv.loggedIn || pixiv.expired)
+    val pixivTitle = if (!pixivLogged) {
+        pixivFallbackTitle
+    } else {
+        pixiv!!.nickname.ifBlank { pixivFallbackTitle }
+    }
+    val pixivSubtitle = when {
+        !pixivLogged -> stringResource(R.string.account_pixiv_sub_logged_out)
+        pixiv!!.expired -> stringResource(R.string.account_pixiv_sub_expired)
+        else -> stringResource(
+            R.string.account_pixiv_sub_logged_in,
+            pixiv!!.userId.ifBlank { "—" },
+        )
+    }
+
+
+    // 用 LazyColumn 而不是「Column + verticalScroll」：可视区外的内容不参与组合与布局
+    LazyColumn(
+        modifier = modifier.fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        item { AccountGroupTitle(stringResource(R.string.account_source_group)) }
+        item {
+            SourceAccountCard(
+                title = jmTitle,
+                subtitle = jmSubtitle,
+                avatarUrl = jmProfile?.avatarUrl.orEmpty(),
+                source = "jm",
+                badgeLabel = stringResource(R.string.account_badge_jm),
+                onClick = onOpenJmAccount,
+            )
+        }
+        item {
+            SourceAccountCard(
+                title = pixivTitle,
+                subtitle = pixivSubtitle,
+                avatarUrl = "",
+                source = "pixiv",
+                badgeLabel = stringResource(R.string.source_name_pixiv),
+                onClick = onOpenPixivAccount,
+            )
+        }
+        item { PlannedSourceCard() }
+        item { AccountGroupTitle(stringResource(R.string.account_local_group)) }
+        item {
+            TagFavoritesSection(
+                expanded = state.tagsExpanded,
+                onToggleExpanded = { state.tagsExpanded = !state.tagsExpanded },
+                items = state.tagPreview,
+                error = state.tagPreviewError,
+                onOpenTagFavorites = onOpenTagFavorites,
+                onOpenJmTagSearch = onOpenJmTagSearch,
+                onOpenPixivTagSearch = onOpenPixivTagSearch,
+            )
+        }
+        item {
+            HistorySection(
+                expanded = state.historyExpanded,
+                onToggleExpanded = { state.historyExpanded = !state.historyExpanded },
+                items = state.historyPreview,
+                error = state.historyPreviewError,
+                onOpenHistory = onOpenHistory,
+                onOpenAlbum = openItem,
+            )
+        }
+        item {
+            ShelfPreviewSection(
+                titleRes = R.string.continue_reading_title,
+                expanded = state.continueExpanded,
+                onToggleExpanded = { state.continueExpanded = !state.continueExpanded },
+                items = state.continuePreview,
+                error = state.continuePreviewError,
+                loadingRes = R.string.continue_loading,
+                emptyRes = R.string.continue_empty,
+                errorTemplateRes = R.string.continue_load_failed,
+                onViewMore = onOpenContinueReading,
+                onOpenItem = onContinueItem,
+                onRemoveItem = { onRemoveContinue(it) },
+            )
+        }
+        item {
+            ShelfPreviewSection(
+                titleRes = R.string.later_title,
+                expanded = state.laterExpanded,
+                onToggleExpanded = { state.laterExpanded = !state.laterExpanded },
+                items = state.laterPreview,
+                error = state.laterPreviewError,
+                loadingRes = R.string.later_loading,
+                emptyRes = R.string.later_empty,
+                errorTemplateRes = R.string.later_load_failed,
+                onViewMore = onOpenLater,
+                onOpenItem = onLaterItem,
+                onRemoveItem = { onRemoveLater(it) },
+            )
+        }
+        // Task 4.9 画师订阅入口（主人裁决 2026-12-25：放账号中心本地数据区域）
+        item { SubscriptionsEntryRow(onClick = onOpenSubscriptions) }
+    }
+}
+
+/** 「画师订阅」入口行（头像图标 + 标题 + 说明 + 右侧箭头，整行可点）。 */
+@Composable
+private fun SubscriptionsEntryRow(onClick: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(MaterialTheme.colorScheme.surface)
+            .border(1.dp, Color(0xFFEEF1F5), RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Icon(
+            painter = painterResource(R.drawable.ic_person),
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.size(20.dp),
+        )
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = stringResource(R.string.subscriptions_title),
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            Text(
+                text = stringResource(R.string.subscriptions_entry_hint),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Icon(
+            painter = painterResource(R.drawable.ic_chevron_right),
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(18.dp),
+        )
+    }
+}
+
+/** 账号中心来源卡：头像 + 主标题 + 来源全称角标 + 摘要副行 + 右侧箭头（整卡可点）。 */
+@Composable
+private fun SourceAccountCard(
+    title: String,
+    subtitle: String,
+    avatarUrl: String,
+    source: String,
+    badgeLabel: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(MaterialTheme.colorScheme.surface)
+            .border(1.dp, Color(0xFFEEF1F5), RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+            .padding(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        SourceAvatar(avatarUrl)
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = title,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                Spacer(Modifier.width(4.dp))
+                SourceBadge(source = source, label = badgeLabel)
+            }
+            Text(
+                text = subtitle,
+                fontSize = 11.sp,
+                color = Color(0xFF8A94A6),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Icon(
+            painter = painterResource(R.drawable.ic_chevron_right),
+            contentDescription = null,
+            tint = Color(0xFFB6BFCC),
+            modifier = Modifier.size(18.dp),
+        )
+    }
+}
+
+/** 「规划中」占位来源卡：灰色虚线边框、不可点、无箭头。 */
+@Composable
+private fun PlannedSourceCard(modifier: Modifier = Modifier) {
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(Color(0xFFFAFBFC))
+            .drawBehind {
+                drawRoundRect(
+                    color = Color(0xFFEEF1F5),
+                    style = Stroke(
+                        width = 1.dp.toPx(),
+                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 6f)),
+                    ),
+                    cornerRadius = CornerRadius(12.dp.toPx()),
+                )
+            }
+            .padding(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(ACCOUNT_SOURCE_AVATAR)
+                .clip(CircleShape)
+                .background(Color(0xFFF1F3F6)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                painter = painterResource(R.drawable.ic_person),
+                contentDescription = null,
+                tint = Color(0xFF94A0B0),
+                modifier = Modifier.size(20.dp),
+            )
+        }
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = stringResource(R.string.account_plan_name),
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Color(0xFF94A0B0),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                Spacer(Modifier.width(4.dp))
+                NeutralBadge(text = stringResource(R.string.account_plan_badge))
+            }
+            Text(
+                text = stringResource(R.string.account_plan_sub),
+                fontSize = 11.sp,
+                color = Color(0xFF94A0B0),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+/** 来源卡头像（36dp 圆形；无头像 URL 时用灰底人形占位）。 */
+@Composable
+private fun SourceAvatar(url: String) {
+    if (url.isNotBlank()) {
+        CoverImage(
+            url = url,
+            modifier = Modifier
+                .size(ACCOUNT_SOURCE_AVATAR)
+                .clip(CircleShape),
+        )
+    } else {
+        Box(
+            modifier = Modifier
+                .size(ACCOUNT_SOURCE_AVATAR)
+                .clip(CircleShape)
+                .background(MaterialTheme.colorScheme.surfaceVariant),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                painter = painterResource(R.drawable.ic_person),
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(20.dp),
+            )
+        }
+    }
+}
+
+/** 账号中心分组标题（「来源账号」/「本地数据（跨来源统一）」）。 */
+@Composable
+private fun AccountGroupTitle(text: String) {
+    Text(
+        text = text,
+        fontSize = 12.sp,
+        fontWeight = FontWeight.SemiBold,
+        color = Color(0xFF8A94A6),
+        modifier = Modifier.padding(start = 4.dp, end = 4.dp, top = 6.dp),
+    )
+}
+
+/**
+ * 来源详情页（JM）：原账号页的 JM 内容（登录 / 账号状态 / 签到 / 切换与退出 / 收藏预览）。
  *
  * 与桌面版一致：
  * - 未登录或「切换账号」时是登录界面（提示语 + 账号 + 密码 + 登录按钮 + 已登录账号框）；
@@ -168,19 +730,15 @@ class AccountState {
  * - 头像与收藏封面都走 Kotlin 原生取图 + `LruCache`（桌面版是 Python 取字节）。
  */
 @Composable
-fun AccountScreen(
+fun JmAccountScreen(
     state: AccountState,
     onOpenAlbum: (String) -> Unit,
     onOpenFavorites: () -> Unit,
-    /** 「tag 收藏」折叠菜单的「查看更多」：进 tag 收藏完整页。 */
-    onOpenTagFavorites: () -> Unit,
-    /** 「浏览历史」折叠菜单的「查看更多」：进浏览历史完整页。 */
-    onOpenHistory: () -> Unit,
-    /** 账号页预览的 tag 只做一件事：按「全部」搜索跳走。 */
-    onOpenTagSearch: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val openItem: (AlbumItem) -> Unit = { item -> onOpenAlbum(item.id) }
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
     var checkinResult by remember { mutableStateOf<CheckinResult?>(null) }
     var checkinError by remember { mutableStateOf<String?>(null) }
 
@@ -220,38 +778,6 @@ fun AccountScreen(
                     state.preview = emptyList()
                     state.previewError = result.message
                 }
-            }
-        }
-    }
-
-    // tag 收藏预览（本地存储，与账号无关）：进账号页就拉一次，只展示前 8 个
-    LaunchedEffect(state.showLogin, state.previewSeq) {
-        if (state.showLogin) return@LaunchedEffect
-        when (val result = ApiBridge.tagPreview(8)) {
-            is ApiResult.Ok -> {
-                state.tagPreview = result.value
-                state.tagPreviewError = null
-            }
-
-            is ApiResult.Err -> {
-                state.tagPreview = emptyList()
-                state.tagPreviewError = result.message
-            }
-        }
-    }
-
-    // 浏览历史预览（本地存储，与账号无关）：进账号页就拉一次，只展示前 9 本
-    LaunchedEffect(state.showLogin, state.previewSeq) {
-        if (state.showLogin) return@LaunchedEffect
-        when (val result = ApiBridge.historyPreview(9)) {
-            is ApiResult.Ok -> {
-                state.historyPreview = result.value
-                state.historyPreviewError = null
-            }
-
-            is ApiResult.Err -> {
-                state.historyPreview = emptyList()
-                state.historyPreviewError = result.message
             }
         }
     }
@@ -393,7 +919,11 @@ fun AccountScreen(
         state.tagPreviewError = null
         state.historyPreview = null
         state.historyPreviewError = null
-        // 三个预览一起重取（收藏走网络，tag 收藏与历史走本地文件）
+        state.continuePreview = null
+        state.continuePreviewError = null
+        state.laterPreview = null
+        state.laterPreviewError = null
+        // 全部预览一起重取（收藏走网络，其余走本地文件）
         state.previewSeq += 1
         scope.launch {
             when (val result = ApiBridge.accountRefreshProfile()) {
@@ -439,27 +969,7 @@ fun AccountScreen(
                         items = state.preview,
                         error = state.previewError,
                         onOpenFavorites = onOpenFavorites,
-                        onOpenAlbum = onOpenAlbum,
-                    )
-                }
-                item {
-                    TagFavoritesSection(
-                        expanded = state.tagsExpanded,
-                        onToggleExpanded = { state.tagsExpanded = !state.tagsExpanded },
-                        items = state.tagPreview,
-                        error = state.tagPreviewError,
-                        onOpenTagFavorites = onOpenTagFavorites,
-                        onOpenTagSearch = onOpenTagSearch,
-                    )
-                }
-                item {
-                    HistorySection(
-                        expanded = state.historyExpanded,
-                        onToggleExpanded = { state.historyExpanded = !state.historyExpanded },
-                        items = state.historyPreview,
-                        error = state.historyPreviewError,
-                        onOpenHistory = onOpenHistory,
-                        onOpenAlbum = onOpenAlbum,
+                        onOpenAlbum = openItem,
                     )
                 }
                 item {
@@ -839,7 +1349,7 @@ private fun FavoritesSection(
     items: List<AlbumItem>?,
     error: String?,
     onOpenFavorites: () -> Unit,
-    onOpenAlbum: (String) -> Unit,
+    onOpenAlbum: (AlbumItem) -> Unit,
 ) {
     Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         CollapsibleHeader(
@@ -877,7 +1387,7 @@ private fun FavoritesSection(
 
 /** 非惰性网格：每行 3 本（账号页在一个可滚动容器里，不能嵌 LazyVerticalGrid）。 */
 @Composable
-private fun AlbumGridRows(items: List<AlbumItem>, onOpen: (String) -> Unit) {
+private fun AlbumGridRows(items: List<AlbumItem>, onOpen: (AlbumItem) -> Unit) {
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         items.chunked(3).forEach { rowItems ->
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -885,7 +1395,7 @@ private fun AlbumGridRows(items: List<AlbumItem>, onOpen: (String) -> Unit) {
                     // 直接把 weight 交给卡片，省掉一层 Box（嵌套越浅，重组与测量的开销越小）
                     AlbumCard(
                         item = item,
-                        onClick = { onOpen(item.id) },
+                        onClick = { onOpen(item) },
                         modifier = Modifier.weight(1f),
                     )
                 }
@@ -899,19 +1409,22 @@ private fun AlbumGridRows(items: List<AlbumItem>, onOpen: (String) -> Unit) {
 /**
  * tag 收藏折叠菜单（本地存储）。
  *
- * 账号页只展示前 8 个 tag：**自适应长度、高度固定的圆角方框**，且只能点击跳「全部」搜索，
- * 不能移动收藏夹 / 删除；要完整管理走「查看更多」（含翻页与收藏夹的完整页）。
+ * 账号页只展示前 8 个 tag：**自适应长度、高度固定的圆角方框**（不加来源角标），
+ * 点击弹「在禁漫搜索 / 在 Pixiv 搜索」双选窗（Task 2.18 裁决），不能移动收藏夹 / 删除；
+ * 要完整管理走「查看更多」（含翻页、来源筛选与收藏夹的完整页）。
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun TagFavoritesSection(
+internal fun TagFavoritesSection(
     expanded: Boolean,
     onToggleExpanded: () -> Unit,
     items: List<TagItem>?,
     error: String?,
     onOpenTagFavorites: () -> Unit,
-    onOpenTagSearch: (String) -> Unit,
+    onOpenJmTagSearch: (String) -> Unit,
+    onOpenPixivTagSearch: (String) -> Unit,
 ) {
+    var choiceTag by remember { mutableStateOf<String?>(null) }
     Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         CollapsibleHeader(
             titleRes = R.string.tag_favorite_title,
@@ -944,11 +1457,25 @@ private fun TagFavoritesSection(
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     items.forEach { item ->
-                        TagPreviewChip(text = item.name, onClick = { onOpenTagSearch(item.name) })
+                        TagPreviewChip(text = item.name, onClick = { choiceTag = item.name })
                     }
                 }
             }
         }
+    }
+    choiceTag?.let { tag ->
+        TagSearchChoiceDialog(
+            tagName = tag,
+            onDismiss = { choiceTag = null },
+            onSearchJm = {
+                choiceTag = null
+                onOpenJmTagSearch(tag)
+            },
+            onSearchPixiv = {
+                choiceTag = null
+                onOpenPixivTagSearch(tag)
+            },
+        )
     }
 }
 
@@ -960,7 +1487,7 @@ private fun HistorySection(
     items: List<AlbumItem>?,
     error: String?,
     onOpenHistory: () -> Unit,
-    onOpenAlbum: (String) -> Unit,
+    onOpenAlbum: (AlbumItem) -> Unit,
 ) {
     Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         CollapsibleHeader(
@@ -990,6 +1517,61 @@ private fun HistorySection(
                 )
 
                 else -> AlbumGridRows(items = items, onOpen = onOpenAlbum)
+            }
+        }
+    }
+}
+
+/**
+ * 继续阅读 / 待读折叠菜单（Task 2.17 主人裁决①⑧）：
+ * 默认收起，展开显示前 4 条（2×2 两列图像优先卡）+「查看更多」进完整页；每条可移除。
+ */
+@Composable
+internal fun ShelfPreviewSection(
+    titleRes: Int,
+    expanded: Boolean,
+    onToggleExpanded: () -> Unit,
+    items: List<ShelfItem>?,
+    error: String?,
+    loadingRes: Int,
+    emptyRes: Int,
+    errorTemplateRes: Int,
+    onViewMore: () -> Unit,
+    onOpenItem: (ShelfItem) -> Unit,
+    onRemoveItem: (ShelfItem) -> Unit,
+) {
+    Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        CollapsibleHeader(
+            titleRes = titleRes,
+            expanded = expanded,
+            onToggleExpanded = onToggleExpanded,
+            onViewMore = onViewMore,
+        )
+        if (expanded) {
+            when {
+                error != null -> Text(
+                    text = stringResource(errorTemplateRes, error),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+
+                items == null -> Text(
+                    text = stringResource(loadingRes),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+
+                items.isEmpty() -> Text(
+                    text = stringResource(emptyRes),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+
+                else -> ShelfGridRows(
+                    items = items,
+                    onOpen = onOpenItem,
+                    onRemove = onRemoveItem,
+                )
             }
         }
     }

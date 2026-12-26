@@ -112,6 +112,8 @@ class Reader:
         self.album_id = self._resolve_album_id()
         # 来源：非禁漫书签 key 需要按来源加前缀（旧产物缺省禁漫）
         self.source = self._resolve_source()
+        # 是否 R18（Pixiv 安全模式用）：PDF 取元数据、图片文件夹取 album.json，缺省 False
+        self.r18 = self._resolve_r18()
         # PDF 每页没有名字，右下角显示「当前页/总页数」；图片文件夹显示文件名
         self.numbered_pages = self.kind == "pdf"
         self._files = []
@@ -181,6 +183,19 @@ class Reader:
             return album_info.read_image_folder_source(folder)
         except Exception:
             return "jm"
+
+    def _resolve_r18(self):
+        """是否 R18：PDF 取元数据里的 r18，图片文件夹取 album.json 的 r18，缺省 False。"""
+        try:
+            from core import album_info
+            if self.kind == "pdf":
+                from core import pdf_metadata
+                meta = pdf_metadata.read_metadata(self.path) or {}
+                return bool(meta.get("r18"))
+            meta = album_info.read_bundle_meta(self.path) or {}
+            return bool(meta.get("r18"))
+        except Exception:
+            return False
 
     def chapters(self):
         """章节列表（标题 + 起始页号 + 页数 + 序号）；单章 / 读不到时返回空列表。

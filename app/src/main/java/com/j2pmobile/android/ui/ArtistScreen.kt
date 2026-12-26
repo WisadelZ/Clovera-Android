@@ -19,9 +19,11 @@ package com.j2pmobile.android.ui
 import androidx.activity.compose.BackHandler
 import androidx.annotation.StringRes
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -61,6 +63,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -80,14 +83,18 @@ import androidx.compose.ui.unit.dp
 import com.j2pmobile.android.AlbumItem
 import com.j2pmobile.android.ApiBridge
 import com.j2pmobile.android.ApiResult
+import com.j2pmobile.android.LocalWorkStatesData
 import com.j2pmobile.android.PixivArtistTag
 import com.j2pmobile.android.R
 import com.j2pmobile.android.UserProfile
 import com.j2pmobile.android.ui.components.CoverImage
+import com.j2pmobile.android.ui.components.HideDownloadedChip
 import com.j2pmobile.android.ui.components.ImageFirstWorkCard
 import com.j2pmobile.android.ui.components.SkeletonBox
+import com.j2pmobile.android.ui.components.TagCollectDialog
 import com.j2pmobile.android.ui.components.WorkCardSkeleton
 import com.j2pmobile.android.ui.components.formatCount
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 
 /** 头部色块高度（与官方移动网页版 72 一致：头像 84 圆形居中，上移 42 叠在色块下沿）。 */
@@ -246,6 +253,12 @@ fun ArtistScreen(
     autoLoad: Boolean = true,
     /** 预览用：首帧直接展开「查看个人资料」弹窗。 */
     initialProfileOpen: Boolean = false,
+    workStates: LocalWorkStatesData = LocalWorkStatesData(),
+    hideDownloaded: Boolean = false,
+    onToggleHideDownloaded: (() -> Unit)? = null,
+    onPixivError: PixivErrorReporter? = null,
+    /** Task 3.9：点击「N 已关注」进入该画师的关注列表（主人裁决 2026-12-25 接通）。 */
+    onOpenFollowing: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -255,13 +268,15 @@ fun ArtistScreen(
 
     if (autoLoad) {
         LaunchedEffect(state.uid, state.openSeq) {
-            if (state.uid.isNotBlank() && state.ensureBaseLoaded()) loadArtistBase(state)
+            if (state.uid.isNotBlank() && state.ensureBaseLoaded()) {
+                loadArtistBase(state, scope, onPixivError)
+            }
         }
 
         LaunchedEffect(state.uid, state.openSeq, viewKey, feed.tag) {
             if (state.uid.isBlank()) return@LaunchedEffect
             if (feed.loadedKey != expectedKey) {
-                loadArtistFeed(state, feed, allWorks, append = false)
+                loadArtistFeed(state, feed, allWorks, append = false, scope = scope, onPixivError = onPixivError)
             }
         }
 
@@ -276,6 +291,52 @@ fun ArtistScreen(
     var statusRes by remember(state.uid) { mutableStateOf(R.string.status_ready) }
     var statusArg by remember(state.uid) { mutableStateOf<String?>(null) }
     var statusKind by remember(state.uid) { mutableStateOf(StatusKind.IDLE) }
+    // Task 2.18：标签云长按收藏（点击仍原地筛选）
+    var collectTag by remember(state.uid) { mutableStateOf<String?>(null) }
+    // Task 4.9：画师订阅开关（本地订阅，与 Pixiv 官方「关注」独立；未登录也可用）
+    var subscribed by remember(state.uid) { mutableStateOf(false) }
+    var subscribeBusy by remember(state.uid) { mutableStateOf(false) }
+
+    LaunchedEffect(state.uid) {
+        if (!autoLoad || state.uid.isBlank()) return@LaunchedEffect
+        when (val result = ApiBridge.subscriptionsList()) {
+            is ApiResult.Ok -> subscribed = result.value.any {
+                it.uid == state.uid && it.source == "pixiv"
+            }
+            is ApiResult.Err -> Unit
+        }
+    }
+
+    fun toggleSubscribe() {
+        if (subscribeBusy || state.uid.isBlank()) return
+        val profile = state.profile
+        scope.launch {
+            subscribeBusy = true
+            val result: ApiResult<*> = if (subscribed) {
+                ApiBridge.subscriptionsUnsubscribe(state.uid, "pixiv")
+            } else {
+                ApiBridge.subscriptionsSubscribe(
+                    state.uid,
+                    profile?.name.orEmpty(),
+                    profile?.imageBig.orEmpty().ifBlank { profile?.avatarUrl.orEmpty() },
+                )
+            }
+            when (result) {
+                is ApiResult.Ok -> {
+                    subscribed = !subscribed
+                    statusRes = if (subscribed) R.string.artist_subscribed else R.string.status_ready
+                    statusArg = null
+                    statusKind = if (subscribed) StatusKind.OK else StatusKind.IDLE
+                }
+                is ApiResult.Err -> {
+                    statusRes = R.string.artist_subscribe_failed
+                    statusArg = null
+                    statusKind = StatusKind.ERR
+                }
+            }
+            subscribeBusy = false
+        }
+    }
 
     fun showLoginRequired() {
         statusRes = R.string.artist_login_required
@@ -297,12 +358,38 @@ fun ArtistScreen(
     }
 
     fun retryFeed() {
-        scope.launch { loadArtistFeed(state, feed, allWorks, append = false) }
+        scope.launch {
+            loadArtistFeed(state, feed, allWorks, append = false, scope = scope, onPixivError = onPixivError)
+        }
     }
 
     fun loadMore() {
         if (feed.loadingMore || !feed.hasMore) return
-        scope.launch { loadArtistFeed(state, feed, allWorks, append = true) }
+        scope.launch {
+            loadArtistFeed(state, feed, allWorks, append = true, scope = scope, onPixivError = onPixivError)
+        }
+    }
+
+    // 「隐藏已下载」/「Pixiv SFW」：过滤已加载条目；可见不足 6 条且还有更多时自动补页（最多连补 3 页）
+    val sfwOn = LocalSfw.current.enabled
+    val filterActive = hideDownloaded || sfwOn
+    val visibleItems = workStates.filterVisible(feed.items, hideDownloaded, sfwOn)
+    var autoFillCount by remember(state.uid, viewKey, feed.tag, hideDownloaded, sfwOn) {
+        mutableIntStateOf(0)
+    }
+    if (autoLoad) {
+        LaunchedEffect(
+            hideDownloaded, sfwOn, state.uid, viewKey, feed.tag, feed.items,
+            feed.hasMore, feed.loading, feed.loadingMore, feed.loadMoreError,
+        ) {
+            if (!filterActive) return@LaunchedEffect
+            if (feed.loading || feed.loadingMore || !feed.hasMore) return@LaunchedEffect
+            if (feed.loadMoreError != null) return@LaunchedEffect
+            if (visibleItems.size < 6 && autoFillCount < 3) {
+                autoFillCount++
+                loadMore()
+            }
+        }
     }
 
     BackHandler(enabled = showProfile) { showProfile = false }
@@ -319,15 +406,22 @@ fun ArtistScreen(
                 ArtistHeaderBlock(
                     state = state,
                     allWorks = allWorks,
-                    onRetryProfile = { scope.launch { loadArtistBase(state) } },
+                    onRetryProfile = { scope.launch { loadArtistBase(state, scope, onPixivError) } },
                     onSelectTab = { state.tab = it },
                     onSelectTag = ::selectTag,
                     onFollowClick = ::showLoginRequired,
+                    subscribed = subscribed,
+                    subscribeBusy = subscribeBusy,
+                    onSubscribeClick = ::toggleSubscribe,
                     onOpenProfile = { showProfile = true },
                     onOpenLink = { url -> openPixivUrl(context, url) },
+                    onOpenFollowing = onOpenFollowing,
                     statusRes = statusRes,
                     statusArg = statusArg,
                     statusKind = statusKind,
+                    hideDownloaded = hideDownloaded,
+                    onToggleHideDownloaded = onToggleHideDownloaded,
+                    onCollectTag = { collectTag = it },
                 )
             }
 
@@ -344,7 +438,7 @@ fun ArtistScreen(
                     }
                 }
 
-                feed.items.isEmpty() -> {
+                visibleItems.isEmpty() -> {
                     item(key = "feed_empty", span = { GridItemSpan(maxLineSpan) }) {
                         ArtistEmpty()
                     }
@@ -352,13 +446,14 @@ fun ArtistScreen(
 
                 else -> {
                     itemsIndexed(
-                        items = feed.items,
+                        items = visibleItems,
                         key = { _, item -> "${item.source}|${item.id}" },
                     ) { index, item ->
                         ImageFirstWorkCard(
                             item = item,
                             onClick = { onOpenAlbum(item.id) },
                             modifier = Modifier.artistCardSidePadding(index),
+                            status = workStates.badgeFor(item),
                         )
                     }
                 }
@@ -412,6 +507,9 @@ fun ArtistScreen(
             }
         }
     }
+    collectTag?.let { tag ->
+        TagCollectDialog(tagName = tag, source = "pixiv", onDismiss = { collectTag = null })
+    }
 }
 
 /** 网格两列的外侧留白：卡片列之间保持 10dp，屏幕左右各 12dp（与榜单/搜索结果网格一致）。 */
@@ -420,7 +518,11 @@ private fun Modifier.artistCardSidePadding(index: Int): Modifier = this.padding(
     end = if (index % 2 == 1) 12.dp else 0.dp,
 )
 
-private suspend fun loadArtistBase(state: ArtistState) {
+private suspend fun loadArtistBase(
+    state: ArtistState,
+    scope: CoroutineScope,
+    onPixivError: PixivErrorReporter?,
+) {
     val seq = state.openSeq
     val uid = state.uid
     if (uid.isBlank()) return
@@ -429,7 +531,12 @@ private suspend fun loadArtistBase(state: ArtistState) {
     state.profileError = null
     when (val result = ApiBridge.pixivArtistInfo(uid)) {
         is ApiResult.Ok -> state.profile = result.value
-        is ApiResult.Err -> state.profileError = result.message
+        is ApiResult.Err -> {
+            state.profileError = result.message
+            onPixivError?.invoke(result) {
+                scope.launch { loadArtistBase(state, scope, onPixivError) }
+            }
+        }
     }
     state.profileLoading = false
     if (seq != state.openSeq) return
@@ -437,7 +544,12 @@ private suspend fun loadArtistBase(state: ArtistState) {
     state.tagsError = null
     when (val result = ApiBridge.pixivArtistTags(uid)) {
         is ApiResult.Ok -> state.tags = result.value
-        is ApiResult.Err -> state.tagsError = result.message
+        is ApiResult.Err -> {
+            state.tagsError = result.message
+            onPixivError?.invoke(result) {
+                scope.launch { loadArtistBase(state, scope, onPixivError) }
+            }
+        }
     }
     if (seq != state.openSeq) return
 
@@ -450,6 +562,9 @@ private suspend fun loadArtistBase(state: ArtistState) {
             // 拿不到作品分类时保守显示：保留插画 tab、隐藏漫画 tab
             state.hasIllust = true
             state.hasManga = false
+            onPixivError?.invoke(result) {
+                scope.launch { loadArtistBase(state, scope, onPixivError) }
+            }
         }
     }
     state.markBaseLoaded()
@@ -460,6 +575,8 @@ private suspend fun loadArtistFeed(
     feed: ArtistFeedState,
     allWorks: Boolean,
     append: Boolean,
+    scope: CoroutineScope,
+    onPixivError: PixivErrorReporter?,
 ) {
     val seq = state.openSeq
     val uid = state.uid
@@ -509,6 +626,9 @@ private suspend fun loadArtistFeed(
                 feed.error = result.message
                 feed.loadedKey = expectedKey
             }
+            onPixivError?.invoke(result) {
+                scope.launch { loadArtistFeed(state, feed, allWorks, append, scope, onPixivError) }
+            }
         }
     }
     if (append) feed.loadingMore = false else feed.loading = false
@@ -525,9 +645,16 @@ private fun ArtistHeaderBlock(
     onFollowClick: () -> Unit,
     onOpenProfile: () -> Unit,
     onOpenLink: (String) -> Unit,
+    subscribed: Boolean = false,
+    subscribeBusy: Boolean = false,
+    onSubscribeClick: () -> Unit = {},
     statusRes: Int,
     statusArg: String?,
     statusKind: StatusKind,
+    hideDownloaded: Boolean = false,
+    onToggleHideDownloaded: (() -> Unit)? = null,
+    onCollectTag: (String) -> Unit = {},
+    onOpenFollowing: () -> Unit = {},
 ) {
     Column(modifier = Modifier.fillMaxWidth()) {
         ArtistHeader(
@@ -539,6 +666,10 @@ private fun ArtistHeaderBlock(
             statusRes = statusRes,
             statusArg = statusArg,
             statusKind = statusKind,
+            onOpenFollowing = onOpenFollowing,
+            subscribed = subscribed,
+            subscribeBusy = subscribeBusy,
+            onSubscribeClick = onSubscribeClick,
         )
         if (!allWorks) {
             ArtistTabs(state = state, onSelectTab = onSelectTab)
@@ -550,11 +681,20 @@ private fun ArtistHeaderBlock(
                     tags = state.tags,
                     selectedTag = feed.tag,
                     onSelectTag = onSelectTag,
+                    onCollectTag = onCollectTag,
                 )
             }
-            ArtistCountRow(total = feed.total)
+            ArtistCountRow(
+                total = feed.total,
+                hideDownloaded = hideDownloaded,
+                onToggleHideDownloaded = onToggleHideDownloaded,
+            )
         } else {
-            ArtistSectionHeader(total = state.homeFeed.total)
+            ArtistSectionHeader(
+                total = state.homeFeed.total,
+                hideDownloaded = hideDownloaded,
+                onToggleHideDownloaded = onToggleHideDownloaded,
+            )
         }
     }
 }
@@ -569,6 +709,10 @@ private fun ArtistHeader(
     statusRes: Int,
     statusArg: String?,
     statusKind: StatusKind,
+    onOpenFollowing: () -> Unit = {},
+    subscribed: Boolean = false,
+    subscribeBusy: Boolean = false,
+    onSubscribeClick: () -> Unit = {},
 ) {
     val profile = state.profile
     val profileError = state.profileError
@@ -614,6 +758,10 @@ private fun ArtistHeader(
                         statusRes = statusRes,
                         statusArg = statusArg,
                         statusKind = statusKind,
+                        onOpenFollowing = onOpenFollowing,
+                        subscribed = subscribed,
+                        subscribeBusy = subscribeBusy,
+                        onSubscribeClick = onSubscribeClick,
                     )
 
                     profileError != null -> Column(
@@ -658,6 +806,10 @@ private fun ArtistHeaderBody(
     statusRes: Int,
     statusArg: String?,
     statusKind: StatusKind,
+    onOpenFollowing: () -> Unit = {},
+    subscribed: Boolean = false,
+    subscribeBusy: Boolean = false,
+    onSubscribeClick: () -> Unit = {},
 ) {
     if (profile.premium) {
         Surface(shape = RoundedCornerShape(50), color = Color(0xB3000000)) {
@@ -682,24 +834,50 @@ private fun ArtistHeaderBody(
         modifier = Modifier.padding(horizontal = 24.dp),
     )
     Spacer(Modifier.height(10.dp))
-    Button(
-        onClick = onFollowClick,
-        modifier = Modifier.width(ARTIST_FOLLOW_WIDTH).height(ARTIST_FOLLOW_HEIGHT),
-        shape = RoundedCornerShape(50),
-        contentPadding = PaddingValues(horizontal = 16.dp),
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(
-            text = stringResource(R.string.artist_follow),
-            style = MaterialTheme.typography.titleSmall,
-            fontWeight = FontWeight.SemiBold,
-        )
+        Button(
+            onClick = onFollowClick,
+            modifier = Modifier.width(ARTIST_FOLLOW_WIDTH).height(ARTIST_FOLLOW_HEIGHT),
+            shape = RoundedCornerShape(50),
+            contentPadding = PaddingValues(horizontal = 16.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.artist_follow),
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+            )
+        }
+        // Task 4.9：订阅开关（本地订阅，与官方关注独立；未登录也可订阅）
+        OutlinedButton(
+            onClick = onSubscribeClick,
+            enabled = !subscribeBusy,
+            modifier = Modifier.height(ARTIST_FOLLOW_HEIGHT),
+            shape = RoundedCornerShape(50),
+            contentPadding = PaddingValues(horizontal = 14.dp),
+        ) {
+            Text(
+                text = stringResource(
+                    if (subscribed) R.string.artist_subscribed else R.string.artist_subscribe
+                ),
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+            )
+        }
     }
     Spacer(Modifier.height(6.dp))
-    // 「N 已关注」：官方链接到关注列表，列表页未做前先展示不可点（主人裁决⑨）
+    // 「N 已关注」：官方链接到画师关注列表（Task 3.9 已接通入口，主人裁决 2026-12-25）
     Text(
         text = stringResource(R.string.artist_following, formatCount(profile.following)),
         style = MaterialTheme.typography.labelMedium,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        color = MaterialTheme.colorScheme.primary,
+        modifier = Modifier
+            .clip(RoundedCornerShape(50))
+            .clickable(onClick = onOpenFollowing)
+            .padding(horizontal = 10.dp, vertical = 4.dp),
     )
     if (statusKind != StatusKind.IDLE) {
         StatusLine(
@@ -840,11 +1018,13 @@ private fun ArtistTabs(state: ArtistState, onSelectTab: (ArtistTab) -> Unit) {
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ArtistTagRow(
     tags: List<PixivArtistTag>,
     selectedTag: String,
     onSelectTag: (String) -> Unit,
+    onCollectTag: (String) -> Unit = {},
 ) {
     Row(
         modifier = Modifier
@@ -869,7 +1049,11 @@ private fun ArtistTagRow(
                         }
                     )
                     // 主人裁决⑩：原地筛选，再点一次已选中的 chip 取消回到全部
-                    .clickable { onSelectTag(if (selected) "" else tag.tag) }
+                    // Task 2.18：长按收藏该标签（来源 pixiv）
+                    .combinedClickable(
+                        onClick = { onSelectTag(if (selected) "" else tag.tag) },
+                        onLongClick = { onCollectTag(tag.tag) },
+                    )
                     .padding(horizontal = 10.dp, vertical = 6.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
@@ -894,7 +1078,12 @@ private fun ArtistTagRow(
 }
 
 @Composable
-private fun ArtistCountRow(total: Int, modifier: Modifier = Modifier) {
+private fun ArtistCountRow(
+    total: Int,
+    modifier: Modifier = Modifier,
+    hideDownloaded: Boolean = false,
+    onToggleHideDownloaded: (() -> Unit)? = null,
+) {
     Row(
         modifier = modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -908,11 +1097,19 @@ private fun ArtistCountRow(total: Int, modifier: Modifier = Modifier) {
                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
             )
         }
+        if (onToggleHideDownloaded != null) {
+            Spacer(Modifier.weight(1f))
+            HideDownloadedChip(checked = hideDownloaded, onToggle = onToggleHideDownloaded)
+        }
     }
 }
 
 @Composable
-private fun ArtistSectionHeader(total: Int) {
+private fun ArtistSectionHeader(
+    total: Int,
+    hideDownloaded: Boolean = false,
+    onToggleHideDownloaded: (() -> Unit)? = null,
+) {
     Row(
         modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -932,6 +1129,10 @@ private fun ArtistSectionHeader(total: Int) {
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(horizontal = 7.dp, vertical = 1.dp),
             )
+        }
+        if (onToggleHideDownloaded != null) {
+            Spacer(Modifier.weight(1f))
+            HideDownloadedChip(checked = hideDownloaded, onToggle = onToggleHideDownloaded)
         }
     }
 }

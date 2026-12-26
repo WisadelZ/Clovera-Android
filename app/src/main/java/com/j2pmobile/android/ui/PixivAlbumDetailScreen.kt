@@ -27,6 +27,7 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -62,6 +63,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -81,6 +83,9 @@ import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -89,21 +94,32 @@ import androidx.compose.ui.unit.dp
 import com.j2pmobile.android.AlbumDetail
 import com.j2pmobile.android.AlbumItem
 import com.j2pmobile.android.ApiBridge
+import com.j2pmobile.android.LocalWorkStatesData
 import com.j2pmobile.android.ApiResult
 import com.j2pmobile.android.DownloadJob
 import com.j2pmobile.android.DownloadMode
+import com.j2pmobile.android.IllustType
 import com.j2pmobile.android.LogBridge
 import com.j2pmobile.android.MediaKind
 import com.j2pmobile.android.PreviewPageMeta
 import com.j2pmobile.android.R
 import com.j2pmobile.android.TagRef
+import com.j2pmobile.android.UgoiraMetaData
 import com.j2pmobile.android.ui.components.CoverImage
+import com.j2pmobile.android.ui.components.TagCollectDialog
 import com.j2pmobile.android.ui.components.HorizontalWorkCard
 import com.j2pmobile.android.ui.components.SkeletonBox
+import com.j2pmobile.android.ui.components.UgoiraPlayBadge
+import com.j2pmobile.android.ui.components.WorkStatusBadge
 import com.j2pmobile.android.ui.components.WorkCardSkeleton
 import com.j2pmobile.android.ui.components.formatCount
+import com.j2pmobile.android.ui.components.isUgoiraWork
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /** 详情页贴边预览的解码目标像素宽（沿用「够用就好」的降采样策略，5 页不至于撑爆内存）。 */
@@ -118,6 +134,16 @@ private const val PIXIV_DRAWER_HEIGHT_FRACTION = 0.68f
 
 private val PIXIV_ZOOM_SCRIM = Color(0xCC000000)
 private val PIXIV_SHEET_SCRIM = Color(0x99000000)
+
+/** 动图播放：后 2 帧预解码窗口（加上当前帧共 3 帧位图）。 */
+private const val PIXIV_UGOIRA_PREDECODE_AHEAD = 2
+
+/** 动图帧延迟下限（毫秒）：延迟为 0 时也至少保证一帧的调度间隔。 */
+private const val PIXIV_UGOIRA_MIN_DELAY_MS = 16L
+
+/** 动图播放按钮/暂停按钮共用的半透明圆底（官方 `rgba(0,0,0,0.32)`）。 */
+private val PIXIV_UGOIRA_BADGE_BG = Color(0x52000000)
+private val PIXIV_UGOIRA_ICON_TINT = Color(0xFFF5F5F5)
 
 /**
  * Pixiv 插画 / 漫画详情页：有状态外壳。
@@ -136,9 +162,17 @@ fun PixivAlbumScreen(
     onOpenRelatedAlbum: (String) -> Unit,
     /** 点作者头像/作者名/「查看个人简介」：进入画师主页（uid）。 */
     onOpenArtist: (String) -> Unit,
+    /** 「查看系列」（Task 5.3）：进入系列页（系列 ID）。 */
+    onOpenSeries: (String) -> Unit = {},
     modifier: Modifier = Modifier,
+    workStates: LocalWorkStatesData = LocalWorkStatesData(),
+    hideDownloaded: Boolean = false,
+    onSfwBlockedCancel: () -> Unit = {},
+    /** 统一错误回退弹窗上报（Task 3.4）：Pixiv 详情页在线加载错误上报。 */
+    onPixivError: PixivErrorReporter? = null,
 ) {
     val scope = rememberCoroutineScope()
+    val sfw = LocalSfw.current
     val cacheKey = "pixiv|$albumId"
 
     val cachedDetail = remember(cacheKey) { cache.detail(cacheKey) }
@@ -166,11 +200,54 @@ fun PixivAlbumScreen(
     var statusRes by remember(cacheKey) { mutableStateOf(R.string.status_ready) }
     var statusArg by remember(cacheKey) { mutableStateOf<String?>(null) }
     var statusKind by remember(cacheKey) { mutableStateOf(StatusKind.IDLE) }
+    // 待读状态（Task 2.17：详情的「待读 ↔ 已待读」双态按钮）
+    var inLater by remember(cacheKey) { mutableStateOf(false) }
+    // Task 2.18：详情页标签长按收藏（弹收藏夹选择弹窗，点击仍跳标签搜索）
+    var collectTag by remember(cacheKey) { mutableStateOf<String?>(null) }
 
     fun setStatus(res: Int, kind: StatusKind, arg: String? = null) {
         statusRes = res
         statusArg = arg
         statusKind = kind
+    }
+
+    /** 加入 / 移出待读（按 pid 切换；成功切换按钮态，失败在状态行提示）。 */
+    fun toggleLater() {
+        scope.launch {
+            if (inLater) {
+                when (val result = ApiBridge.laterRemove(albumId, "pixiv")) {
+                    is ApiResult.Ok -> inLater = false
+                    is ApiResult.Err -> setStatus(
+                        R.string.status_error_hint, StatusKind.ERR, result.message
+                    )
+                }
+            } else {
+                val info = detail
+                when (
+                    val result = ApiBridge.laterAdd(
+                        albumId = albumId,
+                        name = info?.title.orEmpty(),
+                        author = info?.author.orEmpty(),
+                        coverUrl = info?.coverUrl.orEmpty(),
+                        kind = info?.kind.orEmpty(),
+                        source = "pixiv",
+                        r18 = info?.isR18 == true,
+                    )
+                ) {
+                    is ApiResult.Ok -> inLater = true
+                    is ApiResult.Err -> setStatus(
+                        R.string.status_error_hint, StatusKind.ERR, result.message
+                    )
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(cacheKey) {
+        when (val result = ApiBridge.laterKeys()) {
+            is ApiResult.Ok -> inLater = result.value.contains("pixiv|$albumId")
+            is ApiResult.Err -> Unit
+        }
     }
 
     suspend fun loadPreviewFromNetwork() {
@@ -199,6 +276,9 @@ fun PixivAlbumScreen(
 
                         is ApiResult.Err -> {
                             failure = page.message
+                            onPixivError?.invoke(page) {
+                                scope.launch { loadPreviewFromNetwork() }
+                            }
                             break
                         }
                     }
@@ -219,7 +299,12 @@ fun PixivAlbumScreen(
                 }
             }
 
-            is ApiResult.Err -> previewError = result.message
+            is ApiResult.Err -> {
+                previewError = result.message
+                onPixivError?.invoke(result) {
+                    scope.launch { loadPreviewFromNetwork() }
+                }
+            }
         }
         previewLoading = false
     }
@@ -232,10 +317,17 @@ fun PixivAlbumScreen(
                 is ApiResult.Ok -> {
                     detail = result.value
                     cache.putDetail(cacheKey, result.value)
-                    ApiBridge.historyAdd(albumId, result.value.title, result.value.author, "pixiv")
+                    ApiBridge.historyAdd(
+                        albumId, result.value.title, result.value.author, "pixiv",
+                        result.value.coverUrl, result.value.kind,
+                        r18 = result.value.isR18,
+                    )
                 }
 
-                is ApiResult.Err -> loadError = result.message
+                is ApiResult.Err -> {
+                    loadError = result.message
+                    onPixivError?.invoke(result) { retryDetail() }
+                }
             }
             loading = false
         }
@@ -247,13 +339,16 @@ fun PixivAlbumScreen(
             when (val result = ApiBridge.pixivRecommend("illust", albumId, limit = 10)) {
                 is ApiResult.Ok -> {
                     val items = result.value.items
-                        .filter { it.id != albumId }
+                        .filter { it.id != albumId && !(sfw.enabled && it.source == "pixiv" && it.r18) }
                         .distinctBy { it.id }
                         .take(10)
                     related = PixivHomeLoad(data = items)
                 }
 
-                is ApiResult.Err -> related = PixivHomeLoad(error = result.message)
+                is ApiResult.Err -> {
+                    related = PixivHomeLoad(error = result.message)
+                    onPixivError?.invoke(result) { loadRelated() }
+                }
             }
         }
     }
@@ -273,53 +368,71 @@ fun PixivAlbumScreen(
             ) {
                 is ApiResult.Ok -> {
                     val items = result.value.items
-                        .filter { it.id != albumId }
+                        .filter { it.id != albumId && !(sfw.enabled && it.source == "pixiv" && it.r18) }
                         .distinctBy { it.id }
                         .take(4)
                     authorWorks = PixivHomeLoad(data = items)
                 }
 
-                is ApiResult.Err -> authorWorks = PixivHomeLoad(error = result.message)
+                is ApiResult.Err -> {
+                    authorWorks = PixivHomeLoad(error = result.message)
+                    onPixivError?.invoke(result) { loadAuthorWorks(uid, kind) }
+                }
             }
         }
     }
 
     fun downloadNow() {
         val mode = if (mergeMode()) DownloadMode.MERGE else DownloadMode.SEPARATE
-        scope.launch {
-            saveDownloadConf()
-            when (
-                val result = ApiBridge.queueEnqueue(
-                    listOf(DownloadJob(albumId, mode, emptyList(), "pixiv"))
-                )
-            ) {
-                is ApiResult.Ok -> {
-                    if (result.value.added.isNotEmpty()) {
-                        setStatus(
-                            R.string.status_task_enqueued, StatusKind.OK,
-                            result.value.added.size.toString(),
-                        )
-                    } else {
-                        setStatus(
-                            R.string.status_task_duplicated, StatusKind.ERR,
-                            result.value.duplicated.distinct().joinToString(", "),
-                        )
+        val proceed = {
+            scope.launch {
+                saveDownloadConf()
+                when (
+                    val result = ApiBridge.queueEnqueue(
+                        listOf(DownloadJob(albumId, mode, emptyList(), "pixiv"))
+                    )
+                ) {
+                    is ApiResult.Ok -> {
+                        if (result.value.added.isNotEmpty()) {
+                            setStatus(
+                                R.string.status_task_enqueued, StatusKind.OK,
+                                result.value.added.size.toString(),
+                            )
+                        } else {
+                            setStatus(
+                                R.string.status_task_duplicated, StatusKind.ERR,
+                                result.value.duplicated.distinct().joinToString(", "),
+                            )
+                        }
+                        queue.refresh()
                     }
-                    queue.refresh()
-                }
 
-                is ApiResult.Err -> setStatus(
-                    R.string.status_error_hint, StatusKind.ERR, result.message
-                )
+                    is ApiResult.Err -> setStatus(
+                        R.string.status_error_hint, StatusKind.ERR, result.message
+                    )
+                }
             }
+        }
+        // SFW 兜底：新入队前若为 R18 且未获本次允许，先走三选窗（已有/进行中任务不拦）
+        val info = detail
+        val sfwKey = "pixiv|$albumId"
+        if (info?.isR18 == true && sfw.enabled && sfw.allowedKey != sfwKey) {
+            sfw.pending = SfwPending(sfwKey, info.title, onAllow = { proceed() })
+        } else {
+            proceed()
         }
     }
 
     LaunchedEffect(cacheKey) {
-        ApiBridge.historyAdd(albumId, source = "pixiv")
         val cached = cachedDetail
+        ApiBridge.historyAdd(
+            albumId, source = "pixiv", r18 = cached?.isR18 == true,
+        )
         if (cached != null) {
-            ApiBridge.historyAdd(albumId, cached.title, cached.author, "pixiv")
+            ApiBridge.historyAdd(
+                albumId, cached.title, cached.author, "pixiv", cached.coverUrl, cached.kind,
+                r18 = cached.isR18,
+            )
         } else {
             loading = true
             loadError = null
@@ -327,10 +440,17 @@ fun PixivAlbumScreen(
                 is ApiResult.Ok -> {
                     detail = result.value
                     cache.putDetail(cacheKey, result.value)
-                    ApiBridge.historyAdd(albumId, result.value.title, result.value.author, "pixiv")
+                    ApiBridge.historyAdd(
+                        albumId, result.value.title, result.value.author, "pixiv",
+                        result.value.coverUrl, result.value.kind,
+                        r18 = result.value.isR18,
+                    )
                 }
 
-                is ApiResult.Err -> loadError = result.message
+                is ApiResult.Err -> {
+                    loadError = result.message
+                    onPixivError?.invoke(result) { retryDetail() }
+                }
             }
             loading = false
         }
@@ -354,6 +474,18 @@ fun PixivAlbumScreen(
     }
 
     val current = detail
+    val sfwKey = "pixiv|$albumId"
+    val sfwBlocked = current != null && current.isR18 && sfw.enabled && sfw.allowedKey != sfwKey
+    LaunchedEffect(sfwBlocked, current?.isR18) {
+        if (sfwBlocked) {
+            sfw.pending = SfwPending(
+                sfwKey,
+                current?.title.orEmpty(),
+                onAllow = {},
+                onCancel = onSfwBlockedCancel,
+            )
+        }
+    }
     when {
         loading && current == null -> PixivDetailLoading(modifier.fillMaxSize())
         current == null -> PixivDetailError(
@@ -361,6 +493,8 @@ fun PixivAlbumScreen(
             onRetry = ::retryDetail,
             modifier = modifier.fillMaxSize(),
         )
+
+        sfwBlocked -> PixivDetailLoading(modifier.fillMaxSize())
 
         else -> PixivAlbumDetailContent(
             albumId = albumId,
@@ -382,12 +516,22 @@ fun PixivAlbumScreen(
             onOpenRelatedAlbum = onOpenRelatedAlbum,
             onOpenPixivTag = onOpenPixivTag,
             onOpenArtist = onOpenArtist,
+            onOpenSeries = onOpenSeries,
             onDownload = ::downloadNow,
             statusRes = statusRes,
             statusArg = statusArg,
             statusKind = statusKind,
             modifier = modifier,
+            workStates = workStates,
+            hideDownloaded = hideDownloaded,
+            inLater = inLater,
+            onToggleLater = { toggleLater() },
+            onTagLongClick = { collectTag = it },
+            onPixivError = onPixivError,
         )
+    }
+    collectTag?.let { tag ->
+        TagCollectDialog(tagName = tag, source = "pixiv", onDismiss = { collectTag = null })
     }
 }
 
@@ -421,6 +565,15 @@ internal fun PixivAlbumDetailContent(
     modifier: Modifier = Modifier,
     initialDrawerOpen: Boolean = false,
     onOpenArtist: (String) -> Unit = {},
+    onOpenSeries: (String) -> Unit = {},
+    workStates: LocalWorkStatesData = LocalWorkStatesData(),
+    hideDownloaded: Boolean = false,
+    inLater: Boolean = false,
+    onToggleLater: () -> Unit = {},
+    /** Task 2.18：标签长按收藏（点标签仍走 `onOpenPixivTag`）。 */
+    onTagLongClick: (String) -> Unit = {},
+    /** 统一错误回退弹窗上报（Task 3.4）：透传给动图预览加载。 */
+    onPixivError: PixivErrorReporter? = null,
 ) {
     val context = LocalContext.current
     val scrollState = rememberScrollState()
@@ -428,12 +581,20 @@ internal fun PixivAlbumDetailContent(
     var drawerOpen by remember(albumId) { mutableStateOf(initialDrawerOpen) }
     var sheetTopInContent by remember(albumId) { mutableStateOf(Float.POSITIVE_INFINITY) }
     var viewportHeightPx by remember(albumId) { mutableStateOf(0) }
+    var previewBottomPx by remember(albumId) { mutableStateOf(0) }
+    val isUgoira = isPixivUgoira(detail)
 
     val sheetEntered by remember(albumId) {
         derivedStateOf {
             viewportHeightPx > 0 &&
                 sheetTopInContent < Float.POSITIVE_INFINITY &&
                 scrollState.value + viewportHeightPx > sheetTopInContent
+        }
+    }
+    // 预览区（详情页最顶部）是否仍在视口内：滚出后动图要自动暂停（主人 2026-12-25 裁决①）。
+    val previewVisible by remember(albumId) {
+        derivedStateOf {
+            viewportHeightPx > 0 && previewBottomPx > 0 && scrollState.value < previewBottomPx
         }
     }
     val showPinned = !drawerOpen && !sheetEntered
@@ -453,15 +614,37 @@ internal fun PixivAlbumDetailContent(
                     .fillMaxSize()
                     .verticalScroll(scrollState, enabled = !drawerOpen && zoomIndex < 0),
             ) {
-                PixivPreviewSection(
-                    metas = previewMetas,
-                    bitmaps = previewBitmaps,
-                    loading = previewLoading,
-                    error = previewError,
-                    totalPages = detail.pages,
-                    onRetry = onRetryPreview,
-                    onPageClick = { index -> zoomIndex = index },
-                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .onGloballyPositioned { coords ->
+                            previewBottomPx = (coords.positionInParent().y + coords.size.height).toInt()
+                        },
+                ) {
+                    if (isUgoira) {
+                        PixivUgoiraPreview(
+                            albumId = albumId,
+                            firstBitmap = previewBitmaps.firstOrNull(),
+                            meta = previewMetas.firstOrNull(),
+                            loading = previewLoading,
+                            error = previewError,
+                            onRetry = onRetryPreview,
+                            visible = previewVisible,
+                            onOpenZoom = { if (previewBytes.isNotEmpty()) zoomIndex = 0 },
+                            onPixivError = onPixivError,
+                        )
+                    } else {
+                        PixivPreviewSection(
+                            metas = previewMetas,
+                            bitmaps = previewBitmaps,
+                            loading = previewLoading,
+                            error = previewError,
+                            totalPages = detail.pages,
+                            onRetry = onRetryPreview,
+                            onPageClick = { index -> zoomIndex = index },
+                        )
+                    }
+                }
                 PixivDetailSheet(
                     detail = detail,
                     related = related,
@@ -471,6 +654,7 @@ internal fun PixivAlbumDetailContent(
                     onOpenRelatedAlbum = onOpenRelatedAlbum,
                     onOpenPixivTag = onOpenPixivTag,
                     onOpenArtist = onOpenArtist,
+                    onOpenSeries = onOpenSeries,
                     onDownload = onDownload,
                     onOpenOfficial = {
                         openPixivUrl(context, detail.url)
@@ -481,6 +665,11 @@ internal fun PixivAlbumDetailContent(
                     modifier = Modifier.onGloballyPositioned { coords ->
                         sheetTopInContent = coords.positionInParent().y
                     },
+                    workStates = workStates,
+                    hideDownloaded = hideDownloaded,
+                    inLater = inLater,
+                    onToggleLater = onToggleLater,
+                    onTagLongClick = onTagLongClick,
                 )
             }
 
@@ -509,6 +698,7 @@ internal fun PixivAlbumDetailContent(
                     onOpenRelatedAlbum = onOpenRelatedAlbum,
                     onOpenPixivTag = onOpenPixivTag,
                     onOpenArtist = onOpenArtist,
+                    onOpenSeries = onOpenSeries,
                     onDownload = onDownload,
                     onOpenOfficial = { openPixivUrl(context, detail.url) },
                     statusRes = statusRes,
@@ -518,6 +708,11 @@ internal fun PixivAlbumDetailContent(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .height(drawerHeight),
+                    workStates = workStates,
+                    hideDownloaded = hideDownloaded,
+                    inLater = inLater,
+                    onToggleLater = onToggleLater,
+                    onTagLongClick = onTagLongClick,
                 )
             }
 
@@ -620,6 +815,338 @@ private fun PixivPreviewSection(
     }
 }
 
+/** 动图播放状态：静止首帧 → 加载（下载/解压 ugoira）→ 播放 ⇄ 暂停。 */
+internal enum class UgoiraPlayState { IDLE, LOADING, PLAYING, PAUSED }
+
+/** 详情是否为动图（Pixiv ugoira：`illustType=2`）。 */
+internal fun isPixivUgoira(detail: AlbumDetail): Boolean =
+    detail.isAnimated || detail.illustType == IllustType.UGOIRA
+
+/**
+ * 动图预览（有状态外壳）：静止首帧 + 居中播放按钮；点击后才下载完整动图并循环播放；
+ * 播放中点右下暂停按钮暂停、点其余区域暂停并打开放大层；页面滚出视野自动暂停；
+ * 离开页面释放帧位图缓存（细节见 draft/research/ugoira.md §7.2）。
+ */
+@Composable
+private fun PixivUgoiraPreview(
+    albumId: String,
+    firstBitmap: Bitmap?,
+    meta: PreviewPageMeta?,
+    loading: Boolean,
+    error: String?,
+    onRetry: () -> Unit,
+    visible: Boolean,
+    onOpenZoom: () -> Unit,
+    modifier: Modifier = Modifier,
+    onPixivError: PixivErrorReporter? = null,
+) {
+    when {
+        loading -> SkeletonBox(
+            modifier = modifier.fillMaxWidth().aspectRatio(3f / 4f),
+            shape = RoundedCornerShape(0.dp),
+        )
+
+        error != null -> Column(
+            modifier = modifier
+                .fillMaxWidth()
+                .background(MaterialTheme.colorScheme.surfaceVariant)
+                .padding(vertical = 28.dp, horizontal = 20.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Text(
+                text = stringResource(R.string.preview_failed, error),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+                textAlign = TextAlign.Center,
+            )
+            TextButton(onClick = onRetry) {
+                Text(stringResource(R.string.btn_retry))
+            }
+        }
+
+        meta == null -> Unit
+
+        else -> {
+            val ratio = if (meta.width > 0 && meta.height > 0) {
+                meta.width.toFloat() / meta.height.toFloat()
+            } else {
+                3f / 4f
+            }
+            PixivUgoiraPlayer(
+                albumId = albumId,
+                firstBitmap = firstBitmap,
+                visible = visible,
+                onOpenZoom = onOpenZoom,
+                modifier = modifier.fillMaxWidth().aspectRatio(ratio),
+                onPixivError = onPixivError,
+            )
+        }
+    }
+}
+
+@Composable
+private fun PixivUgoiraPlayer(
+    albumId: String,
+    firstBitmap: Bitmap?,
+    visible: Boolean,
+    onOpenZoom: () -> Unit,
+    modifier: Modifier = Modifier,
+    onPixivError: PixivErrorReporter? = null,
+) {
+    val scope = rememberCoroutineScope()
+    var state by remember(albumId) { mutableStateOf(UgoiraPlayState.IDLE) }
+    var ugoiraMeta by remember(albumId) { mutableStateOf<UgoiraMetaData?>(null) }
+    var frameIndex by remember(albumId) { mutableStateOf(0) }
+    var frameBitmap by remember(albumId) { mutableStateOf<Bitmap?>(null) }
+    var errorText by remember(albumId) { mutableStateOf<String?>(null) }
+    var widthPx by remember(albumId) { mutableStateOf(0) }
+    val store = remember(albumId) { UgoiraFrameStore(albumId) }
+    val errorDesc = stringResource(R.string.ugoira_load_failed)
+
+    DisposableEffect(albumId) {
+        onDispose { store.clear() }
+    }
+
+    // 页面滚出视野：正在播放则自动暂停（停在当前帧，滚回后显示播放按钮等待点击）。
+    LaunchedEffect(visible) {
+        if (!visible && state == UgoiraPlayState.PLAYING) {
+            state = UgoiraPlayState.PAUSED
+        }
+    }
+
+    // 播放循环：按 frames[].delay 逐帧切换，后台预解码后 2 帧（共 3 帧窗口）。
+    LaunchedEffect(state, ugoiraMeta?.id, albumId) {
+        val frames = ugoiraMeta?.frames.orEmpty()
+        if (state != UgoiraPlayState.PLAYING || frames.isEmpty()) return@LaunchedEffect
+        val count = frames.size
+        var index = frameIndex.coerceIn(0, count - 1)
+        while (isActive) {
+            val bitmap = store.get(index, widthPx)
+            if (bitmap == null) {
+                state = UgoiraPlayState.IDLE
+                errorText = errorDesc
+                LogBridge.append("ERR", "动图帧读取失败：$albumId #$index")
+                return@LaunchedEffect
+            }
+            frameBitmap = bitmap
+            frameIndex = index
+            store.trimAround(index, count)
+            for (offset in 1..PIXIV_UGOIRA_PREDECODE_AHEAD) {
+                val next = (index + offset) % count
+                scope.launch { store.get(next, widthPx) }
+            }
+            delay(frames[index].delay.coerceAtLeast(PIXIV_UGOIRA_MIN_DELAY_MS.toInt()).toLong())
+            index = (index + 1) % count
+        }
+    }
+
+    fun startPlayback() {
+        when (state) {
+            UgoiraPlayState.LOADING, UgoiraPlayState.PLAYING -> Unit
+            UgoiraPlayState.PAUSED -> state = UgoiraPlayState.PLAYING
+            UgoiraPlayState.IDLE -> {
+                errorText = null
+                state = UgoiraPlayState.LOADING
+                scope.launch {
+                    when (val result = ApiBridge.ugoiraOpen(albumId, "pixiv")) {
+                        is ApiResult.Ok -> {
+                            if (result.value.frames.isEmpty()) {
+                                state = UgoiraPlayState.IDLE
+                                errorText = errorDesc
+                            } else {
+                                ugoiraMeta = result.value
+                                frameIndex = 0
+                                state = if (visible) {
+                                    UgoiraPlayState.PLAYING
+                                } else {
+                                    UgoiraPlayState.PAUSED
+                                }
+                            }
+                        }
+
+                        is ApiResult.Err -> {
+                            state = UgoiraPlayState.IDLE
+                            errorText = errorDesc
+                            LogBridge.append("ERR", "动图打开失败：$albumId ${result.message}")
+                            onPixivError?.invoke(result) { startPlayback() }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    UgoiraPreviewSurface(
+        bitmap = frameBitmap ?: firstBitmap,
+        state = state,
+        error = errorText,
+        onPlay = ::startPlayback,
+        onPause = {
+            if (state == UgoiraPlayState.PLAYING) state = UgoiraPlayState.PAUSED
+        },
+        onSurfaceClick = {
+            when (state) {
+                // 播放中点其余区域：自动暂停并打开 2.12 放大层看静态首帧（关闭后回到暂停态）
+                UgoiraPlayState.PLAYING -> {
+                    state = UgoiraPlayState.PAUSED
+                    onOpenZoom()
+                }
+                // 静止/暂停态点按钮以外区域：打开 2.12 放大层
+                UgoiraPlayState.IDLE, UgoiraPlayState.PAUSED -> onOpenZoom()
+                UgoiraPlayState.LOADING -> Unit
+            }
+        },
+        modifier = modifier.onSizeChanged { widthPx = it.width },
+    )
+}
+
+/**
+ * 动图预览纯展示层（无网络调用，便于 Roborazzi 预览用静态帧位图渲染）：
+ * 首帧/当前帧 + 状态叠层：
+ * - IDLE/PAUSED：居中播放按钮（48dp，官方同款 40dp 半透明圆底 + 白色三角）
+ * - LOADING：居中 40dp 半透明圆底 + 22dp 轻量进度圈（不遮首帧）
+ * - PLAYING：右下角常驻 32dp 半透明暂停按钮（距边缘 12dp，居中播放按钮淡出）
+ */
+@Composable
+internal fun UgoiraPreviewSurface(
+    bitmap: Bitmap?,
+    state: UgoiraPlayState,
+    error: String?,
+    onPlay: () -> Unit,
+    onPause: () -> Unit,
+    onSurfaceClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val clickEnabled = state != UgoiraPlayState.LOADING
+    val loadingDesc = stringResource(R.string.ugoira_loading)
+    Box(
+        modifier = modifier
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                enabled = clickEnabled,
+            ) { onSurfaceClick() },
+        contentAlignment = Alignment.Center,
+    ) {
+        if (bitmap != null) {
+            Image(
+                bitmap = bitmap.asImageBitmap(),
+                contentDescription = null,
+                contentScale = ContentScale.FillBounds,
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else {
+            SkeletonBox(
+                modifier = Modifier.fillMaxSize(),
+                shape = RoundedCornerShape(0.dp),
+            )
+        }
+        when (state) {
+            UgoiraPlayState.IDLE, UgoiraPlayState.PAUSED -> Box(
+                modifier = Modifier
+                    .size(48.dp)
+                    .clip(CircleShape)
+                    .clickable(role = Role.Button, onClick = onPlay),
+                contentAlignment = Alignment.Center,
+            ) {
+                UgoiraPlayBadge(contentDescription = stringResource(R.string.ugoira_play))
+            }
+
+            UgoiraPlayState.LOADING -> Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .background(PIXIV_UGOIRA_BADGE_BG, CircleShape)
+                    .semantics { contentDescription = loadingDesc },
+                contentAlignment = Alignment.Center,
+            ) {
+                CircularProgressIndicator(
+                    color = PIXIV_UGOIRA_ICON_TINT,
+                    strokeWidth = 2.dp,
+                    modifier = Modifier.size(22.dp),
+                )
+            }
+
+            UgoiraPlayState.PLAYING -> Box(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(12.dp)
+                    .size(32.dp)
+                    .clip(CircleShape)
+                    .background(PIXIV_UGOIRA_BADGE_BG, CircleShape)
+                    .clickable(role = Role.Button, onClick = onPause),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_pause),
+                    contentDescription = stringResource(R.string.ugoira_pause),
+                    tint = PIXIV_UGOIRA_ICON_TINT,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+        }
+        if (error != null && state != UgoiraPlayState.PLAYING) {
+            Surface(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 12.dp),
+                shape = RoundedCornerShape(50),
+                color = Color(0xB3111827),
+            ) {
+                Text(
+                    text = error,
+                    color = Color.White,
+                    style = MaterialTheme.typography.labelSmall,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                )
+            }
+        }
+    }
+}
+
+/**
+ * 动图帧缓存（Kotlin 侧）：按需经 `ApiBridge.ugoiraFrame` 取帧，按显示宽度降采样解码，
+ * 只保留当前帧 + 后 2 帧（共 3 张）；离页 [clear] 释放（Python 侧 zip/帧缓存另行上限淘汰）。
+ */
+private class UgoiraFrameStore(private val albumId: String) {
+    private val mutex = Mutex()
+    private val cache = LinkedHashMap<Int, Bitmap>()
+
+    suspend fun get(index: Int, targetWidth: Int): Bitmap? {
+        cache[index]?.let { return it }
+        return mutex.withLock {
+            cache[index]?.let { return@withLock it }
+            val result = ApiBridge.ugoiraFrame(albumId, index, "pixiv")
+            val bytes = (result as? ApiResult.Ok)?.value?.data
+            val bitmap = bytes?.let {
+                val target = if (targetWidth > 0) targetWidth else Int.MAX_VALUE
+                withContext(Dispatchers.Default) { decodePixivSampled(it, target) }
+            }
+            if (bitmap != null) cache[index] = bitmap
+            bitmap
+        }
+    }
+
+    fun trimAround(current: Int, count: Int) {
+        if (count <= 0) {
+            cache.clear()
+            return
+        }
+        val keep = HashSet<Int>()
+        for (offset in 0..PIXIV_UGOIRA_PREDECODE_AHEAD) {
+            keep.add((current + offset) % count)
+        }
+        val iterator = cache.keys.iterator()
+        while (iterator.hasNext()) {
+            if (iterator.next() !in keep) iterator.remove()
+        }
+    }
+
+    fun clear() {
+        cache.clear()
+    }
+}
+
 @Composable
 private fun PixivPinnedCard(
     detail: AlbumDetail,
@@ -678,12 +1205,18 @@ private fun PixivDetailSheet(
     onOpenRelatedAlbum: (String) -> Unit,
     onOpenPixivTag: (String, String) -> Unit,
     onOpenArtist: (String) -> Unit,
+    onOpenSeries: (String) -> Unit = {},
     onDownload: () -> Unit,
     onOpenOfficial: () -> Unit,
     statusRes: Int,
     statusArg: String?,
     statusKind: StatusKind,
     modifier: Modifier = Modifier,
+    workStates: LocalWorkStatesData = LocalWorkStatesData(),
+    hideDownloaded: Boolean = false,
+    inLater: Boolean = false,
+    onToggleLater: () -> Unit = {},
+    onTagLongClick: (String) -> Unit = {},
 ) {
     Surface(
         modifier = modifier.fillMaxWidth(),
@@ -701,12 +1234,16 @@ private fun PixivDetailSheet(
             PixivDetailInfo(
                 detail = detail,
                 onOpenPixivTag = onOpenPixivTag,
+                onOpenSeries = onOpenSeries,
                 onDownload = onDownload,
                 onOpenOfficial = onOpenOfficial,
                 statusRes = statusRes,
                 statusArg = statusArg,
                 statusKind = statusKind,
                 modifier = Modifier.padding(horizontal = 14.dp),
+                inLater = inLater,
+                onToggleLater = onToggleLater,
+                onTagLongClick = onTagLongClick,
             )
             Spacer(Modifier.height(14.dp))
             HorizontalDivider(
@@ -721,6 +1258,8 @@ private fun PixivDetailSheet(
                 onOpenAlbum = onOpenRelatedAlbum,
                 onOpenArtist = onOpenArtist,
                 modifier = Modifier.padding(horizontal = 14.dp),
+                workStates = workStates,
+                hideDownloaded = hideDownloaded,
             )
             Spacer(Modifier.height(14.dp))
             HorizontalDivider(
@@ -739,6 +1278,8 @@ private fun PixivDetailSheet(
                 related = related,
                 onRetry = onRetryRelated,
                 onOpenAlbum = onOpenRelatedAlbum,
+                workStates = workStates,
+                hideDownloaded = hideDownloaded,
             )
         }
     }
@@ -752,6 +1293,7 @@ private fun PixivDetailDrawer(
     onOpenRelatedAlbum: (String) -> Unit,
     onOpenPixivTag: (String, String) -> Unit,
     onOpenArtist: (String) -> Unit,
+    onOpenSeries: (String) -> Unit = {},
     onDownload: () -> Unit,
     onOpenOfficial: () -> Unit,
     statusRes: Int,
@@ -759,6 +1301,11 @@ private fun PixivDetailDrawer(
     statusKind: StatusKind,
     onCollapse: () -> Unit,
     modifier: Modifier = Modifier,
+    workStates: LocalWorkStatesData = LocalWorkStatesData(),
+    hideDownloaded: Boolean = false,
+    inLater: Boolean = false,
+    onToggleLater: () -> Unit = {},
+    onTagLongClick: (String) -> Unit = {},
 ) {
     Surface(
         modifier = modifier.fillMaxWidth(),
@@ -816,12 +1363,16 @@ private fun PixivDetailDrawer(
             PixivDetailInfo(
                 detail = detail,
                 onOpenPixivTag = onOpenPixivTag,
+                onOpenSeries = onOpenSeries,
                 onDownload = onDownload,
                 onOpenOfficial = onOpenOfficial,
                 statusRes = statusRes,
                 statusArg = statusArg,
                 statusKind = statusKind,
                 modifier = Modifier.padding(horizontal = 14.dp),
+                inLater = inLater,
+                onToggleLater = onToggleLater,
+                onTagLongClick = onTagLongClick,
             )
             Spacer(Modifier.height(14.dp))
             HorizontalDivider(
@@ -836,6 +1387,8 @@ private fun PixivDetailDrawer(
                 onOpenAlbum = onOpenRelatedAlbum,
                 onOpenArtist = onOpenArtist,
                 modifier = Modifier.padding(horizontal = 14.dp),
+                workStates = workStates,
+                hideDownloaded = hideDownloaded,
             )
             Spacer(Modifier.height(14.dp))
             HorizontalDivider(
@@ -914,6 +1467,10 @@ private fun PixivDetailInfo(
     statusArg: String?,
     statusKind: StatusKind,
     modifier: Modifier = Modifier,
+    inLater: Boolean = false,
+    onToggleLater: () -> Unit = {},
+    onTagLongClick: (String) -> Unit = {},
+    onOpenSeries: (String) -> Unit = {},
 ) {
     Column(modifier = modifier.fillMaxWidth()) {
         PixivMetaLine(detail = detail)
@@ -924,6 +1481,7 @@ private fun PixivDetailInfo(
                 tags = tags,
                 category = if (detail.kind == MediaKind.MANGA) MediaKind.MANGA else MediaKind.ILLUST,
                 onOpenPixivTag = onOpenPixivTag,
+                onTagLongClick = onTagLongClick,
             )
         }
         val description = plainPixivDescription(detail.description)
@@ -940,6 +1498,9 @@ private fun PixivDetailInfo(
             onDownload = onDownload,
             onOpenOfficial = onOpenOfficial,
             modifier = Modifier.padding(top = 12.dp),
+            inLater = inLater,
+            onToggleLater = onToggleLater,
+            onOpenSeries = onOpenSeries,
         )
         if (statusKind != StatusKind.IDLE) {
             Spacer(Modifier.height(6.dp))
@@ -989,11 +1550,13 @@ private fun PixivMetaItem(label: String, value: String) {
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun PixivTagFlow(
     tags: List<TagRef>,
     category: String,
     onOpenPixivTag: (String, String) -> Unit,
+    onTagLongClick: (String) -> Unit = {},
 ) {
     FlowRow(
         horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -1014,7 +1577,10 @@ private fun PixivTagFlow(
                 color = MaterialTheme.colorScheme.primary,
                 modifier = Modifier
                     .clip(RoundedCornerShape(4.dp))
-                    .clickable { onOpenPixivTag(name, category) }
+                    .combinedClickable(
+                        onClick = { onOpenPixivTag(name, category) },
+                        onLongClick = { onTagLongClick(name) },
+                    )
                     .padding(vertical = 2.dp),
             )
         }
@@ -1027,11 +1593,15 @@ private fun PixivActionBar(
     onDownload: () -> Unit,
     onOpenOfficial: () -> Unit,
     modifier: Modifier = Modifier,
+    inLater: Boolean = false,
+    onToggleLater: () -> Unit = {},
+    onOpenSeries: (String) -> Unit = {},
 ) {
     val caps = detail.capabilities
     val canDownload = caps["download"] ?: true
     val canOfficial = (caps["official_url"] ?: detail.url.isNotBlank()) && detail.url.isNotBlank()
-    if (!canDownload && !canOfficial) return
+    val seriesId = detail.seriesNav["seriesId"]?.toString()?.trim().orEmpty()
+    if (!canDownload && !canOfficial && seriesId.isEmpty()) return
     Row(
         modifier = modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1040,10 +1610,10 @@ private fun PixivActionBar(
             PixivActionTile(
                 iconRes = R.drawable.ic_download,
                 label = stringResource(R.string.pixiv_detail_download),
-                extra = if (detail.pages > 0) {
-                    stringResource(R.string.pixiv_work_pages, detail.pages)
-                } else {
-                    null
+                extra = when {
+                    isPixivUgoira(detail) -> stringResource(R.string.ugoira_badge)
+                    detail.pages > 0 -> stringResource(R.string.pixiv_work_pages, detail.pages)
+                    else -> null
                 },
                 onClick = onDownload,
                 modifier = Modifier.weight(1f),
@@ -1058,6 +1628,27 @@ private fun PixivActionBar(
                 modifier = Modifier.weight(1f),
             )
         }
+        // Task 2.17 待读双态按钮：第 3 枚同款 tile（未加入「待读」↔ 已加入「已待读」主色高亮）
+        PixivActionTile(
+            iconRes = R.drawable.ic_bookmark,
+            label = stringResource(
+                if (inLater) R.string.later_added_tile else R.string.later_tile
+            ),
+            extra = null,
+            onClick = onToggleLater,
+            modifier = Modifier.weight(1f),
+            active = inLater,
+        )
+        // Task 5.3：「查看系列」（仅当详情响应带 seriesNavData.seriesId 时显示）
+        if (seriesId.isNotEmpty()) {
+            PixivActionTile(
+                iconRes = R.drawable.ic_bookmarks,
+                label = stringResource(R.string.series_view),
+                extra = null,
+                onClick = { onOpenSeries(seriesId) },
+                modifier = Modifier.weight(1f),
+            )
+        }
     }
 }
 
@@ -1068,12 +1659,25 @@ private fun PixivActionTile(
     extra: String?,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    active: Boolean = false,
 ) {
+    val contentColor = if (active) {
+        MaterialTheme.colorScheme.primary
+    } else {
+        MaterialTheme.colorScheme.onSurface
+    }
     Surface(
         modifier = modifier.clickable(onClick = onClick),
         shape = RoundedCornerShape(12.dp),
         color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+        border = BorderStroke(
+            1.dp,
+            if (active) {
+                MaterialTheme.colorScheme.primary
+            } else {
+                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+            },
+        ),
         tonalElevation = 0.dp,
     ) {
         Column(
@@ -1083,14 +1687,14 @@ private fun PixivActionTile(
             Icon(
                 painter = painterResource(iconRes),
                 contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurface,
+                tint = contentColor,
                 modifier = Modifier.size(18.dp),
             )
             Spacer(Modifier.height(3.dp))
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurface,
+                color = contentColor,
             )
             if (!extra.isNullOrEmpty()) {
                 Text(
@@ -1111,6 +1715,8 @@ private fun PixivAuthorCard(
     onOpenAlbum: (String) -> Unit,
     onOpenArtist: (String) -> Unit,
     modifier: Modifier = Modifier,
+    workStates: LocalWorkStatesData = LocalWorkStatesData(),
+    hideDownloaded: Boolean = false,
 ) {
     val artistClickable = detail.authorId.isNotBlank()
     Column(modifier = modifier.fillMaxWidth()) {
@@ -1134,7 +1740,9 @@ private fun PixivAuthorCard(
             )
             // 关注按钮：按主人裁决（方案1）暂不渲染，待 Task 3.11 写操作落地后补回。
         }
-        val works = authorWorks.data.orEmpty()
+        val works = workStates.filterVisible(
+            authorWorks.data.orEmpty(), hideDownloaded, LocalSfw.current.enabled
+        )
         if (authorWorks.loading || authorWorks.error != null || works.isNotEmpty()) {
             Spacer(Modifier.height(10.dp))
             when {
@@ -1167,6 +1775,7 @@ private fun PixivAuthorCard(
                         PixivAuthorWorkThumb(
                             item = item,
                             onClick = { onOpenAlbum(item.id) },
+                            status = workStates.badgeFor(item),
                         )
                     }
                 }
@@ -1202,7 +1811,9 @@ private fun PixivAuthorCard(
 private fun PixivAuthorWorkThumb(
     item: AlbumItem,
     onClick: () -> Unit,
+    status: WorkBadge? = null,
 ) {
+    val animated = isUgoiraWork(item)
     Box(
         modifier = Modifier
             .size(PIXIV_AUTHOR_THUMB)
@@ -1211,7 +1822,14 @@ private fun PixivAuthorWorkThumb(
             .clickable(onClick = onClick),
     ) {
         CoverImage(url = item.coverUrl, modifier = Modifier.fillMaxSize())
-        if (item.pageCount > 0) {
+        if (animated) {
+            // 动图作品：官方样式居中圆形播放图标（不叠页数角标）
+            UgoiraPlayBadge(
+                modifier = Modifier.align(Alignment.Center),
+                size = 40.dp,
+                contentDescription = stringResource(R.string.ugoira_badge),
+            )
+        } else if (item.pageCount > 0) {
             Surface(
                 modifier = Modifier.align(Alignment.TopEnd).padding(6.dp),
                 shape = RoundedCornerShape(50),
@@ -1225,6 +1843,12 @@ private fun PixivAuthorWorkThumb(
                 )
             }
         }
+        if (status != null) {
+            WorkStatusBadge(
+                badge = status,
+                modifier = Modifier.align(Alignment.BottomStart).padding(6.dp),
+            )
+        }
     }
 }
 
@@ -1234,8 +1858,12 @@ private fun PixivRelatedSection(
     onRetry: () -> Unit,
     onOpenAlbum: (String) -> Unit,
     modifier: Modifier = Modifier,
+    workStates: LocalWorkStatesData = LocalWorkStatesData(),
+    hideDownloaded: Boolean = false,
 ) {
-    val items = related.data.orEmpty()
+    val items = workStates.filterVisible(
+        related.data.orEmpty(), hideDownloaded, LocalSfw.current.enabled
+    )
     if (!related.loading && related.error == null && items.isEmpty()) return
     Column(modifier = modifier.fillMaxWidth()) {
         Text(
@@ -1283,6 +1911,7 @@ private fun PixivRelatedSection(
                         item = item,
                         onClick = { onOpenAlbum(item.id) },
                         width = PIXIV_RELATED_CARD_WIDTH,
+                        status = workStates.badgeFor(item),
                     )
                 }
             }
@@ -1291,7 +1920,7 @@ private fun PixivRelatedSection(
 }
 
 @Composable
-private fun PixivAuthorAvatar(
+internal fun PixivAuthorAvatar(
     name: String,
     authorId: String,
     size: Dp,
@@ -1442,7 +2071,7 @@ private fun decodePixivSampled(bytes: ByteArray, targetWidth: Int): Bitmap? {
     }
 }
 
-private fun formatPixivDate(raw: String): String {
+internal fun formatPixivDate(raw: String): String {
     val cleaned = raw.trim()
     if (cleaned.isEmpty()) return ""
     val normalized = cleaned.replace('T', ' ')
@@ -1450,7 +2079,7 @@ private fun formatPixivDate(raw: String): String {
 }
 
 /** 把 Pixiv 描述里的轻量 HTML（`<br>`、段落与实体）转成纯文本，保留段落换行。 */
-private fun plainPixivDescription(raw: String): String {
+internal fun plainPixivDescription(raw: String): String {
     if (raw.isBlank()) return ""
     var text = raw
         .replace(Regex("(?i)<br\\s*/?>"), "\n")

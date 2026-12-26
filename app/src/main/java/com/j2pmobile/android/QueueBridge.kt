@@ -47,6 +47,13 @@ object QueueBridge {
     /** 队列版本号：每合并刷新一次 +1，供 UI 作为刷新触发。 */
     val revision: StateFlow<Long> = _revision
 
+    private val workLock = Any()
+    private var workPending = false
+    private val _workRevision = MutableStateFlow(0L)
+
+    /** 本地状态版本号：任务完成 / 取消等终态时 +1，供界面刷新「已下载」等角标。 */
+    val workRevision: StateFlow<Long> = _workRevision
+
     private val executor: ScheduledExecutorService by lazy {
         Executors.newSingleThreadScheduledExecutor { runnable ->
             Thread(runnable, "jm2pdf-queue-notify").apply { isDaemon = true }
@@ -72,5 +79,26 @@ object QueueBridge {
     private fun flush() {
         synchronized(lock) { pending = false }
         _revision.value = _revision.value + 1L
+    }
+
+    /** 任务进入终态（Python 回调，可能来自任意下载线程）：合并后通知本地状态刷新。 */
+    @JvmStatic
+    fun notifyLibraryChanged() {
+        val schedule = synchronized(workLock) {
+            if (workPending) {
+                false
+            } else {
+                workPending = true
+                true
+            }
+        }
+        if (schedule) {
+            executor.schedule(::flushWork, INTERVAL_MS, TimeUnit.MILLISECONDS)
+        }
+    }
+
+    private fun flushWork() {
+        synchronized(workLock) { workPending = false }
+        _workRevision.value = _workRevision.value + 1L
     }
 }

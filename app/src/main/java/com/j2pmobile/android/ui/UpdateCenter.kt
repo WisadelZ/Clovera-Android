@@ -222,7 +222,7 @@ class UpdateCenter(private val context: Context, private val scope: CoroutineSco
                     if (manual) {
                         show(UpdateStage.FOUND)
                     } else {
-                        // 自动更新：先浮窗告知新版本号，随后用默认源（时延最低）开始下载
+                        // 自动更新：先浮窗告知新版本号，随后用默认源（官方下载排最前，失败自动回退）开始下载
                         show(UpdateStage.DOWNLOADING)
                         delay(800)
                         download()
@@ -258,7 +258,10 @@ class UpdateCenter(private val context: Context, private val scope: CoroutineSco
             if (checkCancelled || state.stage != UpdateStage.PICK_SOURCE) return@launch
             val asset = pending?.asset
             val options = if (asset == null) emptyList()
-            else Updater.downloadOptions(asset.url, available, manifest.sources)
+            else Updater.downloadOptions(
+                asset.url, available, manifest.sources,
+                asset.name, context.getString(R.string.update_official_download),
+            )
             state.sourceOptions = options
             if (options.none { it.name == state.pickedSource }) {
                 state.pickedSource = options.firstOrNull()?.name.orEmpty()
@@ -284,7 +287,10 @@ class UpdateCenter(private val context: Context, private val scope: CoroutineSco
         retestJob?.cancel()
         // 用户选中的源排最前；它失败会自动换后面的源，最后才是 GitHub 原址
         val options = state.sourceOptions.ifEmpty {
-            Updater.downloadOptions(asset.url, emptyList(), manifest.sources)
+            Updater.downloadOptions(
+                asset.url, emptyList(), manifest.sources,
+                asset.name, context.getString(R.string.update_official_download),
+            )
         }
         val picked = state.pickedSource.ifEmpty { options.firstOrNull()?.name.orEmpty() }
         val ordered = Updater.preferFirst(options, picked)
@@ -410,7 +416,10 @@ class UpdateCenter(private val context: Context, private val scope: CoroutineSco
             val asset = Updater.pickAsset(release)
             // 候选源（含时延）在这里一次算好，用户点「立即更新」时直接列出来，不必再测
             val options = if (asset == null) emptyList()
-            else Updater.downloadOptions(asset.url, available, manifest.sources)
+            else Updater.downloadOptions(
+                asset.url, available, manifest.sources,
+                asset.name, context.getString(R.string.update_official_download),
+            )
             Outcome.Found(release, source, asset, options, manifest.netdisks, manifest.releasePage)
         } catch (t: Throwable) {
             Outcome.Failed(t.message ?: t.javaClass.simpleName)

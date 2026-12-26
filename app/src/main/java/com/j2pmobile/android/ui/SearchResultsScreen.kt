@@ -48,6 +48,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -64,6 +65,7 @@ import com.j2pmobile.android.AlbumItem
 import com.j2pmobile.android.ApiBridge
 import com.j2pmobile.android.ApiResult
 import com.j2pmobile.android.ExplorePageData
+import com.j2pmobile.android.LocalWorkStatesData
 import com.j2pmobile.android.MediaKind
 import com.j2pmobile.android.PixivSearchTagsData
 import com.j2pmobile.android.R
@@ -72,6 +74,7 @@ import com.j2pmobile.android.ui.components.ImageFirstWorkCard
 import com.j2pmobile.android.ui.components.NovelRowCard
 import com.j2pmobile.android.ui.components.NovelRowSkeleton
 import com.j2pmobile.android.ui.components.SkeletonBox
+import com.j2pmobile.android.ui.components.TagCollectDialog
 import com.j2pmobile.android.ui.components.WorkCardSkeleton
 import kotlinx.coroutines.launch
 
@@ -167,13 +170,21 @@ class PixivSearchResultsState(
 fun SearchResultsScreen(
     state: PixivSearchResultsState,
     onOpenAlbum: (String) -> Unit,
+    /** 小说结果点击：进入小说详情页（缺省回落 [onOpenAlbum] 兼容旧调用）。 */
+    onOpenNovel: (String) -> Unit = onOpenAlbum,
     onClear: () -> Unit,
     onSwitchTag: (String) -> Unit,
     /** Task 2.13 画师页落地后接通作者点击；当前按主人裁决不渲染可点作者入口。 */
     onOpenArtist: (String, String) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier,
+    workStates: LocalWorkStatesData = LocalWorkStatesData(),
+    hideDownloaded: Boolean = false,
+    onToggleHideDownloaded: () -> Unit = {},
+    onPixivError: PixivErrorReporter? = null,
 ) {
     val scope = rememberCoroutineScope()
+    // Task 2.18：标签页头相关标签长按收藏（点击仍原地切换标签搜索）
+    var collectTag by remember { mutableStateOf<String?>(null) }
 
     fun loadTagHeader() {
         if (!state.fromTag || state.tagHeader != null || state.tagHeaderLoading) return
@@ -225,7 +236,10 @@ fun SearchResultsScreen(
             if (token != state.epoch()) return@launch
             state.loading = false
             when (result) {
-                is ApiResult.Err -> state.error = result.message
+                is ApiResult.Err -> {
+                    state.error = result.message
+                    onPixivError?.invoke(result) { loadFirst() }
+                }
                 is ApiResult.Ok -> {
                     val page = result.value
                     state.total = page.total
@@ -258,7 +272,10 @@ fun SearchResultsScreen(
             if (token != state.epoch()) return@launch
             state.loadingMore = false
             when (result) {
-                is ApiResult.Err -> state.loadMoreError = result.message
+                is ApiResult.Err -> {
+                    state.loadMoreError = result.message
+                    onPixivError?.invoke(result) { loadMore() }
+                }
                 is ApiResult.Ok -> {
                     val page = result.value
                     state.total = page.total
@@ -308,6 +325,26 @@ fun SearchResultsScreen(
         loadFirst()
     }
 
+    // 开启「隐藏已下载」或「Pixiv SFW」后过滤当前已加载条目；可见不足 6 条且还有更多时自动补页（最多连补 3 页）
+    val sfwOn = LocalSfw.current.enabled
+    val filterActive = hideDownloaded || sfwOn
+    val visibleItems = workStates.filterVisible(state.items, hideDownloaded, sfwOn)
+    var autoFillCount by remember(
+        state.openSeq, state.category, state.sort, state.time, state.mode, hideDownloaded, sfwOn
+    ) { mutableIntStateOf(0) }
+    LaunchedEffect(
+        hideDownloaded, sfwOn, state.openSeq, state.category, state.items,
+        state.hasMore, state.loading, state.loadingMore, state.loadMoreError,
+    ) {
+        if (!filterActive) return@LaunchedEffect
+        if (state.loading || state.loadingMore || !state.hasMore) return@LaunchedEffect
+        if (state.loadMoreError != null) return@LaunchedEffect
+        if (visibleItems.size < 6 && autoFillCount < 3) {
+            autoFillCount++
+            loadMore()
+        }
+    }
+
     Column(modifier = modifier.fillMaxSize()) {
         PixivSearchInputBar(
             value = state.keyword,
@@ -335,6 +372,8 @@ fun SearchResultsScreen(
                 time = state.time,
                 onSelectMode = ::changeMode,
                 onSelectTime = ::changeTime,
+                hideDownloaded = hideDownloaded,
+                onToggleHideDownloaded = onToggleHideDownloaded,
             )
         }
         Box(
@@ -358,19 +397,28 @@ fun SearchResultsScreen(
 
                 state.category == MediaKind.NOVEL -> NovelResults(
                     state = state,
-                    onOpenAlbum = onOpenAlbum,
+                    items = visibleItems,
+                    workStates = workStates,
+                    onOpenAlbum = onOpenNovel,
                     onSwitchTag = onSwitchTag,
                     onLoadMore = ::loadMore,
+                    onCollectTag = { collectTag = it },
                 )
 
                 else -> IllustResults(
                     state = state,
+                    items = visibleItems,
+                    workStates = workStates,
                     onOpenAlbum = onOpenAlbum,
                     onSwitchTag = onSwitchTag,
                     onLoadMore = ::loadMore,
+                    onCollectTag = { collectTag = it },
                 )
             }
         }
+    }
+    collectTag?.let { tag ->
+        TagCollectDialog(tagName = tag, source = "pixiv", onDismiss = { collectTag = null })
     }
 }
 
@@ -389,9 +437,12 @@ private fun filterCategory(category: String, items: List<AlbumItem>): List<Album
 @Composable
 private fun IllustResults(
     state: PixivSearchResultsState,
+    items: List<AlbumItem>,
+    workStates: LocalWorkStatesData,
     onOpenAlbum: (String) -> Unit,
     onSwitchTag: (String) -> Unit,
     onLoadMore: () -> Unit,
+    onCollectTag: (String) -> Unit = {},
 ) {
     LazyVerticalGrid(
         columns = GridCells.Fixed(2),
@@ -402,7 +453,11 @@ private fun IllustResults(
     ) {
         if (state.fromTag && (state.tagHeader != null || state.tagHeaderLoading)) {
             item(key = "tag_header", span = { GridItemSpan(maxLineSpan) }) {
-                ResultsTagHeader(state = state, onSwitchTag = onSwitchTag)
+                ResultsTagHeader(
+                    state = state,
+                    onSwitchTag = onSwitchTag,
+                    onCollectTag = onCollectTag,
+                )
             }
         }
         if (state.capped) {
@@ -410,17 +465,21 @@ private fun IllustResults(
                 CapNotice(state = state)
             }
         }
-        if (state.items.isEmpty()) {
+        if (items.isEmpty()) {
             item(key = "empty", span = { GridItemSpan(maxLineSpan) }) {
                 EmptySection(stringResource(R.string.pixiv_search_empty))
             }
         }
         items(
-            count = state.items.size,
-            key = { index -> "${state.items[index].source}|${state.items[index].id}" },
+            count = items.size,
+            key = { index -> "${items[index].source}|${items[index].id}" },
         ) { index ->
-            val item = state.items[index]
-            ImageFirstWorkCard(item = item, onClick = { onOpenAlbum(item.id) })
+            val item = items[index]
+            ImageFirstWorkCard(
+                item = item,
+                onClick = { onOpenAlbum(item.id) },
+                status = workStates.badgeFor(item),
+            )
         }
         if (state.hasMore || state.loadMoreError != null) {
             item(key = "load_more", span = { GridItemSpan(maxLineSpan) }) {
@@ -433,9 +492,12 @@ private fun IllustResults(
 @Composable
 private fun NovelResults(
     state: PixivSearchResultsState,
+    items: List<AlbumItem>,
+    workStates: LocalWorkStatesData,
     onOpenAlbum: (String) -> Unit,
     onSwitchTag: (String) -> Unit,
     onLoadMore: () -> Unit,
+    onCollectTag: (String) -> Unit = {},
 ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -444,7 +506,11 @@ private fun NovelResults(
     ) {
         if (state.fromTag && (state.tagHeader != null || state.tagHeaderLoading)) {
             item(key = "tag_header") {
-                ResultsTagHeader(state = state, onSwitchTag = onSwitchTag)
+                ResultsTagHeader(
+                    state = state,
+                    onSwitchTag = onSwitchTag,
+                    onCollectTag = onCollectTag,
+                )
             }
         }
         if (state.capped) {
@@ -452,13 +518,17 @@ private fun NovelResults(
                 CapNotice(state = state)
             }
         }
-        if (state.items.isEmpty()) {
+        if (items.isEmpty()) {
             item(key = "empty") {
                 EmptySection(stringResource(R.string.pixiv_search_empty))
             }
         }
-        items(state.items, key = { "${it.source}|${it.id}" }) { item ->
-            NovelRowCard(item = item, onClick = { onOpenAlbum(item.id) })
+        items(items, key = { "${it.source}|${it.id}" }) { item ->
+            NovelRowCard(
+                item = item,
+                onClick = { onOpenAlbum(item.id) },
+                status = workStates.badgeFor(item),
+            )
         }
         if (state.hasMore || state.loadMoreError != null) {
             item(key = "load_more") {
@@ -473,6 +543,7 @@ private fun ResultsTagHeader(
     state: PixivSearchResultsState,
     onSwitchTag: (String) -> Unit,
     modifier: Modifier = Modifier,
+    onCollectTag: (String) -> Unit = {},
 ) {
     if (!state.tagHeaderLoading && state.tagHeader == null) return
     Surface(
@@ -516,7 +587,11 @@ private fun ResultsTagHeader(
                         fontWeight = FontWeight.Medium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    SearchTagChips(tags = related, onClick = onSwitchTag)
+                    SearchTagChips(
+                        tags = related,
+                        onClick = onSwitchTag,
+                        onLongClick = onCollectTag,
+                    )
                 }
             }
         }
@@ -643,6 +718,8 @@ private fun FilterMenu(
     time: String,
     onSelectMode: (String) -> Unit,
     onSelectTime: (String) -> Unit,
+    hideDownloaded: Boolean,
+    onToggleHideDownloaded: () -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
     Box {
@@ -703,6 +780,21 @@ private fun FilterMenu(
                     },
                 )
             }
+            HorizontalDivider()
+            Text(
+                text = stringResource(R.string.filter_group_display),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+            )
+            FilterMenuItem(
+                label = stringResource(R.string.filter_hide_downloaded),
+                selected = hideDownloaded,
+                onClick = {
+                    expanded = false
+                    onToggleHideDownloaded()
+                },
+            )
         }
     }
 }

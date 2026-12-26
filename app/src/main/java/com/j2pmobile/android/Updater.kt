@@ -51,7 +51,8 @@ import kotlin.coroutines.cancellation.CancellationException
  * 检查更新时**并行**探测各源时延（[probeSources]）；拿到 Release 后由界面把候选下载地址
  * 连同时延一起列出来让用户自己选（[downloadOptions]）。下载时用户选中的源排在最前，
  * 它失败再依次换后面的源（[downloadFrom]），最后还有 GitHub 原址兜底。
- * 排序遵循「加速源优先」：加速源按时延升序排在前面，GitHub 原址固定排最后。
+ * 排序遵循「官方下载最前、加速源按时延随后、GitHub 原址最后」：官方下载走 Cloudflare R2
+ * 直链（文件名与 GitHub Release 资产名一致），旧 GitHub 源暂时保留做回退。
  * 探测接口只用于排序与展示，不代表查询一定失败 —— 走代理 / VPN 时首包慢，
  * 因此查询会「探测结果 → 官方 API 兜底」逐个真试。
  *
@@ -74,8 +75,14 @@ object Updater {
      */
     const val HOTFIX_MANIFEST_URL = "https://getproxy.wisadelz.cn/hotfix.json"
 
-    /** 启动公告地址（Kotlin 侧静默拉取，见 [com.j2pmobile.android.NoticeCenter]）。 */
-    const val NOTICE_URL = "https://getproxy.wisadelz.cn/notice.json"
+    /** 官方分发域（Cloudflare R2 自定义域）：公告与官方下载统一走这里。 */
+    const val R2_DIST_ORIGIN = "https://clovera.wisadelz.cn"
+
+    /** 官方安装包直链前缀（文件名与 GitHub Release 资产名一致）。 */
+    const val R2_RELEASE_BASE = "$R2_DIST_ORIGIN/api/release/"
+
+    /** 启动公告地址（R2 新链路；Kotlin 侧静默拉取，见 [com.j2pmobile.android.NoticeCenter]）。 */
+    const val NOTICE_URL = "$R2_DIST_ORIGIN/api/notice.json"
 
     /** 清单里本端的平台键（桌面端是 "windows"；两端清单文件是同一份）。 */
     private const val MANIFEST_PLATFORM = "android"
@@ -280,20 +287,27 @@ object Updater {
     }
 
     /**
-     * 列出可选的下载地址：**加速源在前，GitHub 原址最后兜底**。
+     * 列出可选的下载地址：**官方下载（Cloudflare R2 直链）固定排最前，加速源其次（按时延升序），
+     * GitHub 原址最后兜底**；旧 GitHub 源暂时保留。
      *
      * [available] 是本次检查已经探测好的结果（传进来就不必再探一遍）；界面只展示源站名
      * 与 [Candidate.latencyMs]（时延，未知为 -1），不展示拼接后的完整地址。
+     * [assetName] 为 GitHub Release 资产名，用于拼官方 R2 直链（默认取 [assetUrl] 最后一段）。
      */
     fun downloadOptions(
         assetUrl: String,
         available: List<Probed> = emptyList(),
         sources: List<Source> = defaultManifest().sources,
+        assetName: String = assetUrl.substringAfterLast('/'),
+        officialLabel: String = "官方下载",
     ): List<Candidate> {
         val latencies = available.associate { it.source.name to it.latencyMs }
         val ordered = available.map { it.source }.filter { it.prefix.isNotEmpty() }.toMutableList()
         sources.forEach { if (it.prefix.isNotEmpty() && it !in ordered) ordered += it }
         val items = mutableListOf<Candidate>()
+        if (assetName.isNotBlank()) {
+            items += Candidate(officialLabel, R2_RELEASE_BASE + assetName, -1L)
+        }
         ordered.forEach { source ->
             items += Candidate(source.name, source.prefix + assetUrl, latencies[source.name] ?: -1L)
         }

@@ -183,10 +183,42 @@ class PixivProvider(Provider):
         self._lock = threading.Lock()
         self._client = None
         self._key = None
-        self._cookie_header = ""   # 登录态挂载点（Batch 3 由账号记录填充）
+        self._cookie_header = ""   # 登录态 Cookie 头串（Batch 3 由 auth 从账号记录/登录提交挂载）
+        self._auth_loaded = False
+
+    # ---- 登录态挂载（Task 3.2） ----
+    def _ensure_auth(self):
+        """首次取客户端时从 ``account.dat`` 的 Pixiv 记录载入 Cookie（只读一次，失败按匿名）。"""
+        with self._lock:
+            if self._auth_loaded:
+                return
+        header = ""
+        try:
+            from core import account as account_mod
+            from . import auth as auth_mod
+            record = account_mod.load_provider_record("pixiv")
+            header = auth_mod.cookie_header_from_record(record) if record else ""
+        except Exception:
+            header = ""
+        with self._lock:
+            if not self._auth_loaded:
+                self._auth_loaded = True
+                if header and header != self._cookie_header:
+                    self._cookie_header = header
+                    self._key = None
+
+    def set_cookie(self, cookie_header):
+        """设置/清除当前 Pixiv 登录 Cookie 头串（空串=退出登录）；下次取客户端时重建会话。"""
+        header = str(cookie_header or "").strip()
+        with self._lock:
+            self._auth_loaded = True
+            if header != self._cookie_header:
+                self._cookie_header = header
+                self._key = None
 
     # ---- 客户端（按代理配置 / Cookie 变化重建） ----
     def client(self, conf=None):
+        self._ensure_auth()
         conf = conf if conf is not None else config_mod.load_conf()
         try:
             proxy = net.proxy_url(conf) or ""

@@ -32,11 +32,21 @@ account.dat 同级），加密方式复用 :mod:`core.account`（安卓优先 Ke
        "version": 1,
        "tag_folders": [{"id": "1", "name": "", "default": true, "created": 0}],
        "tags": [{"name": "巨乳", "folder_id": "1", "created": 0, "updated": 0}],
-       "history": [{"id": "1462837", "name": "...", "author": "...", "created": 0}]
+       "history": [{"id": "1462837", "name": "...", "author": "...", "created": 0}],
+       "later": [{"id": "1462837", "name": "...", "author": "...",
+                  "cover_url": "", "kind": "manga", "source": "jm", "created": 0}],
+       "progress": [{"source": "jm", "kind": "manga", "id": "1462837",
+                     "name": "...", "author": "...", "cover_url": "",
+                     "page": 0, "total": 20, "percent": 0.0,
+                     "finished": false, "online": true, "local_path": "",
+                     "updated": 0}]
      }
 
 - ``tags`` 与 ``history`` 都**按时间倒序**存（最新在最前）；超上限时从尾部
   （最早的一条）开始丢，即「覆盖最早的」。
+- ``later``（待读/稍后看）按 ``(source, id)`` 去重，重复加入提到最前，上限
+  :data:`LATER_LIMIT` 条；``progress``（继续阅读）按 ``(source, kind, id)`` 定位，
+  漫画记页码/总页数、小说记百分比，读完的条目在列表接口排到末尾。
 """
 
 import functools
@@ -59,6 +69,8 @@ def _norm_source(source):
 
 # 「全部」筛选项的 id（与收藏列表页的 FOLDER_ALL 一致）
 FOLDER_ALL = "0"
+# 标签收藏完整页的来源筛选项：全部来源（空串也视作全部）
+TAG_SOURCE_ALL = "all"
 # 首次使用自动建好的默认收藏夹
 DEFAULT_FOLDER_ID = "1"
 DEFAULT_FOLDER_NAME = "默认收藏夹"
@@ -70,6 +82,9 @@ TAG_PREVIEW = 8             # 账号页 tag 收藏预览条数
 HISTORY_PREVIEW = 9         # 账号页浏览历史预览条数
 TAG_PAGE_SIZE = 10          # tag 收藏完整页每页条数
 HISTORY_PAGE_SIZE = 18      # 浏览历史完整页每页条数
+LATER_LIMIT = 200           # 待读上限（Task 2.17 主人裁决④），超出丢最早
+LATER_PREVIEW = 4           # 账号页待读折叠菜单展开前 4 条（2×2 网格）
+CONTINUE_PREVIEW = 4        # 账号页继续阅读折叠菜单展开前 4 条（2×2 网格）
 
 # 所有对外函数都串行执行：本文件的操作都是「读整个文件 → 改 → 写回」，两个调用
 # 并发时后写的会覆盖前写的（丢更新），甚至撞在同一个临时文件上而报文件不存在。
@@ -100,7 +115,14 @@ def _empty():
         "tag_folders": [],
         "tags": [],
         "history": [],
+        "later": [],
+        "progress": [],
     }
+
+
+def _norm_kind(kind):
+    """阅读进度类别：小说固定 ``novel``，其余漫画阅读器一律归 ``manga``。"""
+    return "novel" if str(kind or "").strip().lower() == "novel" else "manga"
 
 
 def _normalize(data):
@@ -162,9 +184,77 @@ def _normalize(data):
             "author": str(row.get("author") or ""),
             "created": int(row.get("created") or 0),
             "source": source,
+            "cover_url": str(row.get("cover_url") or ""),
+            "kind": str(row.get("kind") or ""),
+            "r18": bool(row.get("r18")),
         })
     out["history"] = history[:HISTORY_LIMIT]
+
+    later = []
+    seen_later = set()
+    for row in data.get("later") or []:
+        if not isinstance(row, dict):
+            continue
+        album_id = str(row.get("id") or "").strip()
+        source = _norm_source(row.get("source"))
+        key = (source, album_id)
+        if not album_id or key in seen_later:
+            continue
+        seen_later.add(key)
+        later.append({
+            "id": album_id,
+            "name": str(row.get("name") or ""),
+            "author": str(row.get("author") or ""),
+            "cover_url": str(row.get("cover_url") or ""),
+            "kind": str(row.get("kind") or ""),
+            "source": source,
+            "created": int(row.get("created") or 0),
+            "r18": bool(row.get("r18")),
+        })
+    out["later"] = later[:LATER_LIMIT]
+
+    progress = []
+    seen_progress = set()
+    for row in data.get("progress") or []:
+        if not isinstance(row, dict):
+            continue
+        album_id = str(row.get("id") or "").strip()
+        source = _norm_source(row.get("source"))
+        kind = _norm_kind(row.get("kind"))
+        key = (source, kind, album_id)
+        if not album_id or key in seen_progress:
+            continue
+        seen_progress.add(key)
+        progress.append({
+            "source": source,
+            "kind": kind,
+            "id": album_id,
+            "name": str(row.get("name") or ""),
+            "author": str(row.get("author") or ""),
+            "cover_url": str(row.get("cover_url") or ""),
+            "page": max(0, int(row.get("page") or 0)),
+            "total": max(0, int(row.get("total") or 0)),
+            "percent": _clamp_percent(row.get("percent")),
+            "finished": bool(row.get("finished")),
+            "online": bool(row.get("online", True)),
+            "local_path": str(row.get("local_path") or ""),
+            "updated": int(row.get("updated") or 0),
+            "r18": bool(row.get("r18")),
+        })
+    out["progress"] = progress
     return out
+
+
+def _clamp_percent(value):
+    try:
+        number = float(value or 0)
+    except (TypeError, ValueError):
+        number = 0.0
+    if number < 0.0:
+        return 0.0
+    if number > 1.0:
+        return 1.0
+    return number
 
 
 def _ensure_default_folder(data):
@@ -242,6 +332,8 @@ def _tag_json(data, tag):
         "folder_id": tag["folder_id"],
         "folder_name": _folder_names(data).get(tag["folder_id"], ""),
         "source": tag.get("source") or DEFAULT_SOURCE,
+        # 收藏时间（秒）：完整页「收藏于 yyyy-MM-dd」副信息用
+        "created": int(tag.get("created") or 0),
     }
 
 
@@ -317,13 +409,18 @@ def tag_preview(limit=TAG_PREVIEW):
 
 
 @_serialized
-def tag_page(page=1, folder_id=FOLDER_ALL):
-    """tag 收藏完整页的一页（可按收藏夹过滤），附全部收藏夹供界面选择。"""
+def tag_page(page=1, folder_id=FOLDER_ALL, source=TAG_SOURCE_ALL):
+    """tag 收藏完整页的一页（可按收藏夹与来源过滤），附全部收藏夹供界面选择。"""
     data = _load()
     folder_id = str(folder_id or FOLDER_ALL)
+    source = str(source or "").strip().lower()
     items = data["tags"]
     if folder_id != FOLDER_ALL:
         items = [tag for tag in items if tag["folder_id"] == folder_id]
+    if source and source != TAG_SOURCE_ALL:
+        wanted = _norm_source(source)
+        items = [tag for tag in items
+                 if (tag.get("source") or DEFAULT_SOURCE) == wanted]
     total = len(items)
     page = max(1, int(page))
     start = (page - 1) * TAG_PAGE_SIZE
@@ -341,8 +438,13 @@ def tag_page(page=1, folder_id=FOLDER_ALL):
 # ---------------------------------------------------------------------------
 
 @_serialized
-def history_add(album_id, name="", author="", source=DEFAULT_SOURCE):
-    """记录一次本子浏览：同 ``(source, id)`` 已存在就更新信息并提到最前，超出上限丢最早的。"""
+def history_add(album_id, name="", author="", source=DEFAULT_SOURCE, cover_url="", kind="",
+                r18=None):
+    """记录一次本子浏览：同 ``(source, id)`` 已存在就更新信息并提到最前，超出上限丢最早的。
+
+    ``cover_url`` / ``kind`` 可选：Task 2.17 起详情页顺手带上，供待读/继续阅读列表复用元数据。
+    ``r18`` 为 None 时保留旧记录的值（旧调用方不会把 True 冲成 False）。
+    """
     album_id = str(album_id or "").strip()
     if not album_id:
         return False
@@ -353,11 +455,16 @@ def history_add(album_id, name="", author="", source=DEFAULT_SOURCE):
                      and row.get("source", DEFAULT_SOURCE) == source), None)
     name = str(name or "").strip() or (previous or {}).get("name", "")
     author = str(author or "").strip() or (previous or {}).get("author", "")
+    cover_url = str(cover_url or "").strip() or (previous or {}).get("cover_url", "")
+    kind = str(kind or "").strip() or (previous or {}).get("kind", "")
+    row_r18 = (bool(r18) if r18 is not None
+               else bool((previous or {}).get("r18", False)))
     data["history"] = [row for row in data["history"]
                        if not (row["id"] == album_id
                                and row.get("source", DEFAULT_SOURCE) == source)]
     data["history"].insert(0, {"id": album_id, "name": name, "author": author,
-                               "created": _now(), "source": source})
+                               "created": _now(), "source": source,
+                               "cover_url": cover_url, "kind": kind, "r18": row_r18})
     del data["history"][HISTORY_LIMIT:]
     _save(data)
     return True
@@ -371,11 +478,23 @@ def history_preview(limit=HISTORY_PREVIEW):
 
 
 @_serialized
-def history_page(page=1, keyword=""):
-    """浏览历史完整页的一页；关键词按本子 ID / 名称 / 作者匹配。"""
+def history_keys():
+    """全部浏览历史的 ``source|id`` 键（本地状态标记「已读」用）。"""
+    data = _load()
+    return ["%s|%s" % (row.get("source", DEFAULT_SOURCE), row["id"])
+            for row in data["history"] if row.get("id")]
+
+
+@_serialized
+def history_page(page=1, keyword="", source=""):
+    """浏览历史完整页的一页；关键词按本子 ID / 名称 / 作者匹配，可按来源筛选（空=全部）。"""
     data = _load()
     keyword = str(keyword or "").strip().lower()
+    source = str(source or "").strip().lower()
     items = data["history"]
+    if source:
+        items = [row for row in items
+                 if row.get("source", DEFAULT_SOURCE) == _norm_source(source)]
     if keyword:
         items = [row for row in items
                  if keyword in row["name"].lower()
@@ -390,6 +509,205 @@ def history_page(page=1, keyword=""):
         "page": page,
         "page_size": HISTORY_PAGE_SIZE,
     }
+
+
+# ---------------------------------------------------------------------------
+# 待读 / 稍后看（Task 2.17 主人裁决③④⑤；本地存储，按 (source, id) 去重，上限 200）
+# ---------------------------------------------------------------------------
+
+@_serialized
+def later_add(album_id, name="", author="", cover_url="", kind="", source=DEFAULT_SOURCE,
+              r18=None):
+    """加入待读：重复加入提到最前并补全元数据，超出 :data:`LATER_LIMIT` 丢最早的。
+
+    ``r18`` 为 None 时保留旧记录的值（旧调用方不会把 True 冲成 False）。
+    """
+    album_id = str(album_id or "").strip()
+    if not album_id:
+        return False
+    source = _norm_source(source)
+    data = _load()
+    previous = next((row for row in data["later"]
+                     if row["id"] == album_id
+                     and row.get("source", DEFAULT_SOURCE) == source), None)
+    name = str(name or "").strip() or (previous or {}).get("name", "")
+    author = str(author or "").strip() or (previous or {}).get("author", "")
+    cover_url = str(cover_url or "").strip() or (previous or {}).get("cover_url", "")
+    kind = str(kind or "").strip() or (previous or {}).get("kind", "")
+    row_r18 = (bool(r18) if r18 is not None
+               else bool((previous or {}).get("r18", False)))
+    data["later"] = [row for row in data["later"]
+                     if not (row["id"] == album_id
+                             and row.get("source", DEFAULT_SOURCE) == source)]
+    data["later"].insert(0, {"id": album_id, "name": name, "author": author,
+                             "cover_url": cover_url, "kind": kind,
+                             "source": source, "created": _now(), "r18": row_r18})
+    del data["later"][LATER_LIMIT:]
+    _save(data)
+    return True
+
+
+@_serialized
+def later_remove(album_id, source=DEFAULT_SOURCE):
+    """移出待读（按来源定位）；原本就不存在时返回 False。"""
+    album_id = str(album_id or "").strip()
+    if not album_id:
+        return False
+    source = _norm_source(source)
+    data = _load()
+    remaining = [row for row in data["later"]
+                 if not (row["id"] == album_id
+                         and row.get("source", DEFAULT_SOURCE) == source)]
+    if len(remaining) == len(data["later"]):
+        return False
+    data["later"] = remaining
+    _save(data)
+    return True
+
+
+@_serialized
+def later_keys():
+    """全部待读条目的 ``source|id`` 键（详情页双态按钮判定用）。"""
+    data = _load()
+    return ["%s|%s" % (row.get("source", DEFAULT_SOURCE), row["id"])
+            for row in data["later"] if row.get("id")]
+
+
+@_serialized
+def later_list(limit=0):
+    """待读列表（最新在前）；``limit>0`` 时只取前若干条（账号页预览 4 条）。"""
+    data = _load()
+    rows = list(data["later"])
+    if int(limit) > 0:
+        rows = rows[:int(limit)]
+    return rows
+
+
+# ---------------------------------------------------------------------------
+# 阅读进度 / 继续阅读（Task 2.17 主人裁决⑥⑦）
+#
+# 漫画阅读器按 source|albumId 记页码（0 起）/ 总页数；小说阅读器记百分比（0..1）。
+# 读完口径：漫画读到末页 / 小说达到 100%（显示四舍五入为 100%，即 >= 0.995）；
+# 一旦标为已读完就不再回退，列表里排到末尾保留展示。
+# ---------------------------------------------------------------------------
+
+def _progress_done(kind, page, total, percent):
+    if _norm_kind(kind) == "novel":
+        return float(percent or 0.0) >= 0.995
+    return int(total or 0) > 0 and int(page or 0) >= int(total) - 1
+
+
+def _find_meta(data, source, album_id):
+    """从待读 / 历史里取已有元数据（标题 / 作者 / 封面 / 类型），找不到返回空字典。"""
+    for row in data.get("later") or []:
+        if row.get("id") == album_id and row.get("source", DEFAULT_SOURCE) == source:
+            return row
+    for row in data.get("history") or []:
+        if row.get("id") == album_id and row.get("source", DEFAULT_SOURCE) == source:
+            return row
+    return {}
+
+
+@_serialized
+def progress_save(source, kind, album_id, page=-1, total=-1, percent=-1.0,
+                  name="", author="", cover_url="", online=True, local_path="",
+                  r18=None):
+    """写入 / 更新一条阅读进度（按 ``(source, kind, id)`` 定位）。
+
+    ``page``/``total``/``percent`` 传负数表示保留原值；返回保存后的行（失败返回 None）。
+    ``r18`` 为 None 时保留旧记录 / 待读 / 历史里的值（旧调用方不会把 True 冲成 False）。
+    """
+    album_id = str(album_id or "").strip()
+    if not album_id:
+        return None
+    source = _norm_source(source)
+    kind = _norm_kind(kind)
+    data = _load()
+    key = (source, kind, album_id)
+    previous = next((row for row in data["progress"]
+                     if (row["source"], _norm_kind(row["kind"]), row["id"]) == key), None)
+    meta = _find_meta(data, source, album_id)
+
+    row_page = int(previous["page"] if previous else 0)
+    row_total = int(previous["total"] if previous else 0)
+    row_percent = float(previous["percent"] if previous else 0.0)
+    if int(page) >= 0:
+        row_page = int(page)
+    if int(total) >= 0:
+        row_total = int(total)
+    if float(percent) >= 0:
+        row_percent = _clamp_percent(percent)
+    if row_total > 0:
+        row_page = min(row_page, row_total - 1)
+    row_page = max(0, row_page)
+
+    row_name = (str(name or "").strip()
+                or (previous or {}).get("name", "")
+                or meta.get("name", ""))
+    row_author = (str(author or "").strip()
+                  or (previous or {}).get("author", "")
+                  or meta.get("author", ""))
+    row_cover = (str(cover_url or "").strip()
+                 or (previous or {}).get("cover_url", "")
+                 or meta.get("cover_url", ""))
+    row_local = (str(local_path or "").strip()
+                 or (previous or {}).get("local_path", ""))
+    row_r18 = (bool(r18) if r18 is not None
+               else bool((previous or {}).get("r18", False) or meta.get("r18", False)))
+    finished = bool((previous or {}).get("finished")) or _progress_done(
+        kind, row_page, row_total, row_percent)
+    row = {
+        "source": source,
+        "kind": kind,
+        "id": album_id,
+        "name": row_name,
+        "author": row_author,
+        "cover_url": row_cover,
+        "page": row_page,
+        "total": max(0, row_total),
+        "percent": _clamp_percent(row_percent),
+        "finished": finished,
+        "online": bool(online) if local_path in (None, "") else False,
+        "local_path": row_local,
+        "updated": int(time.time() * 1000),
+        "r18": row_r18,
+    }
+    data["progress"] = [r for r in data["progress"]
+                        if (r["source"], _norm_kind(r["kind"]), r["id"]) != key]
+    data["progress"].insert(0, row)
+    _save(data)
+    return row
+
+
+@_serialized
+def progress_remove(source, kind, album_id):
+    """移除一条阅读进度（继续阅读里的移除按钮）；原本不存在返回 False。"""
+    album_id = str(album_id or "").strip()
+    if not album_id:
+        return False
+    source = _norm_source(source)
+    kind = _norm_kind(kind)
+    data = _load()
+    remaining = [row for row in data["progress"]
+                 if (row["source"], _norm_kind(row["kind"]), row["id"])
+                 != (source, kind, album_id)]
+    if len(remaining) == len(data["progress"]):
+        return False
+    data["progress"] = remaining
+    _save(data)
+    return True
+
+
+@_serialized
+def progress_list(limit=0):
+    """继续阅读列表：未读完在前、已读完在末尾，两组内按最近阅读时间倒序。"""
+    data = _load()
+    rows = sorted(data["progress"],
+                  key=lambda row: (1 if row.get("finished") else 0,
+                                   -int(row.get("updated") or 0)))
+    if int(limit) > 0:
+        rows = rows[:int(limit)]
+    return rows
 
 
 # ---------------------------------------------------------------------------
@@ -623,6 +941,9 @@ def apply_cloud(mode, cloud):
     keep_tags = [t for t in data["tags"] if t.get("source", DEFAULT_SOURCE) != DEFAULT_SOURCE]
     keep_history = [h for h in data["history"]
                     if h.get("source", DEFAULT_SOURCE) != DEFAULT_SOURCE]
+    # 待读 / 阅读进度是纯本地字段，云同步不认识也不改动：合并后原样保留
+    keep_later = list(data["later"])
+    keep_progress = list(data["progress"])
     local_jm = dict(data)
     local_jm["tags"] = [t for t in data["tags"]
                         if t.get("source", DEFAULT_SOURCE) == DEFAULT_SOURCE]
@@ -636,6 +957,8 @@ def apply_cloud(mode, cloud):
     out["tags"] = sorted(out["tags"] + keep_tags, key=lambda t: t["updated"], reverse=True)
     out["history"] = sorted(out["history"] + keep_history,
                             key=lambda h: h["created"], reverse=True)
+    out["later"] = keep_later
+    out["progress"] = keep_progress
     out = _normalize(out)
     _ensure_default_folder(out)
     _save(out)

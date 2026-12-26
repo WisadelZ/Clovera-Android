@@ -76,6 +76,8 @@ class PixivAlbum(object):
         self.name = str(detail.get("illustTitle") or detail.get("title") or "")
         self.illust_type = int(detail.get("illustType") or 0)
         self.is_animated = self.illust_type == 2
+        # 是否 R18（安全模式用）：复用本次已取回的详情（xRestrict > 0），不额外联网
+        self.is_r18 = int(detail.get("xRestrict") or 0) > 0
         page_count = int(detail.get("pageCount") or len(pages))
         if pages and len(pages) < page_count:
             page_count = len(pages)

@@ -48,6 +48,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -60,6 +61,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.j2pmobile.android.ApiBridge
 import com.j2pmobile.android.ApiResult
+import com.j2pmobile.android.LocalWorkStatesData
 import com.j2pmobile.android.MediaKind
 import com.j2pmobile.android.PixivHomeIllustData
 import com.j2pmobile.android.PixivHomeMangaData
@@ -67,6 +69,7 @@ import com.j2pmobile.android.PixivHomeNovelData
 import com.j2pmobile.android.R
 import com.j2pmobile.android.ui.components.CategoryCell
 import com.j2pmobile.android.ui.components.EmptySection
+import com.j2pmobile.android.ui.components.HideDownloadedChip
 import com.j2pmobile.android.ui.components.HomeSectionHeader
 import com.j2pmobile.android.ui.components.HorizontalWorkCard
 import com.j2pmobile.android.ui.components.ImageFirstWorkCard
@@ -74,8 +77,10 @@ import com.j2pmobile.android.ui.components.NovelNewCard
 import com.j2pmobile.android.ui.components.NovelRankCard
 import com.j2pmobile.android.ui.components.NovelRowCard
 import com.j2pmobile.android.ui.components.NovelRowSkeleton
+import com.j2pmobile.android.ui.components.SfwChip
 import com.j2pmobile.android.ui.components.SkeletonBox
 import com.j2pmobile.android.ui.components.TagChip
+import com.j2pmobile.android.ui.components.TagCollectDialog
 import com.j2pmobile.android.ui.components.WorkCardSkeleton
 import com.j2pmobile.android.ui.components.formatCount
 import kotlinx.coroutines.launch
@@ -128,12 +133,23 @@ class PixivExploreState {
 fun PixivExploreScreen(
     state: PixivExploreState,
     onOpenAlbum: (String) -> Unit,
+    /** 小说卡片点击：进入小说详情页（缺省回落 [onOpenAlbum] 兼容旧调用）。 */
+    onOpenNovel: (String) -> Unit = onOpenAlbum,
     onOpenRanking: (String) -> Unit,
     /** 热门标签点击：标签词 + 目标默认分类（插画/漫画/小说）。 */
     onOpenTagSearch: (String, String) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier,
+    workStates: LocalWorkStatesData = LocalWorkStatesData(),
+    hideDownloaded: Boolean = false,
+    onToggleHideDownloaded: (() -> Unit)? = null,
+    /** Pixiv 安全模式（Task 2.19）：仅过滤 Pixiv 来源的 R18 内容。 */
+    sfwEnabled: Boolean = false,
+    onToggleSfw: (() -> Unit)? = null,
+    onPixivError: PixivErrorReporter? = null,
 ) {
     val scope = rememberCoroutineScope()
+    // Task 2.18：热门标签长按收藏（弹与禁漫同款的收藏夹选择弹窗，点击仍跳标签搜索）
+    var collectTag by remember { mutableStateOf<String?>(null) }
 
     fun loadIllust() {
         if (state.illust.loading) return
@@ -142,9 +158,12 @@ fun PixivExploreScreen(
         scope.launch {
             val result = ApiBridge.pixivHomeIllust()
             if (token != state.epoch) return@launch
-            state.illust = when (result) {
-                is ApiResult.Ok -> PixivHomeLoad(data = result.value)
-                is ApiResult.Err -> PixivHomeLoad(error = result.message)
+            when (result) {
+                is ApiResult.Ok -> state.illust = PixivHomeLoad(data = result.value)
+                is ApiResult.Err -> {
+                    state.illust = PixivHomeLoad(error = result.message)
+                    onPixivError?.invoke(result) { loadIllust() }
+                }
             }
         }
     }
@@ -156,9 +175,12 @@ fun PixivExploreScreen(
         scope.launch {
             val result = ApiBridge.pixivHomeManga()
             if (token != state.epoch) return@launch
-            state.manga = when (result) {
-                is ApiResult.Ok -> PixivHomeLoad(data = result.value)
-                is ApiResult.Err -> PixivHomeLoad(error = result.message)
+            when (result) {
+                is ApiResult.Ok -> state.manga = PixivHomeLoad(data = result.value)
+                is ApiResult.Err -> {
+                    state.manga = PixivHomeLoad(error = result.message)
+                    onPixivError?.invoke(result) { loadManga() }
+                }
             }
         }
     }
@@ -170,9 +192,12 @@ fun PixivExploreScreen(
         scope.launch {
             val result = ApiBridge.pixivHomeNovel()
             if (token != state.epoch) return@launch
-            state.novel = when (result) {
-                is ApiResult.Ok -> PixivHomeLoad(data = result.value)
-                is ApiResult.Err -> PixivHomeLoad(error = result.message)
+            when (result) {
+                is ApiResult.Ok -> state.novel = PixivHomeLoad(data = result.value)
+                is ApiResult.Err -> {
+                    state.novel = PixivHomeLoad(error = result.message)
+                    onPixivError?.invoke(result) { loadNovel() }
+                }
             }
         }
     }
@@ -187,7 +212,10 @@ fun PixivExploreScreen(
             if (token != state.epoch) return@launch
             when (result) {
                 is ApiResult.Ok -> state.illust = state.illust.copy(data = result.value)
-                is ApiResult.Err -> state.illustRefreshError = result.message
+                is ApiResult.Err -> {
+                    state.illustRefreshError = result.message
+                    onPixivError?.invoke(result) { refreshIllust() }
+                }
             }
             state.illustRefreshing = false
         }
@@ -216,6 +244,23 @@ fun PixivExploreScreen(
             selected = state.category,
             onSelect = state::selectCategory,
         )
+        if (onToggleSfw != null || onToggleHideDownloaded != null) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 12.dp, end = 12.dp, bottom = 4.dp),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (onToggleSfw != null) {
+                    SfwChip(checked = sfwEnabled, onToggle = onToggleSfw)
+                    if (onToggleHideDownloaded != null) Spacer(Modifier.width(8.dp))
+                }
+                if (onToggleHideDownloaded != null) {
+                    HideDownloadedChip(checked = hideDownloaded, onToggle = onToggleHideDownloaded)
+                }
+            }
+        }
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 16.dp),
@@ -227,13 +272,21 @@ fun PixivExploreScreen(
                     onOpenRanking = onOpenRanking,
                     onOpenTagSearch = onOpenTagSearch,
                     onRetry = ::loadManga,
+                    workStates = workStates,
+                    hideDownloaded = hideDownloaded,
+                    sfw = sfwEnabled,
+                    onCollectTag = { collectTag = it },
                 )
                 MediaKind.NOVEL -> novelSections(
                     state = state,
-                    onOpenAlbum = onOpenAlbum,
+                    onOpenAlbum = onOpenNovel,
                     onOpenRanking = onOpenRanking,
                     onOpenTagSearch = onOpenTagSearch,
                     onRetry = ::loadNovel,
+                    workStates = workStates,
+                    hideDownloaded = hideDownloaded,
+                    sfw = sfwEnabled,
+                    onCollectTag = { collectTag = it },
                 )
                 else -> illustSections(
                     state = state,
@@ -242,9 +295,16 @@ fun PixivExploreScreen(
                     onOpenTagSearch = onOpenTagSearch,
                     onRetry = ::loadIllust,
                     onRefresh = ::refreshIllust,
+                    workStates = workStates,
+                    hideDownloaded = hideDownloaded,
+                    sfw = sfwEnabled,
+                    onCollectTag = { collectTag = it },
                 )
             }
         }
+    }
+    collectTag?.let { tag ->
+        TagCollectDialog(tagName = tag, source = "pixiv", onDismiss = { collectTag = null })
     }
 }
 
@@ -308,6 +368,10 @@ private fun LazyListScope.illustSections(
     onOpenTagSearch: (String, String) -> Unit,
     onRetry: () -> Unit,
     onRefresh: () -> Unit,
+    workStates: LocalWorkStatesData,
+    hideDownloaded: Boolean,
+    sfw: Boolean = false,
+    onCollectTag: (String) -> Unit = {},
 ) {
     val load = state.illust
     val data = load.data
@@ -328,16 +392,19 @@ private fun LazyListScope.illustSections(
             onAction = { onOpenRanking(MediaKind.ILLUST) },
         )
     }
+    val ranking = workStates.filterVisible(data.ranking, hideDownloaded, sfw)
+    val recommend = workStates.filterVisible(data.recommend, hideDownloaded, sfw)
     item {
-        if (data.ranking.isEmpty()) {
+        if (ranking.isEmpty()) {
             EmptySection(stringResource(R.string.pixiv_home_empty_section))
         } else {
             LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                items(data.ranking, key = { "rank_${it.source}_${it.id}" }) { item ->
+                items(ranking, key = { "rank_${it.source}_${it.id}" }) { item ->
                     HorizontalWorkCard(
                         item = item,
                         onClick = { onOpenAlbum(item.id) },
                         width = 148.dp,
+                        status = workStates.badgeFor(item),
                     )
                 }
             }
@@ -361,12 +428,12 @@ private fun LazyListScope.illustSections(
             )
         }
     }
-    if (data.recommend.isEmpty()) {
+    if (recommend.isEmpty()) {
         item { EmptySection(stringResource(R.string.pixiv_home_empty_section)) }
     } else {
         item {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                data.recommend.chunked(2).forEach { row ->
+                recommend.chunked(2).forEach { row ->
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -376,6 +443,7 @@ private fun LazyListScope.illustSections(
                                 item = item,
                                 onClick = { onOpenAlbum(item.id) },
                                 modifier = Modifier.weight(1f),
+                                status = workStates.badgeFor(item),
                             )
                         }
                         if (row.size == 1) Spacer(Modifier.weight(1f))
@@ -403,6 +471,7 @@ private fun LazyListScope.illustSections(
                     TagChip(
                         text = tag,
                         onClick = { onOpenTagSearch(tag, MediaKind.ILLUST) },
+                        onLongClick = { onCollectTag(tag) },
                     )
                 }
             }
@@ -417,6 +486,10 @@ private fun LazyListScope.mangaSections(
     onOpenRanking: (String) -> Unit,
     onOpenTagSearch: (String, String) -> Unit,
     onRetry: () -> Unit,
+    workStates: LocalWorkStatesData,
+    hideDownloaded: Boolean,
+    sfw: Boolean = false,
+    onCollectTag: (String) -> Unit = {},
 ) {
     val load = state.manga
     val data = load.data
@@ -437,16 +510,18 @@ private fun LazyListScope.mangaSections(
             onAction = { onOpenRanking(MediaKind.MANGA) },
         )
     }
+    val ranking = workStates.filterVisible(data.ranking, hideDownloaded, sfw)
     item {
-        if (data.ranking.isEmpty()) {
+        if (ranking.isEmpty()) {
             EmptySection(stringResource(R.string.pixiv_home_empty_section))
         } else {
             LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                items(data.ranking, key = { "rank_${it.source}_${it.id}" }) { item ->
+                items(ranking, key = { "rank_${it.source}_${it.id}" }) { item ->
                     HorizontalWorkCard(
                         item = item,
                         onClick = { onOpenAlbum(item.id) },
                         width = 148.dp,
+                        status = workStates.badgeFor(item),
                     )
                 }
             }
@@ -487,7 +562,11 @@ private fun LazyListScope.mangaSections(
         )
     }
     item {
-        val works = data.editorRecommend.mapNotNull { it.work }.ifEmpty { data.recommend }
+        val works = workStates.filterVisible(
+            data.editorRecommend.mapNotNull { it.work }.ifEmpty { data.recommend },
+            hideDownloaded,
+            sfw,
+        )
         if (works.isEmpty()) {
             EmptySection(stringResource(R.string.pixiv_home_empty_section))
         } else {
@@ -497,6 +576,7 @@ private fun LazyListScope.mangaSections(
                         item = item,
                         onClick = { onOpenAlbum(item.id) },
                         width = 132.dp,
+                        status = workStates.badgeFor(item),
                     )
                 }
             }
@@ -521,6 +601,7 @@ private fun LazyListScope.mangaSections(
                     TagChip(
                         text = group.tag,
                         onClick = { onOpenTagSearch(group.tag, MediaKind.MANGA) },
+                        onLongClick = { onCollectTag(group.tag) },
                     )
                 }
             }
@@ -535,6 +616,10 @@ private fun LazyListScope.novelSections(
     onOpenRanking: (String) -> Unit,
     onOpenTagSearch: (String, String) -> Unit,
     onRetry: () -> Unit,
+    workStates: LocalWorkStatesData,
+    hideDownloaded: Boolean,
+    sfw: Boolean = false,
+    onCollectTag: (String) -> Unit = {},
 ) {
     val load = state.novel
     val data = load.data
@@ -555,16 +640,20 @@ private fun LazyListScope.novelSections(
             onAction = { onOpenRanking(MediaKind.NOVEL) },
         )
     }
+    val ranking = workStates.filterVisible(data.ranking, hideDownloaded, sfw)
+    val recommend = workStates.filterVisible(data.recommend, hideDownloaded, sfw)
+    val newNovels = workStates.filterVisible(data.newNovels, hideDownloaded, sfw)
     item {
-        if (data.ranking.isEmpty()) {
+        if (ranking.isEmpty()) {
             EmptySection(stringResource(R.string.pixiv_home_empty_section))
         } else {
             LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                items(data.ranking, key = { "nrank_${it.source}_${it.id}" }) { item ->
+                items(ranking, key = { "nrank_${it.source}_${it.id}" }) { item ->
                     NovelRankCard(
                         item = item,
                         onClick = { onOpenAlbum(item.id) },
                         width = 152.dp,
+                        status = workStates.badgeFor(item),
                     )
                 }
             }
@@ -576,17 +665,18 @@ private fun LazyListScope.novelSections(
             modifier = Modifier.padding(top = 12.dp),
         )
     }
-    if (data.recommend.isEmpty()) {
+    if (recommend.isEmpty()) {
         item { EmptySection(stringResource(R.string.pixiv_home_empty_section)) }
     } else {
         itemsIndexed(
-            items = data.recommend,
+            items = recommend,
             key = { _, item -> "nrec_${item.source}_${item.id}" },
         ) { _, item ->
             NovelRowCard(
                 item = item,
                 onClick = { onOpenAlbum(item.id) },
                 modifier = Modifier.padding(bottom = 10.dp),
+                status = workStates.badgeFor(item),
             )
         }
     }
@@ -597,15 +687,16 @@ private fun LazyListScope.novelSections(
         )
     }
     item {
-        if (data.newNovels.isEmpty()) {
+        if (newNovels.isEmpty()) {
             EmptySection(stringResource(R.string.pixiv_home_empty_section))
         } else {
             LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                items(data.newNovels, key = { "nnew_${it.source}_${it.id}" }) { item ->
+                items(newNovels, key = { "nnew_${it.source}_${it.id}" }) { item ->
                     NovelNewCard(
                         item = item,
                         onClick = { onOpenAlbum(item.id) },
                         width = 132.dp,
+                        status = workStates.badgeFor(item),
                     )
                 }
             }
@@ -632,6 +723,7 @@ private fun LazyListScope.novelSections(
                         text = name,
                         count = count,
                         onClick = { onOpenTagSearch(item.tag, MediaKind.NOVEL) },
+                        onLongClick = { onCollectTag(item.tag) },
                     )
                 }
             }

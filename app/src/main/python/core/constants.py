@@ -26,7 +26,8 @@ APP_VERSION = "v2.6.2"
 # 软件更新清单由 Kotlin 侧 Updater 消费；补丁清单与公告由 Python / Kotlin 分别消费。
 UPDATE_MANIFEST_URL = "https://getproxy.wisadelz.cn/update.json"
 HOTFIX_MANIFEST_URL = "https://getproxy.wisadelz.cn/hotfix.json"
-NOTICE_URL = "https://getproxy.wisadelz.cn/notice.json"
+# 公告直接取 Cloudflare R2 新链路，不再保留旧 getproxy 路径。
+NOTICE_URL = "https://clovera.wisadelz.cn/api/notice.json"
 
 # 资源版本基线：未安装任何热更补丁时的资源版本（单调递增的整数）
 RES_VERSION_BASE = 1

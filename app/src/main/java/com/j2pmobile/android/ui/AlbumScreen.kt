@@ -83,6 +83,7 @@ import com.j2pmobile.android.CommentItem
 import com.j2pmobile.android.DownloadJob
 import com.j2pmobile.android.DownloadMode
 import com.j2pmobile.android.FavoriteFolder
+import com.j2pmobile.android.LocalWorkStatesData
 import com.j2pmobile.android.LogBridge
 import com.j2pmobile.android.PreviewPageMeta
 import com.j2pmobile.android.R
@@ -163,6 +164,16 @@ fun AlbumScreen(
     onOpenRelatedAlbum: (String) -> Unit = {},
     /** Pixiv 详情点作者头像/作者名/「查看个人简介」：进入画师主页（uid）。 */
     onOpenArtist: (String) -> Unit = {},
+    /** Pixiv 详情「查看系列」（Task 5.3）：进入系列页（系列 ID）。 */
+    onOpenSeries: (String) -> Unit = {},
+    /** 本地状态标记快照（Pixiv 详情内嵌作者作品 / 相关推荐用；JM 不受影响）。 */
+    workStates: LocalWorkStatesData = LocalWorkStatesData(),
+    /** 「隐藏已下载」开关（仅 Pixiv 详情内嵌列表参与过滤）。 */
+    hideDownloaded: Boolean = false,
+    /** Pixiv 安全模式兜底弹窗选「取消」后回到上一页（由外壳注入）。 */
+    onSfwBlockedCancel: () -> Unit = {},
+    /** 统一错误回退弹窗上报（Task 3.4）：Pixiv 详情页透传给 PixivAlbumScreen。 */
+    onPixivError: PixivErrorReporter? = null,
 ) {
     if (source == "pixiv") {
         PixivAlbumScreen(
@@ -174,7 +185,12 @@ fun AlbumScreen(
             onOpenPixivTag = onPixivTag,
             onOpenRelatedAlbum = onOpenRelatedAlbum,
             onOpenArtist = onOpenArtist,
+            onOpenSeries = onOpenSeries,
             modifier = modifier,
+            workStates = workStates,
+            hideDownloaded = hideDownloaded,
+            onSfwBlockedCancel = onSfwBlockedCancel,
+            onPixivError = onPixivError,
         )
     } else {
         JmAlbumScreen(
@@ -223,6 +239,8 @@ private fun JmAlbumScreen(
     var loadError by remember(cacheKey) { mutableStateOf<String?>(null) }
     var favorited by remember(cacheKey) { mutableStateOf(cachedDetail?.favorited ?: false) }
     var liked by remember(cacheKey) { mutableStateOf(cachedDetail?.liked ?: false) }
+    // 待读状态（Task 2.17：详情「加入待读 ↔ 移出待读」双态按钮）
+    var inLater by remember(cacheKey) { mutableStateOf(false) }
     var likesText by remember(cacheKey) { mutableStateOf(cachedDetail?.likes.orEmpty()) }
     var likeLoading by remember(cacheKey) { mutableStateOf(false) }
     var browseLoading by remember(cacheKey) { mutableStateOf(false) }
@@ -332,6 +350,14 @@ private fun JmAlbumScreen(
                 is ApiResult.Err -> Unit
             }
             titlesLoading = false
+        }
+    }
+
+    // 待读初始态（Task 2.17）：按 source|id 判定是否已在待读
+    LaunchedEffect(cacheKey) {
+        when (val result = ApiBridge.laterKeys()) {
+            is ApiResult.Ok -> inLater = result.value.contains("$source|$albumId")
+            is ApiResult.Err -> Unit
         }
     }
 
@@ -609,6 +635,41 @@ private fun JmAlbumScreen(
         }
     }
 
+    /** 加入 / 移出待读（Task 2.17）：按 source|id 切换，成功切换按钮态，失败在状态行提示。 */
+    fun toggleLater() {
+        scope.launch {
+            if (inLater) {
+                when (val result = ApiBridge.laterRemove(albumId, source)) {
+                    is ApiResult.Ok -> {
+                        inLater = false
+                        setStatus(R.string.shelf_removed, StatusKind.OK)
+                    }
+
+                    is ApiResult.Err -> setStatus(
+                        R.string.status_error_hint, StatusKind.ERR, result.message
+                    )
+                }
+            } else {
+                val info = detail
+                when (
+                    val result = ApiBridge.laterAdd(
+                        albumId = albumId,
+                        name = info?.title.orEmpty(),
+                        author = info?.author.orEmpty(),
+                        coverUrl = info?.coverUrl.orEmpty(),
+                        kind = "manga",
+                        source = source,
+                    )
+                ) {
+                    is ApiResult.Ok -> inLater = true
+                    is ApiResult.Err -> setStatus(
+                        R.string.status_error_hint, StatusKind.ERR, result.message
+                    )
+                }
+            }
+        }
+    }
+
     /** 重新拉一次本子详情（章节列表还没就绪时用），失败只记错误不弹窗。 */
     fun reloadDetail() {
         scope.launch {
@@ -853,23 +914,42 @@ private fun JmAlbumScreen(
                     )
                 }
             }
-            // 在线浏览独占一行：这是详情页最常用的动作，按钮做大一点
-            OutlinedButton(
-                onClick = { browseOnline() },
-                enabled = !browseLoading,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                if (browseLoading) {
-                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                } else {
+            // 在线浏览 + 待读（Task 2.17）：最常用的阅读动作并排，待读为双态按钮
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = { browseOnline() },
+                    enabled = !browseLoading,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    if (browseLoading) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    } else {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_browse),
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    Text(stringResource(R.string.btn_browse), maxLines = 1)
+                }
+                OutlinedButton(
+                    onClick = { toggleLater() },
+                    modifier = Modifier.weight(1f),
+                ) {
                     Icon(
-                        painter = painterResource(R.drawable.ic_browse),
+                        painter = painterResource(R.drawable.ic_bookmark),
                         contentDescription = null,
                         modifier = Modifier.size(16.dp),
                     )
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = stringResource(
+                            if (inLater) R.string.later_remove_action else R.string.later_add
+                        ),
+                        maxLines = 1,
+                    )
                 }
-                Spacer(Modifier.width(6.dp))
-                Text(stringResource(R.string.btn_browse), maxLines = 1)
             }
             // 标签能力说明：圆角方框看着可点，这里把「点一下搜索、长按收藏」讲清楚
             if (source == "jm") {

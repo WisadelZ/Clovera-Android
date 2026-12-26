@@ -130,6 +130,7 @@ class PixivBackend(DownloadBackend):
         task.merge_title = title
         task.merge_author = author
         task.merge_tags = ", ".join(tag_names)
+        task.is_r18 = bool(getattr(detail, "is_r18", False))
         task.album_chapters = 1
         task.album_pages = len(pages)
         task.album_first_id = str(getattr(detail, "id", "") or work_id)
@@ -145,6 +146,7 @@ class PixivBackend(DownloadBackend):
             "title": title,
             "author": author,
             "tags": tag_names,
+            "r18": task.is_r18,
             "pages": pages,
             "page_count": len(pages),
             "cover_jpeg": cover_jpeg,
@@ -308,7 +310,7 @@ class PixivBackend(DownloadBackend):
             os.replace(tmp_pdf, pdf_path)
             docinfo = pdf_metadata.album_docinfo(
                 title, task.merge_author, task.merge_tags, unit_id, len(pages),
-                source="pixiv")
+                source="pixiv", r18=bool(getattr(task, "is_r18", False)))
             pdf_metadata.apply_docinfo(pdf_path, docinfo)
             pdf_metadata.remember_pdf_path(unit_id, pdf_path)
             return pdf_path

@@ -548,6 +548,467 @@ def providers_state():
 
 
 # ---------------------------------------------------------------------------
+# Pixiv 登录态（Task 3.2）：Cookie 提交 / 状态刷新验证 / 退出；Cookie 不落日志不回显
+# ---------------------------------------------------------------------------
+
+def pixiv_login_commit(cookie_header):
+    """提交 WebView 或手动导入取得的 Cookie 串：探针校验通过后加密写入 account.dat。"""
+    try:
+        from core.providers.pixiv import auth as pixiv_auth
+        result = pixiv_auth.login_commit(str(cookie_header or ""))
+        # 重新提交登录后清掉上一个账号的服务端书签缓存（Task 3.7.3）
+        _clear_server_bookmark_cache()
+        return _ok(**result)
+    except Exception as exc:
+        return _fail(exc)
+
+
+def pixiv_login_state(verify=True):
+    """读取 Pixiv 登录态；默认联网探针刷新验证（valid 时刷新 last_ok_at）。"""
+    try:
+        from core.providers.pixiv import auth as pixiv_auth
+        return _ok(**pixiv_auth.login_state(verify=bool(verify)))
+    except Exception as exc:
+        return _fail(exc)
+
+
+def pixiv_logout():
+    """退出 Pixiv 登录（删除加密账号记录 + 清除运行时 Cookie；不影响 JM 账号）。"""
+    try:
+        from core.providers.pixiv import auth as pixiv_auth
+        result = pixiv_auth.logout()
+        # 退出登录同时清掉服务端书签缓存（Task 3.7.3，防换号串数据）
+        _clear_server_bookmark_cache()
+        return _ok(**result)
+    except Exception as exc:
+        return _fail(exc)
+
+
+def pixiv_self_home():
+    """Pixiv 个人首页资料（Task 3.6）：``/ajax/user/self`` 摘要 + 自己的 ``user/{self}?full=1``。
+
+    未登录或登录失效由 ``user_self`` 的 ``auth_required`` / 空 ``user_id`` 判定。
+    """
+    try:
+        from core.net import ProviderError, KIND_AUTH
+        client = _provider("pixiv").client(config.load_conf())
+        me = client.user_self()
+        uid = str(me.get("user_id") or "").strip()
+        if not uid:
+            raise ProviderError(KIND_AUTH, "需要登录 Pixiv")
+        profile = client.user_info(uid, full=1)
+        return _ok(user=me, profile=_jsonable(profile), source="pixiv")
+    except Exception as exc:
+        return _fail(exc)
+
+
+# ---------------------------------------------------------------------------
+# Pixiv 服务端书签（Task 3.7）：列表 / 标签 / 作品标签 / 时间段 + 已书签本地缓存
+# ---------------------------------------------------------------------------
+
+PIXIV_BOOKMARK_CACHE = "pixiv_bookmarked.json"
+
+
+def _pixiv_bookmark_cache_path():
+    return os.path.join(config.config_dir(), PIXIV_BOOKMARK_CACHE)
+
+
+def _load_server_bookmark_keys():
+    """读取服务端已书签作品键缓存（``pixiv|<id>``；仅作品键，不含 Cookie/凭据）。"""
+    try:
+        with open(_pixiv_bookmark_cache_path(), "r", encoding="utf-8") as file:
+            data = json.load(file)
+    except Exception:
+        return []
+    keys = data.get("keys") if isinstance(data, dict) else data
+    if not isinstance(keys, list):
+        return []
+    return [str(key) for key in keys if isinstance(key, str) and key.strip()]
+
+
+def _save_server_bookmark_keys(keys):
+    """原子写入服务端已书签作品键缓存（临时文件 + 替换，失败静默保留旧缓存）。"""
+    path = _pixiv_bookmark_cache_path()
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as file:
+            json.dump({"updated": int(time.time()), "keys": sorted(set(keys))},
+                      file, ensure_ascii=False)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+
+
+def _merge_server_bookmark_keys(items):
+    """把一批服务端书签作品并入缓存（累加去重；取消书签由后续写操作刷新）。"""
+    new_keys = ["pixiv|%s" % str(getattr(item, "id", "") or "").strip()
+                for item in (items or []) if str(getattr(item, "id", "") or "").strip()]
+    if not new_keys:
+        return
+    merged = set(_load_server_bookmark_keys())
+    before = len(merged)
+    merged.update(new_keys)
+    if len(merged) != before:
+        _save_server_bookmark_keys(merged)
+
+
+def _clear_server_bookmark_cache():
+    """清空服务端已书签缓存（退出登录 / 重新提交登录时调用，防换号串数据）。"""
+    try:
+        os.remove(_pixiv_bookmark_cache_path())
+    except OSError:
+        pass
+
+
+def _pixiv_uid(client):
+    """当前登录 Pixiv 用户 ID（``/ajax/user/self``；取不到按未登录处理）。"""
+    from core.net import ProviderError, KIND_AUTH
+    me = client.user_self()
+    uid = str(me.get("user_id") or "").strip()
+    if not uid:
+        raise ProviderError(KIND_AUTH, "需要登录 Pixiv")
+    return uid
+
+
+def _bookmark_period_range(period, start_date="", end_date=""):
+    """时间段 → ``(start_date, end_date)``（``YYYY-MM-DD``；all 返回空串）。
+
+    本周 = 本周一至今天、本月 = 本月 1 日至今天、自定义 = 调用方传入；
+    服务端真实时间段参数枚举待登录态抓包校准（Task 3.7）。
+    """
+    import datetime
+    p = str(period or "all").strip().lower()
+    if p in ("", "all"):
+        return "", ""
+    if p == "custom":
+        return str(start_date or "").strip(), str(end_date or "").strip()
+    today = datetime.date.today()
+    if p == "week":
+        start = today - datetime.timedelta(days=today.weekday())
+    elif p == "month":
+        start = today.replace(day=1)
+    else:
+        raise ValueError("不支持的时间段：%s" % period)
+    return start.strftime("%Y-%m-%d"), today.strftime("%Y-%m-%d")
+
+
+def _bookmark_kind_key(kind):
+    k = str(kind or "illust").strip().lower()
+    return "novels" if k in ("novel", "novels") else "illusts"
+
+
+def pixiv_bookmarks(kind="illust", tag="", offset=0, limit=24, work_tag="",
+                    order="latest", period="all", start_date="", end_date=""):
+    """服务端书签分页（Task 3.7）：``/ajax/user/{self}/illusts|novels/bookmarks``。
+
+    返回与 ``pixiv_artist_works`` 同构（``items/total/offset/limit/has_more/...``）；
+    加载到的作品键同时并入服务端已书签本地缓存（供 ``local_work_states`` 的
+    ``bookmarked`` 键联动，Task 3.7.3）。
+    """
+    try:
+        client = _provider("pixiv").client(config.load_conf())
+        uid = _pixiv_uid(client)
+        k = _bookmark_kind_key(kind)
+        order_key = {"latest": "date_d", "oldest": "date_a"}.get(
+            str(order or "").strip().lower(), str(order or "").strip())
+        sd, ed = _bookmark_period_range(period, start_date, end_date)
+        page = client.user_bookmarks(
+            uid, kind=k, tag=tag, offset=offset, limit=limit, work_tag=work_tag,
+            order=order_key, start_date=sd, end_date=ed)
+        payload = _jsonable(page)
+        payload["items"] = [_work_json(item) for item in page.items]
+        payload["source"] = "pixiv"
+        payload["kind"] = k
+        extra = page.extra or {}
+        payload["offset"] = int(extra.get("offset") or offset or 0)
+        payload["limit"] = int(extra.get("limit") or limit or 24)
+        payload["tag"] = str(extra.get("tag") or tag or "")
+        payload["work_tag"] = str(extra.get("work_tag") or work_tag or "")
+        payload["order"] = str(order or "latest")
+        payload["period"] = str(period or "all")
+        payload["start_date"] = sd
+        payload["end_date"] = ed
+        _merge_server_bookmark_keys(page.items)
+        return _ok(**payload)
+    except Exception as exc:
+        return _fail(exc)
+
+
+def pixiv_bookmark_tags(kind="illust"):
+    """服务端书签标签（Task 3.7）：当前登录用户插画/小说书签的标签 chips。"""
+    try:
+        client = _provider("pixiv").client(config.load_conf())
+        uid = _pixiv_uid(client)
+        k = _bookmark_kind_key(kind)
+        tags = client.bookmark_tags(uid, kind=k)
+        return _ok(tags=_jsonable(tags), kind=k, source="pixiv")
+    except Exception as exc:
+        return _fail(exc)
+
+
+def pixiv_bookmark_work_tags(kind="illust", word=""):
+    """书签作品标签候选（Task 3.7）：``/ajax/user/{self}/bookmarks/illusts|novels/work_tags?word=``。"""
+    try:
+        client = _provider("pixiv").client(config.load_conf())
+        uid = _pixiv_uid(client)
+        k = _bookmark_kind_key(kind)
+        tags = client.bookmark_work_tags(uid, kind=k, word=word)
+        return _ok(tags=_jsonable(tags), kind=k, source="pixiv")
+    except Exception as exc:
+        return _fail(exc)
+
+
+def pixiv_bookmark_periods(kind="illust"):
+    """书签时间段（Task 3.7）：``/ajax/user/{self}/illusts|novels/bookmarks/periods``（结构待登录校准）。"""
+    try:
+        client = _provider("pixiv").client(config.load_conf())
+        uid = _pixiv_uid(client)
+        k = _bookmark_kind_key(kind)
+        periods = client.bookmark_periods(uid, kind=k)
+        return _ok(periods=_jsonable(periods), kind=k, source="pixiv")
+    except Exception as exc:
+        return _fail(exc)
+
+
+def pixiv_collections(kind="illust", offset=0, limit=24):
+    """服务端收藏分页（Task 3.8，候选 Collection 口径，真实口径与结构待登录抓包校准）：
+    ``/ajax/user/{self}/collections/bookmarks?work_category=illustManga|novel``。
+    """
+    try:
+        client = _provider("pixiv").client(config.load_conf())
+        uid = _pixiv_uid(client)
+        k = _bookmark_kind_key(kind)
+        page = client.user_collection_bookmarks(uid, kind=k, offset=offset, limit=limit)
+        payload = _jsonable(page)
+        payload["items"] = [_work_json(item) for item in page.items]
+        payload["source"] = "pixiv"
+        payload["kind"] = k
+        extra = page.extra or {}
+        payload["offset"] = int(extra.get("offset") or offset or 0)
+        payload["limit"] = int(extra.get("limit") or limit or 24)
+        payload["work_category"] = str(
+            extra.get("work_category") or ("novel" if k == "novels" else "illustManga"))
+        return _ok(**payload)
+    except Exception as exc:
+        return _fail(exc)
+
+
+def pixiv_following(uid="", offset=0, limit=24, rest="show", tag="", accepting_requests=""):
+    """关注列表（Task 3.9，需登录，结构与字段待登录抓包校准）：``/ajax/user/{uid}/following``。
+
+    ``uid`` 留空 = 当前登录用户（个人首页入口）；非空 = 指定用户（画师页「N 已关注」入口）。
+    """
+    try:
+        client = _provider("pixiv").client(config.load_conf())
+        target = str(uid or "").strip() or _pixiv_uid(client)
+        page = client.user_following(
+            target, offset=offset, limit=limit, rest=rest, tag=tag,
+            accepting_requests=accepting_requests)
+        payload = _jsonable(page)
+        payload["source"] = "pixiv"
+        payload["uid"] = target
+        payload["kind"] = "following"
+        return _ok(**payload)
+    except Exception as exc:
+        return _fail(exc)
+
+
+def pixiv_followers(uid="", offset=0, limit=24):
+    """粉丝列表（Task 3.9，需登录，结构与字段待登录抓包校准）：``/ajax/user/{uid}/followers``。
+
+    ``uid`` 留空 = 当前登录用户（个人首页入口）；非空 = 指定用户（画师页切换 tab）。
+    """
+    try:
+        client = _provider("pixiv").client(config.load_conf())
+        target = str(uid or "").strip() or _pixiv_uid(client)
+        page = client.user_followers(target, offset=offset, limit=limit)
+        payload = _jsonable(page)
+        payload["source"] = "pixiv"
+        payload["uid"] = target
+        payload["kind"] = "followers"
+        return _ok(**payload)
+    except Exception as exc:
+        return _fail(exc)
+
+
+def pixiv_new_works(kind="illust", page=1, tag="", mode=""):
+    """新作关注流（Task 3.10，需登录，结构与 ``tag``/``mode`` 枚举待登录抓包校准）：
+    ``/ajax/follow_latest/illust|novel?p=&tag=&mode=``（``全部`` 不传 tag/mode，``关注`` 传 ``tag=follow``）。
+    """
+    try:
+        client = _provider("pixiv").client(config.load_conf())
+        _pixiv_uid(client)
+        k = _bookmark_kind_key(kind)
+        result = client.follow_latest(kind=k, page=page, tag=tag, mode=mode)
+        payload = _jsonable(result)
+        payload["items"] = [_work_json(item) for item in result.items]
+        payload["source"] = "pixiv"
+        payload["kind"] = k
+        extra = result.extra or {}
+        payload["page"] = int(extra.get("p") or page or 1)
+        payload["tag"] = str(extra.get("tag") or "")
+        payload["mode"] = str(extra.get("mode") or "")
+        return _ok(**payload)
+    except Exception as exc:
+        return _fail(exc)
+
+
+# ---------------------------------------------------------------------------
+# 书签 / 收藏备份导出（Task 3.12，H）：本地阅读书签清单 + 服务端书签/收藏（登录后）
+# ---------------------------------------------------------------------------
+
+PIXIV_EXPORT_MAX_PAGES = 50
+
+
+def _export_work_row(item):
+    """导出用作品行：仅 source / id / kind / 标题 / 标签 / 时间，不含封面 URL 与任何凭据。"""
+    extra = getattr(item, "extra", None) or {}
+    return {
+        "source": str(getattr(item, "source", "pixiv") or "pixiv"),
+        "id": str(getattr(item, "id", "") or ""),
+        "kind": str(getattr(item, "kind", "") or ""),
+        "title": str(getattr(item, "title", "") or ""),
+        "tags": list(getattr(item, "tags", None) or []),
+        "created_at": str(extra.get("create_date") or ""),
+    }
+
+
+def _export_local_bookmarks():
+    """本地阅读书签清单（下载目录 ``.bookmark/*.json`` 只读导出，不修改任何文件）。"""
+    path = _bookmarks_dir()
+    rows = []
+    if not path or not os.path.isdir(path):
+        return rows
+    try:
+        names = sorted(os.listdir(path))
+    except OSError:
+        return rows
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        file_path = os.path.join(path, name)
+        if not os.path.isfile(file_path):
+            continue
+        try:
+            with open(file_path, "r", encoding="utf-8") as file:
+                data = json.load(file)
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        items = _read_bookmarks(file_path)
+        if not items:
+            continue
+        album_id = str(data.get("album_id") or "").strip()
+        source = str(data.get("source") or "").strip().lower()
+        stem = os.path.splitext(name)[0]
+        if not album_id:
+            if "-" in stem:
+                prefix, rest = stem.split("-", 1)
+                if prefix and not prefix.isdigit() and rest:
+                    source = source or prefix.lower()
+                    album_id = rest
+            if not album_id:
+                album_id = stem
+        rows.append({
+            "source": source or "jm",
+            "id": album_id,
+            "items": items,
+        })
+    return rows
+
+
+def _export_pixiv_pages(fetch_page):
+    """服务端列表全量翻页导出（安全上限 ``PIXIV_EXPORT_MAX_PAGES`` 页；同键去重）。"""
+    rows = []
+    seen = set()
+    offset = 0
+    for _ in range(PIXIV_EXPORT_MAX_PAGES):
+        page = fetch_page(offset)
+        items = list(getattr(page, "items", None) or [])
+        added = 0
+        for item in items:
+            row = _export_work_row(item)
+            key = "%s|%s" % (row["source"], row["id"])
+            if not row["id"] or key in seen:
+                continue
+            seen.add(key)
+            rows.append(row)
+            added += 1
+        offset += len(items)
+        if not items or not getattr(page, "has_more", False) or added == 0:
+            break
+    return rows
+
+
+def pixiv_export_backup():
+    """导出书签与收藏（Task 3.12）：本地书签清单 + 服务端书签/收藏（登录后全量翻页）。
+
+    - 合并为单个 JSON（``exported_at`` / ``local_bookmarks`` / ``pixiv_bookmarks`` / ``pixiv_collections``）；
+    - 不含 Cookie、凭据、封面 URL；本地书签文件无标题/标签，仅含来源、ID 与页书签条目；
+    - 未登录时只导出本地书签，服务端两部分为 ``null``、``pixiv_included=False``；
+    - 任一服务端请求失败整体失败（不返回半截导出内容，由调用方决定不落盘）。
+    """
+    try:
+        import datetime
+        from core.net import ProviderError, KIND_AUTH
+        exported_at = datetime.datetime.now().isoformat(timespec="seconds")
+        local_rows = _export_local_bookmarks()
+        client = _provider("pixiv").client(config.load_conf())
+        uid = ""
+        try:
+            me = client.user_self()
+            uid = str(me.get("user_id") or "").strip()
+        except ProviderError as exc:
+            if exc.kind == KIND_AUTH:
+                uid = ""
+            else:
+                raise
+        pixiv_bookmarks = None
+        pixiv_collections = None
+        if uid:
+            pixiv_bookmarks = {
+                "illusts": _export_pixiv_pages(
+                    lambda off: client.user_bookmarks(
+                        uid, kind="illusts", offset=off, limit=24)),
+                "novels": _export_pixiv_pages(
+                    lambda off: client.user_bookmarks(
+                        uid, kind="novels", offset=off, limit=24)),
+            }
+            pixiv_collections = {
+                "illusts": _export_pixiv_pages(
+                    lambda off: client.user_collection_bookmarks(
+                        uid, kind="illusts", offset=off, limit=24)),
+                "novels": _export_pixiv_pages(
+                    lambda off: client.user_collection_bookmarks(
+                        uid, kind="novels", offset=off, limit=24)),
+            }
+        counts = {
+            "local_bookmarks": len(local_rows),
+            "pixiv_bookmarks": sum(len(v) for v in (pixiv_bookmarks or {}).values()),
+            "pixiv_collections": sum(len(v) for v in (pixiv_collections or {}).values()),
+        }
+        doc = {
+            "exported_at": exported_at,
+            "local_bookmarks": local_rows,
+            "pixiv_bookmarks": pixiv_bookmarks,
+            "pixiv_collections": pixiv_collections,
+        }
+        return _ok(
+            json=json.dumps(doc, ensure_ascii=False, indent=2),
+            exported_at=exported_at,
+            pixiv_included=bool(uid),
+            counts=counts,
+        )
+    except Exception as exc:
+        return _fail(exc)
+
+
+# ---------------------------------------------------------------------------
 # Pixiv 数据层接口（探索主页 / 搜索 / 排行榜 / 详情相关推荐 / 画师页；
 # 由 core/providers/pixiv/client.py 的 AJAX 能力映射为 JSON，供 UI 任务调用）
 # ---------------------------------------------------------------------------
@@ -1767,6 +2228,7 @@ def _item_json(item):
 
     禁漫输出保持旧结构（id/name/author/cover_url）；其它来源附带
     ``source/kind/author_id/...`` 等卡片字段（见 :func:`_work_json`）。
+    ``r18`` 一律以 bool 输出（缺字段按 False），供 Pixiv 安全模式过滤。
     """
     from core.downloader import cover_url
     source = str(item.get("source") or "jm")
@@ -1781,6 +2243,9 @@ def _item_json(item):
             "name": item.get("name") or "",
             "author": item.get("author") or "",
             "cover_url": cover,
+            "source": source,
+            "kind": str(item.get("kind") or ""),
+            "r18": bool(item.get("r18")),
         }
     payload = {
         "id": album_id,
@@ -1788,9 +2253,11 @@ def _item_json(item):
         "author": item.get("author") or "",
         "cover_url": item.get("cover_url") or "",
         "source": source,
+        "kind": str(item.get("kind") or ""),
+        "r18": bool(item.get("r18")),
     }
     for key, value in item.items():
-        if key in ("id", "name", "author", "cover_url", "source"):
+        if key in ("id", "name", "author", "cover_url", "source", "kind", "r18"):
             continue
         payload[key] = value
     return payload
@@ -1900,11 +2367,12 @@ def tag_move(name, folder_id, source="jm"):
         return _fail(exc)
 
 
-def tag_page(page=1, folder_id="0"):
-    """tag 收藏完整页一页：条目 + 全部收藏夹 + 总数。"""
+def tag_page(page=1, folder_id="0", source="all"):
+    """tag 收藏完整页一页：条目 + 全部收藏夹 + 总数（folder_id / source 可叠加筛选）。"""
     try:
         from core import collection
-        result = collection.tag_page(int(page), str(folder_id or collection.FOLDER_ALL))
+        result = collection.tag_page(int(page), str(folder_id or collection.FOLDER_ALL),
+                                     str(source or collection.TAG_SOURCE_ALL))
         return _ok(
             items=result["items"],
             folders=[_folder_json(folder) for folder in result["folders"]],
@@ -1920,12 +2388,15 @@ def tag_page(page=1, folder_id="0"):
 # 浏览历史（本地存储，只记本子）
 # ---------------------------------------------------------------------------
 
-def history_add(album_id, name="", author="", source="jm"):
+def history_add(album_id, name="", author="", source="jm", cover_url="", kind="",
+                r18=None):
     """记录一次本子浏览（详情页加载成功时调用）；同来源同 ID 重复浏览提到最前。"""
     try:
         from core import collection
-        return _ok(added=collection.history_add(str(album_id or ""), name, author,
-                                                source=str(source or collection.DEFAULT_SOURCE)))
+        return _ok(added=collection.history_add(
+            str(album_id or ""), name, author,
+            source=str(source or collection.DEFAULT_SOURCE),
+            cover_url=cover_url, kind=kind, r18=r18))
     except Exception as exc:
         return _fail(exc)
 
@@ -1940,16 +2411,202 @@ def history_preview(limit=0):
         return _fail(exc)
 
 
-def history_page(page=1, keyword=""):
-    """浏览历史完整页一页（支持按本子 ID / 名称 / 作者搜索）。"""
+def history_page(page=1, keyword="", source=""):
+    """浏览历史完整页一页（支持按本子 ID / 名称 / 作者搜索；source 为空=全部来源）。"""
     try:
         from core import collection
-        result = collection.history_page(int(page), str(keyword or ""))
+        result = collection.history_page(int(page), str(keyword or ""), str(source or ""))
         return _ok(
             items=[_item_json(row) for row in result["items"]],
             total=result["total"],
             page=result["page"],
             page_size=result["page_size"],
+        )
+    except Exception as exc:
+        return _fail(exc)
+
+
+# ---------------------------------------------------------------------------
+# 待读 / 继续阅读（Task 2.17；纯本地，随 collection.dat 导出 / 导入 / 清空）
+# ---------------------------------------------------------------------------
+
+def _shelf_cover(source, album_id, cover_url):
+    """本地列表条目的封面 URL：已存则复用，禁漫缺失时按本子 ID 兜底生成。"""
+    cover = str(cover_url or "").strip()
+    if cover:
+        return cover
+    if str(source or "jm") == "jm" and album_id:
+        try:
+            from core.downloader import cover_url as jm_cover_url
+            return jm_cover_url(album_id)
+        except Exception:
+            return ""
+    return ""
+
+
+def _shelf_progress_json(row):
+    """把一条 progress 行转成界面用的条目（含进度/读完/本地路径）。"""
+    source = str(row.get("source") or "jm")
+    album_id = str(row.get("id") or "")
+    return {
+        "id": album_id,
+        "name": row.get("name") or "",
+        "author": row.get("author") or "",
+        "cover_url": _shelf_cover(source, album_id, row.get("cover_url")),
+        "source": source,
+        "kind": row.get("kind") or "manga",
+        "created": 0,
+        "updated": int(row.get("updated") or 0),
+        "has_progress": True,
+        "page": int(row.get("page") or 0),
+        "total": int(row.get("total") or 0),
+        "percent": float(row.get("percent") or 0.0),
+        "finished": bool(row.get("finished")),
+        "online": bool(row.get("online", True)),
+        "local_path": row.get("local_path") or "",
+        "r18": bool(row.get("r18")),
+    }
+
+
+def _later_with_progress_json(row, progress_rows):
+    """待读条目 + 对应阅读进度（有进度时显示第 x/y 页或百分比）。"""
+    source = str(row.get("source") or "jm")
+    album_id = str(row.get("id") or "")
+    kind = str(row.get("kind") or "")
+    target_kind = "novel" if kind == "novel" else "manga"
+    matched = next(
+        (p for p in progress_rows
+         if p.get("source") == source and p.get("id") == album_id
+         and p.get("kind") == target_kind),
+        None,
+    )
+    payload = {
+        "id": album_id,
+        "name": row.get("name") or "",
+        "author": row.get("author") or "",
+        "cover_url": _shelf_cover(source, album_id, row.get("cover_url")),
+        "source": source,
+        "kind": kind,
+        "created": int(row.get("created") or 0),
+        "updated": 0,
+        "has_progress": matched is not None,
+        "page": 0,
+        "total": 0,
+        "percent": 0.0,
+        "finished": False,
+        "online": True,
+        "local_path": "",
+        "r18": bool(row.get("r18")) or (bool(matched.get("r18")) if matched is not None else False),
+    }
+    if matched is not None:
+        payload.update({
+            "page": int(matched.get("page") or 0),
+            "total": int(matched.get("total") or 0),
+            "percent": float(matched.get("percent") or 0.0),
+            "finished": bool(matched.get("finished")),
+            "online": bool(matched.get("online", True)),
+            "local_path": matched.get("local_path") or "",
+        })
+    return payload
+
+
+def later_add(album_id, name="", author="", cover_url="", kind="", source="jm",
+              r18=None):
+    """加入待读（按 (source, id) 去重，重复加入提到最前，上限 200）。"""
+    try:
+        from core import collection
+        added = collection.later_add(
+            str(album_id or ""), name=name, author=author, cover_url=cover_url,
+            kind=kind, source=str(source or collection.DEFAULT_SOURCE), r18=r18)
+        return _ok(added=bool(added))
+    except Exception as exc:
+        return _fail(exc)
+
+
+def later_remove(album_id, source="jm"):
+    """移出待读。"""
+    try:
+        from core import collection
+        return _ok(removed=collection.later_remove(
+            str(album_id or ""), source=str(source or collection.DEFAULT_SOURCE)))
+    except Exception as exc:
+        return _fail(exc)
+
+
+def later_keys():
+    """全部待读条目的 source|id 键（详情页双态按钮初始态用）。"""
+    try:
+        from core import collection
+        return _ok(keys=collection.later_keys())
+    except Exception as exc:
+        return _fail(exc)
+
+
+def later_list(limit=0):
+    """待读列表（带已有阅读进度）；limit>0 时只取前若干条（账号页预览 4 条）。"""
+    try:
+        from core import collection
+        progress_rows = collection.progress_list()
+        rows = collection.later_list(int(limit) if int(limit) > 0 else 0)
+        return _ok(items=[_later_with_progress_json(row, progress_rows) for row in rows])
+    except Exception as exc:
+        return _fail(exc)
+
+
+def progress_save(source, kind, album_id, page=-1, total=-1, percent=-1.0,
+                  name="", author="", cover_url="", online=True, local_path="",
+                  r18=None):
+    """写入 / 更新阅读进度（漫画记页码/总页数，小说记百分比）。"""
+    try:
+        from core import collection
+        row = collection.progress_save(
+            str(source or collection.DEFAULT_SOURCE), kind, str(album_id or ""),
+            page=int(page), total=int(total), percent=float(percent),
+            name=name, author=author, cover_url=cover_url,
+            online=bool(online), local_path=local_path, r18=r18)
+        if row is None:
+            return _ok(saved=False)
+        return _ok(saved=True, item=_shelf_progress_json(row))
+    except Exception as exc:
+        return _fail(exc)
+
+
+def progress_list(limit=0):
+    """继续阅读列表（未读完在前、已读完排末尾，混排漫画与小说）。"""
+    try:
+        from core import collection
+        rows = collection.progress_list(int(limit) if int(limit) > 0 else 0)
+        return _ok(items=[_shelf_progress_json(row) for row in rows])
+    except Exception as exc:
+        return _fail(exc)
+
+
+def progress_remove(source, kind, album_id):
+    """移除一条阅读进度（继续阅读的移除按钮）。"""
+    try:
+        from core import collection
+        return _ok(removed=collection.progress_remove(str(source or ""), kind,
+                                                       str(album_id or "")))
+    except Exception as exc:
+        return _fail(exc)
+
+
+def local_work_states():
+    """统一本地状态查询：返回已下载 / 已读 / 已收藏的 ``source|id`` 键集合。
+
+    已下载 = 实时扫描下载目录（library 索引键）；已读 = 浏览历史；
+    已收藏 = 本地阅读书签（``.bookmark/`` 下文件存在且至少有一条书签）
+    ∪ 服务端已书签作品缓存（Task 3.7.3，书签页加载时写入的 ``pixiv|<id>``）。
+    """
+    try:
+        from core import collection, library
+        conf = config.load_conf()
+        base_dir = config.resolve_path((conf.get("app") or {}).get("download_dir"))
+        bookmarked = set(_bookmark_state_keys()) | set(_load_server_bookmark_keys())
+        return _ok(
+            downloaded=library.downloaded_keys(base_dir),
+            read=collection.history_keys(),
+            bookmarked=sorted(bookmarked),
         )
     except Exception as exc:
         return _fail(exc)
@@ -2014,6 +2671,7 @@ def library_list(keyword="", mode="all", sort_key="name", desc=None, subdir=""):
             meta = info.get(library.info_key(entry))
             if meta and meta.get("source"):
                 entry["source"] = meta["source"]
+            entry["r18"] = library.entry_r18(entry, info)
         return _ok(
             dir=target,
             total=len(entries),
@@ -2061,6 +2719,7 @@ def _library_entry_json(entry):
         "has_folder": bool(entry.get("has_folder")),
         "size": int(entry.get("size") or 0),
         "source": str(entry.get("source") or "jm"),
+        "r18": bool(entry.get("r18")),
     }
 
 
@@ -2396,6 +3055,9 @@ def reader_open_local(path):
             chapters=_reader_chapter_count(doc),
             width=width,
             height=height,
+            source=str(getattr(doc, "source", "") or "jm") or "jm",
+            r18=bool(getattr(doc, "r18", False)),
+            path=target,
         )
     except Exception as exc:
         return _fail(exc)
@@ -2427,6 +3089,7 @@ def reader_open_online(album_id, source="jm"):
                 "media_type": str(getattr(doc, "media_type", "images") or "images"),
                 "illust_type": getattr(doc, "illust_type", None),
                 "is_animated": bool(getattr(doc, "is_animated", False)),
+                "is_r18": bool(getattr(doc, "is_r18", False)),
             })
         return _ok(**result)
     except Exception as exc:
@@ -2751,6 +3414,52 @@ def _read_bookmarks(path):
     return items
 
 
+def _bookmark_state_keys(directory=None):
+    """本地阅读书签目录里出现过的作品键（``source|id``；items 非空才算已收藏）。"""
+    path = directory if directory is not None else _bookmarks_dir()
+    if not path or not os.path.isdir(path):
+        return []
+    keys = set()
+    try:
+        names = os.listdir(path)
+    except OSError:
+        return []
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        file_path = os.path.join(path, name)
+        if not os.path.isfile(file_path):
+            continue
+        try:
+            with open(file_path, "r", encoding="utf-8") as file:
+                data = json.load(file)
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        items = data.get("items")
+        if not isinstance(items, list) or not items:
+            continue
+        album_id = str(data.get("album_id") or "").strip()
+        source = str(data.get("source") or "").strip().lower()
+        stem = os.path.splitext(name)[0]
+        if not album_id:
+            # 旧文件缺 album_id 时按文件名兜底：非禁漫 <source>-<id>，禁漫纯 <id>
+            if "-" in stem:
+                prefix, rest = stem.split("-", 1)
+                if prefix and not prefix.isdigit() and rest:
+                    source = source or prefix.lower()
+                    album_id = rest
+            if not album_id:
+                album_id = stem
+                source = source or "jm"
+        if not source:
+            source = "jm"
+        if album_id:
+            keys.add("%s|%s" % (source, album_id))
+    return sorted(keys)
+
+
 def _write_bookmarks(path, album_id, items, source="jm"):
     """原子写回书签文件（先写临时文件再替换，避免中途失败留下半个文件）。
 
@@ -2866,6 +3575,7 @@ def _queue_instance():
                 log=lambda message: _logger.info("%s", message),
                 t=_t,
                 on_change=_queue_changed,
+                on_finished=_queue_finished,
             )
             _queue = queue
             restored = queue.load()
@@ -2884,6 +3594,16 @@ def _queue_changed():
     except Exception:
         pass
     _sync_download_notification()
+
+
+def _queue_finished():
+    """任务进入终态（下载 / 合并 / 失败 / 取消）：通知界面刷新本地状态角标。"""
+    try:
+        from java import jclass
+        jclass("com.j2pmobile.android.QueueBridge").notifyLibraryChanged()
+    except Exception:
+        pass
+
 
 
 def _sync_download_notification():
@@ -2943,6 +3663,7 @@ def _task_json(task):
         "seq": task.seq,
         "album_id": task.album_id,
         "source": getattr(task, "source", "jm") or "jm",
+        "illust_type": getattr(task, "illust_type", None),
         "name": task.name or "",
         "mode": task.mode,
         "chapter": task.chapter_label(),
@@ -2961,13 +3682,19 @@ def _task_json(task):
     }
 
 
-def queue_snapshot(keyword="", status="all", sort_key="added", desc=None):
-    """任务页快照：按关键词 / 状态过滤并排序后的任务列表 + 各状态计数。"""
+def queue_snapshot(keyword="", status="all", sort_key="added", desc=None, source="all"):
+    """任务页快照：按关键词 / 状态 / 来源过滤并排序后的任务列表 + 各状态计数。"""
     try:
         from core import task_queue as tq
         queue = _queue_instance()
         tasks = queue.tasks()
         visible = tq.filter_tasks(tasks, keyword, status)
+        source_key = str(source or "all").strip().lower()
+        if source_key in ("jm", "pixiv"):
+            visible = [
+                task for task in visible
+                if str(getattr(task, "source", "jm") or "jm").strip().lower() == source_key
+            ]
         if desc is None:
             desc = tq.SORT_DESC_DEFAULT.get(sort_key, False)
         visible = tq.sort_tasks(visible, sort_key, bool(desc))
@@ -3022,11 +3749,17 @@ def _expand_jobs(jobs, to_pdf, discard_images=False):
             # 非禁漫：取 Provider 准备信息（详情 + 下载计划），恒定 1 个单元
             from core.providers import registry
             provider = registry.get(source)
-            detail = provider.detail(album_id)
+            media = None
+            target_id = album_id
+            if source == "pixiv":
+                ref = _parse_pixiv_ref(album_id)
+                if ref is not None:
+                    media, target_id = ref
+            detail = provider.detail(target_id, media=media) if source == "pixiv" else provider.detail(target_id)
             plan = provider.download_plan(detail)
-            title = str(plan.title or detail.title or album_id)
+            title = str(plan.title or detail.title or target_id)
             expanded.append({
-                "album_id": str(plan.id or album_id),
+                "album_id": str(plan.id or target_id),
                 "source": source,
                 "mode": mode,
                 "photo_ids": [],
@@ -3034,6 +3767,7 @@ def _expand_jobs(jobs, to_pdf, discard_images=False):
                 "name": title,
                 "pages_total": int(plan.page_count or getattr(detail, "pages", 0) or 0),
                 "album_chapters": 1,
+                "illust_type": getattr(detail, "illust_type", None),
                 "to_pdf": to_pdf,
                 "discard_images": discard_images,
             })
@@ -3287,6 +4021,86 @@ def sync_session_clear():
         except OSError:
             pass
         return _ok()
+    except Exception as exc:
+        return _fail(exc)
+
+
+# ---------------------------------------------------------------------------
+# 画师订阅与更新追踪（Task 4.9 增强 D）
+# ---------------------------------------------------------------------------
+
+def subscriptions_list():
+    """已订阅画师列表（含未读新作预览）。"""
+    try:
+        from core import subscriptions
+        return _ok(artists=_jsonable(subscriptions.list_artists()), source="pixiv")
+    except Exception as exc:
+        return _fail(exc)
+
+
+def subscriptions_subscribe(uid, name="", image="", source="pixiv"):
+    """订阅一个画师（已订阅则补齐昵称/头像）。"""
+    try:
+        from core import subscriptions
+        artist = subscriptions.subscribe(uid, name=name, image=image, source=source)
+        return _ok(artist=_jsonable(artist), source="pixiv")
+    except Exception as exc:
+        return _fail(exc)
+
+
+def subscriptions_unsubscribe(uid, source="pixiv"):
+    """取消订阅一个画师。"""
+    try:
+        from core import subscriptions
+        removed = subscriptions.unsubscribe(uid, source=source)
+        return _ok(removed=removed, source="pixiv")
+    except Exception as exc:
+        return _fail(exc)
+
+
+def subscriptions_clear_new(uid="", source="pixiv"):
+    """清除「有新作」标记（``uid`` 为空 = 全部画师）。"""
+    try:
+        from core import subscriptions
+        cleared = subscriptions.clear_new(uid=uid, source=source)
+        return _ok(cleared=cleared, source="pixiv")
+    except Exception as exc:
+        return _fail(exc)
+
+
+def subscriptions_check(force=False):
+    """按节流检查全部订阅画师的新作（失败静默），返回最新列表与摘要。"""
+    try:
+        from core import subscriptions
+        summary = subscriptions.check_all(conf=config.load_conf(), force=bool(force))
+        return _ok(artists=_jsonable(subscriptions.list_artists()),
+                   summary=summary, source="pixiv")
+    except Exception as exc:
+        return _fail(exc)
+
+
+# ---------------------------------------------------------------------------
+# Pixiv 系列页（Task 5.3）：插画/漫画系列与小说系列
+# ---------------------------------------------------------------------------
+
+def pixiv_series(kind, series_id, page=1, last_order=0):
+    """系列页数据：``kind=illust`` 用 ``/ajax/series/{id}``；
+    ``kind=novel`` 用 ``/ajax/novel/series/{id}`` 元数据 + ``series_content`` 章节（10/页）。"""
+    try:
+        client = _provider("pixiv").client(config.load_conf())
+        source_kind = str(kind or "illust").strip().lower()
+        sid = str(series_id or "").strip()
+        if source_kind in ("illust", "illusts", "manga", "artwork"):
+            data = client.illust_series(sid, p=page)
+            data["kind"] = "illust"
+        elif source_kind in ("novel", "novels"):
+            data = client.novel_series(sid)
+            content = client.novel_series_content(sid, limit=10, last_order=last_order)
+            data.update(content)
+            data["kind"] = "novel"
+        else:
+            raise ValueError("不支持的系列类型：%s" % kind)
+        return _ok(**(_jsonable(data)), source="pixiv")
     except Exception as exc:
         return _fail(exc)
 

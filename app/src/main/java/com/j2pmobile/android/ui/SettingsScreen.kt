@@ -58,6 +58,7 @@ import com.j2pmobile.android.ApiBridge
 import com.j2pmobile.android.ApiResult
 import com.j2pmobile.android.AppLocale
 import com.j2pmobile.android.LogBridge
+import com.j2pmobile.android.PixivExportBackupData
 import com.j2pmobile.android.Platform
 import com.j2pmobile.android.R
 import com.j2pmobile.android.Updater
@@ -95,6 +96,9 @@ fun SettingsScreen(
     onCheckUpdate: (String) -> Unit,
     /** 导入本地收藏数据成功后调一次：让账号页的 tag 收藏 / 浏览历史预览作废重取。 */
     onLocalDataImported: () -> Unit,
+    /** Pixiv 安全模式（SFW）开关状态（由 AppShell 持有并持久化到 providers.pixiv.sfw）。 */
+    sfwEnabled: Boolean = false,
+    onSfwToggle: ((Boolean) -> Unit)? = null,
 ) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
@@ -115,6 +119,9 @@ fun SettingsScreen(
 
     /** 导出本地收藏数据（tag 收藏 + 收藏夹 + 浏览历史）时暂存的 JSON 文本。 */
     var pendingLocalExport by remember { mutableStateOf<String?>(null) }
+
+    /** 导出书签与收藏（Task 3.12：本地书签清单 + 服务端书签/收藏）时暂存的导出结果。 */
+    var pendingBackupExport by remember { mutableStateOf<PixivExportBackupData?>(null) }
 
     /** 「清除补丁」确认框是否打开。 */
     var clearHotfixOpen by remember { mutableStateOf(false) }
@@ -222,6 +229,28 @@ fun SettingsScreen(
             setStatus(R.string.status_local_exported, StatusKind.OK, uri.lastPathSegment ?: "")
         } else {
             setStatus(R.string.status_local_export_failed, StatusKind.ERR, uri.toString())
+        }
+    }
+
+    // ---- SAF：导出书签与收藏（Task 3.12：本地书签清单 + 登录后服务端书签/收藏全量，JSON） ----
+    val backupExportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        val data = pendingBackupExport
+        pendingBackupExport = null
+        if (uri == null) {
+            setStatus(R.string.status_local_export_canceled, StatusKind.IDLE)
+            return@rememberLauncherForActivityResult
+        }
+        if (data != null && writeText(context, uri, data.json)) {
+            val res = if (data.pixivIncluded) {
+                R.string.status_backup_exported
+            } else {
+                R.string.status_backup_exported_local_only
+            }
+            setStatus(res, StatusKind.OK, uri.lastPathSegment ?: "")
+        } else {
+            setStatus(R.string.status_backup_export_failed, StatusKind.ERR, uri.toString())
         }
     }
 
@@ -347,6 +376,27 @@ fun SettingsScreen(
                 Text(stringResource(R.string.btn_import_local), maxLines = 1)
             }
         }
+        OutlinedButton(
+            onClick = {
+                scope.launch {
+                    when (val result = ApiBridge.pixivExportBackup()) {
+                        is ApiResult.Ok -> {
+                            pendingBackupExport = result.value
+                            backupExportLauncher.launch("bookmarks_backup.json")
+                        }
+
+                        is ApiResult.Err -> setStatus(
+                            R.string.status_backup_export_failed,
+                            StatusKind.ERR,
+                            result.message,
+                        )
+                    }
+                }
+            },
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text(stringResource(R.string.btn_export_backup), maxLines = 1)
+        }
 
         // ---------------- 外观 ----------------
         SectionTitle(stringResource(R.string.section_appearance))
@@ -446,6 +496,24 @@ fun SettingsScreen(
                 },
             )
         }
+        // Pixiv 安全模式（Task 2.19）：仅过滤 Pixiv 来源的 R18 内容，开关状态由 AppShell 持有
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = stringResource(R.string.switch_pixiv_sfw),
+                style = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier.weight(1f),
+            )
+            Spacer(Modifier.width(12.dp))
+            Switch(
+                checked = sfwEnabled,
+                onCheckedChange = { value -> onSfwToggle?.invoke(value) },
+            )
+        }
+        Text(
+            text = stringResource(R.string.desc_pixiv_sfw),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
 
         // ---------------- 缓存管理 ----------------
         SectionTitle(stringResource(R.string.section_cache))

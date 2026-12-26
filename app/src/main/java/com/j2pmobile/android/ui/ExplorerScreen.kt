@@ -62,6 +62,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
@@ -78,6 +79,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
@@ -102,6 +104,7 @@ import com.j2pmobile.android.LogBridge
 import com.j2pmobile.android.PdfMeta
 import com.j2pmobile.android.R
 import com.j2pmobile.android.ReaderSource
+import com.j2pmobile.android.ui.components.blurredBitmap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -179,6 +182,9 @@ class ExplorerState {
     /** 全部 / 仅单章节 / 仅多章节（多章节 = 多章节本子的「主文件夹」）。 */
     var kindFilter by mutableStateOf(KIND_ALL)
 
+    /** 来源筛选：`all` / `jm` / `pixiv`（Task 4.10，仅下载目录根有效）。 */
+    var sourceFilter by mutableStateOf("all")
+
     /** 已勾选的路径。
      *
      * 用**可观察的 Map**（而不是 `Set`）保存：读 `selected[path]` 只会订阅**这一个键**，
@@ -248,9 +254,12 @@ fun ExplorerScreen(
     state: ExplorerState,
     onOpenReader: (ReaderSource) -> Unit,
     modifier: Modifier = Modifier,
+    /** 下载目录内容变更（删除 / 导入成功）后通知外壳刷新本地状态角标（Task 4.10）。 */
+    onLibraryChanged: () -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    val sfw = LocalSfw.current
 
     var metaDialogOpen by remember { mutableStateOf(false) }
     var meta by remember { mutableStateOf<PdfMeta?>(null) }
@@ -369,6 +378,14 @@ fun ExplorerScreen(
                     val source = result.value
                     if (source == null) {
                         state.setStatus(R.string.explorer_no_images, StatusKind.ERR)
+                    } else if (sfw.isBlocked(source.source, source.albumId, source.isR18)) {
+                        // Pixiv 安全模式：本地 R18 作品走三选窗；取消则关掉刚打开的阅读会话
+                        sfw.pending = SfwPending(
+                            key = "${source.source.ifBlank { "jm" }}|${source.albumId}",
+                            title = source.name,
+                            onAllow = { onOpenReader(source) },
+                            onCancel = { scope.launch { ApiBridge.readerClose(source.handle) } },
+                        )
                     } else {
                         onOpenReader(source)
                     }
@@ -413,6 +430,7 @@ fun ExplorerScreen(
                         ),
                     )
                     reload()
+                    onLibraryChanged()
                 }
 
                 is ApiResult.Err -> state.setStatus(
@@ -542,8 +560,11 @@ fun ExplorerScreen(
         // （PDF / 图片文件夹）都不是「主文件夹」，若继续套用该筛选会一个都匹配不上、
         // 变成「进去之后什么都看不到」。因此子目录里一律按「全部」处理。
         val kindFilter = if (state.subDir.isEmpty()) state.kindFilter else KIND_ALL
-        val visible = remember(state.entries, state.typeFilter, kindFilter) {
-            state.entries.filter { entryVisible(it, state.typeFilter, kindFilter) }
+        val sourceFilter = if (state.subDir.isEmpty()) state.sourceFilter else "all"
+        val visible = remember(state.entries, state.typeFilter, kindFilter, sourceFilter) {
+            state.entries.filter {
+                sourceMatches(it, sourceFilter) && entryVisible(it, state.typeFilter, kindFilter)
+            }
         }
         // 当前筛选下**可被勾选**的路径（全选框据此算三态、并决定全选内容）
         val selectable = visible.flatMap { selectablePaths(it, state.typeFilter) }
@@ -555,6 +576,7 @@ fun ExplorerScreen(
             selectable = selectable,
             // 在总文件夹里不显示「单 / 多章节」筛选（它对这一层没有意义，见上面的说明）
             showKind = state.subDir.isEmpty(),
+            shownCount = visible.size,
             onReload = { reload() },
             onToggleAll = {
                 // 没有任何勾选 → 全选；部分勾选 → 取消选择（用户指定的三态行为）
@@ -562,6 +584,11 @@ fun ExplorerScreen(
                 else state.clearChecked()
             },
         )
+
+        // 来源筛选胶囊：「全部 / 禁漫 / Pixiv」（Task 4.10；与任务页同风格，仅下载目录根显示）
+        if (state.subDir.isEmpty()) {
+            ExplorerSourceChips(state)
+        }
 
         HorizontalDivider()
 
@@ -578,7 +605,8 @@ fun ExplorerScreen(
                 Text(
                     // 区分「下载目录本来就是空的」与「只是没匹配上搜索/筛选条件」
                     text = if (state.keyword.isNotEmpty() ||
-                        state.typeFilter != FILTER_ALL || state.kindFilter != KIND_ALL
+                        state.typeFilter != FILTER_ALL || state.kindFilter != KIND_ALL ||
+                        (state.subDir.isEmpty() && state.sourceFilter != "all")
                     ) {
                         stringResource(R.string.explorer_no_match)
                     } else {
@@ -607,6 +635,8 @@ fun ExplorerScreen(
                                     typeRes = cell.typeRes,
                                     isFolder = cell.isFolder,
                                     selected = state.isChecked(cell.path),
+                                    r18 = cell.r18,
+                                    source = entry.source,
                                     onToggle = { toggle(cell.path) },
                                     onOpen = { openEntry(cell.path, cell.isBundle) },
                                 )
@@ -625,6 +655,7 @@ fun ExplorerScreen(
                             EntryGroup(
                                 title = entry.name,
                                 cells = cellsOf(entry, state.typeFilter),
+                                source = entry.source,
                                 isChecked = { path -> state.isChecked(path) },
                                 onToggle = toggle,
                                 onOpen = { path, isBundle -> openEntry(path, isBundle) },
@@ -793,6 +824,7 @@ fun ExplorerScreen(
                                 )
                                 state.clearChecked()
                                 reload()
+                                onLibraryChanged()
                             }
 
                             is ApiResult.Err -> {
@@ -865,6 +897,7 @@ private fun ExplorerToolbar(
     state: ExplorerState,
     selectable: List<String>,
     showKind: Boolean,
+    shownCount: Int,
     onReload: () -> Unit,
     onToggleAll: () -> Unit,
 ) {
@@ -1018,8 +1051,10 @@ private fun ExplorerToolbar(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = if (state.keyword.isNotEmpty()) {
-                    stringResource(R.string.explorer_count_filtered, state.shown, state.total)
+                text = if (state.keyword.isNotEmpty() ||
+                    (state.subDir.isEmpty() && state.sourceFilter != "all")
+                ) {
+                    stringResource(R.string.explorer_count_filtered, shownCount, state.total)
                 } else {
                     stringResource(R.string.explorer_count, state.total)
                 },
@@ -1093,6 +1128,8 @@ private fun GridCell(
     typeRes: Int,
     isFolder: Boolean,
     selected: Boolean,
+    r18: Boolean = false,
+    source: String = "jm",
     onToggle: () -> Unit,
     onOpen: () -> Unit,
 ) {
@@ -1107,8 +1144,12 @@ private fun GridCell(
             }
         }
     }
-    // 只在封面变化时包一次 ImageBitmap，避免每次重组都新建包装对象
-    val coverImage: ImageBitmap? = remember(cover) { cover?.asImageBitmap() }
+    // Pixiv 安全模式：本地 R18 封面统一虚化（缩略图 + 高斯模糊，不叠文字/角标）
+    val blurred = LocalSfw.current.blurs(r18)
+    // 只在封面或虚化状态变化时包一次 ImageBitmap，避免每次重组都新建包装对象
+    val coverImage: ImageBitmap? = remember(cover, blurred) {
+        cover?.let { if (blurred) blurredBitmap(it) else it }?.asImageBitmap()
+    }
     Column(
         modifier = Modifier
             .clip(RoundedCornerShape(8.dp))
@@ -1138,7 +1179,11 @@ private fun GridCell(
                     bitmap = image,
                     contentDescription = null,
                     contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = if (blurred) {
+                        Modifier.fillMaxSize().blur(24.dp)
+                    } else {
+                        Modifier.fillMaxSize()
+                    },
                 )
             } else {
                 Icon(
@@ -1158,6 +1203,19 @@ private fun GridCell(
                 maxLines = 1,
                 modifier = Modifier
                     .align(Alignment.TopStart)
+                    .padding(4.dp)
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(Color.Black.copy(alpha = 0.72f))
+                    .padding(horizontal = 4.dp, vertical = 1.dp),
+            )
+            // 左下角来源角标：JM / Pixiv（Task 4.10）
+            Text(
+                text = stringResource(sourceLabelRes(source)),
+                style = MaterialTheme.typography.labelSmall,
+                color = Color.White,
+                maxLines = 1,
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
                     .padding(4.dp)
                     .clip(RoundedCornerShape(4.dp))
                     .background(Color.Black.copy(alpha = 0.72f))
@@ -1284,6 +1342,7 @@ private fun decodeSampledBitmap(bytes: ByteArray, targetPx: Int): Bitmap? {
 private fun EntryGroup(
     title: String,
     cells: List<ExploreCell>,
+    source: String = "jm",
     /** 用**函数**而不是集合：每一行只读自己那一个键，改一格不会牵动整屏重组。 */
     isChecked: (String) -> Boolean,
     onToggle: (String) -> Unit,
@@ -1299,6 +1358,7 @@ private fun EntryGroup(
             typeRes = cell.typeRes,
             iconRes = if (cell.isFolder) R.drawable.ic_folder else R.drawable.ic_file_pdf,
             checked = isChecked(cell.path),
+            source = source,
             onToggle = { onToggle(cell.path) },
             onOpen = { onOpen(cell.path, cell.isBundle) },
             indent = false,
@@ -1320,6 +1380,7 @@ private fun EntryGroup(
                 typeRes = cell.typeRes,
                 iconRes = if (cell.isFolder) R.drawable.ic_folder else R.drawable.ic_file_pdf,
                 checked = isChecked(cell.path),
+                source = source,
                 onToggle = { onToggle(cell.path) },
                 onOpen = { onOpen(cell.path, cell.isBundle) },
                 indent = true,
@@ -1336,6 +1397,8 @@ private data class ExploreCell(
     val isFolder: Boolean,
     /** 多章节本子的「主文件夹」：双击 / 浏览会进入它看内部章节。 */
     val isBundle: Boolean,
+    /** 所属条目是否为 R18（Pixiv SFW 虚化封面用）。 */
+    val r18: Boolean = false,
 )
 
 /**
@@ -1347,15 +1410,15 @@ private data class ExploreCell(
 private fun cellsOf(entry: LibraryEntry, filter: String): List<ExploreCell> = buildList {
     if (entry.isBundle) {
         if (entry.folder.isNotEmpty()) {
-            add(ExploreCell(entry.folder, R.string.explorer_type_bundle, true, true))
+            add(ExploreCell(entry.folder, R.string.explorer_type_bundle, true, true, entry.r18))
         }
         return@buildList
     }
     if (entry.folder.isNotEmpty() && filter != FILTER_PDF) {
-        add(ExploreCell(entry.folder, R.string.explorer_type_folder, true, false))
+        add(ExploreCell(entry.folder, R.string.explorer_type_folder, true, false, entry.r18))
     }
     if (entry.pdf.isNotEmpty() && filter != FILTER_FOLDER) {
-        add(ExploreCell(entry.pdf, R.string.explorer_type_pdf, false, false))
+        add(ExploreCell(entry.pdf, R.string.explorer_type_pdf, false, false, entry.r18))
     }
 }
 
@@ -1384,6 +1447,59 @@ private fun kindMatches(entry: LibraryEntry, kind: String): Boolean = when (kind
     else -> true
 }
 
+/** 来源筛选匹配：`all` 全通过；其余按 `entry.source`（缺省 jm）比对（Task 4.10）。 */
+private fun sourceMatches(entry: LibraryEntry, filter: String): Boolean = when (filter) {
+    "jm" -> entry.source.equals("jm", ignoreCase = true)
+    "pixiv" -> entry.source.equals("pixiv", ignoreCase = true)
+    else -> true
+}
+
+/** 来源角标 / 筛选用文案：Pixiv / JM（复用既有来源名文案）。 */
+private fun sourceLabelRes(source: String): Int =
+    if (source.equals("pixiv", ignoreCase = true)) R.string.source_name_pixiv else R.string.source_name_jm
+
+/** 资源管理器来源筛选胶囊：「全部 / 禁漫 / Pixiv」（Task 4.10，与任务页同风格）。 */
+@Composable
+private fun ExplorerSourceChips(state: ExplorerState) {
+    val options = listOf(
+        "all" to stringResource(R.string.history_source_all),
+        "jm" to stringResource(R.string.source_name_jm),
+        "pixiv" to stringResource(R.string.source_name_pixiv),
+    )
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        options.forEach { (value, label) ->
+            val active = state.sourceFilter == value
+            Surface(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .clickable {
+                        if (state.sourceFilter != value) {
+                            state.sourceFilter = value
+                            state.clearChecked()
+                        }
+                    },
+                shape = RoundedCornerShape(50),
+                color = if (active) MaterialTheme.colorScheme.primaryContainer
+                else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                tonalElevation = 0.dp,
+            ) {
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (active) MaterialTheme.colorScheme.onPrimaryContainer
+                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
 /** 当前筛选下**可被勾选**的路径（全选框据它算三态、并决定「全选」选哪些）。 */
 private fun selectablePaths(entry: LibraryEntry, filter: String): List<String> =
     cellsOf(entry, filter).map { it.path }
@@ -1403,6 +1519,7 @@ private fun EntryRow(
     typeRes: Int,
     iconRes: Int,
     checked: Boolean,
+    source: String = "jm",
     onToggle: () -> Unit,
     onOpen: () -> Unit,
     indent: Boolean,
@@ -1447,6 +1564,13 @@ private fun EntryRow(
                     text = stringResource(typeRes),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = stringResource(sourceLabelRes(source)),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
                 )
             }
         }

@@ -19,6 +19,7 @@ package com.j2pmobile.android.ui
 import android.graphics.Bitmap
 import com.j2pmobile.android.AlbumDetail
 import com.j2pmobile.android.CommentItem
+import com.j2pmobile.android.NovelDetailData
 import com.j2pmobile.android.PreviewPageMeta
 
 /**
@@ -101,6 +102,9 @@ class PageCache {
     /** 本子 ID → 预览（原图字节 + 位图，最贵，留得最少）。 */
     private val previews = LruMap<String, AlbumPreview>(PREVIEW_CAPACITY)
 
+    /** 小说 ID（cacheKey `novel|id`）→ 小说详情与正文（纯文本，详情页与阅读器共用）。 */
+    private val novels = LruMap<String, NovelDetailData>(DETAIL_CAPACITY)
+
     fun detail(albumId: String): AlbumDetail? = if (albumId.isEmpty()) null else details[albumId]
 
     fun putDetail(albumId: String, value: AlbumDetail) {
@@ -120,11 +124,19 @@ class PageCache {
         if (albumId.isNotEmpty()) previews.put(albumId, value)
     }
 
+    fun novel(cacheKey: String): NovelDetailData? =
+        if (cacheKey.isEmpty()) null else novels[cacheKey]
+
+    fun putNovel(cacheKey: String, value: NovelDetailData) {
+        if (cacheKey.isNotEmpty()) novels.put(cacheKey, value)
+    }
+
     /** 设置页「清除缓存」：丢掉全部页面缓存（不影响登录态、配置与下载任务）。 */
     fun clear() {
         details.clear()
         comments.clear()
         previews.clear()
+        novels.clear()
     }
 
     private companion object {

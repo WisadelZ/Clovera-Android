@@ -23,7 +23,9 @@ import android.graphics.Color as AndroidColor
 import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Shader
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
@@ -41,6 +43,8 @@ import com.j2pmobile.android.ui.PixivAlbumDetailContent
 import com.j2pmobile.android.ui.PixivHomeLoad
 import com.j2pmobile.android.ui.StatusKind
 import com.j2pmobile.android.ui.ThemeMode
+import com.j2pmobile.android.ui.UgoiraPlayState
+import com.j2pmobile.android.ui.UgoiraPreviewSurface
 import com.j2pmobile.android.ui.components.CoverCache
 import org.junit.After
 import org.junit.Before
@@ -188,6 +192,64 @@ class PixivDetailPreviewTest {
         }
     }
 
+    @Test
+    @Config(qualifiers = "zh-rCN-w411dp-h1500dp-xxxhdpi")
+    fun detail_pixiv_ugoira_light() {
+        val frame = ugoiraFrame()
+        render(ThemeMode.LIGHT, "preview_detail_pixiv_ugoira_light.png") {
+            PixivAlbumDetailContent(
+                albumId = "153633654",
+                detail = fakeUgoiraDetail(),
+                previewMetas = listOf(PreviewPageMeta(width = 455, height = 560)),
+                previewBitmaps = listOf(frame),
+                previewBytes = emptyList(),
+                previewLoading = false,
+                previewError = null,
+                onRetryPreview = {},
+                related = PixivHomeLoad(data = fakeUgoiraRelated()),
+                authorWorks = PixivHomeLoad(data = fakeUgoiraAuthorWorks()),
+                onRetryRelated = {},
+                onRetryAuthorWorks = {},
+                onOpenRelatedAlbum = {},
+                onOpenPixivTag = { _, _ -> },
+                onDownload = {},
+                statusRes = com.j2pmobile.android.R.string.status_ready,
+                statusArg = null,
+                statusKind = StatusKind.IDLE,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "zh-rCN-w411dp-h520dp-xxxhdpi")
+    fun ugoira_preview_playing_light() {
+        renderUgoiraSurface(UgoiraPlayState.PLAYING, "preview_ugoira_playing_light.png")
+    }
+
+    @Test
+    @Config(qualifiers = "zh-rCN-w411dp-h520dp-xxxhdpi")
+    fun ugoira_preview_paused_light() {
+        renderUgoiraSurface(UgoiraPlayState.PAUSED, "preview_ugoira_paused_light.png")
+    }
+
+    private fun renderUgoiraSurface(state: UgoiraPlayState, file: String) {
+        val frame = ugoiraFrame()
+        render(ThemeMode.LIGHT, file) {
+            UgoiraPreviewSurface(
+                bitmap = frame,
+                state = state,
+                error = null,
+                onPlay = {},
+                onPause = {},
+                onSurfaceClick = {},
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(455f / 560f),
+            )
+        }
+    }
+
     private fun render(mode: String, file: String, content: @Composable () -> Unit) {
         composeRule.setContent {
             Jm2pdfTheme(mode = mode) {
@@ -252,6 +314,67 @@ class PixivDetailPreviewTest {
             "ugoira" to false,
             "novel" to false,
         ),
+    )
+
+    private fun fakeUgoiraDetail() = fakeDetail().copy(
+        id = "153633654",
+        title = "射命丸文 パース練習（动图示例）",
+        tags = "うごイラ 東方Project 射命丸文",
+        tagList = listOf("うごイラ", "東方Project", "射命丸文"),
+        tagsDetail = listOf(
+            TagRef("うごイラ", "动图"),
+            TagRef("東方Project", "东方Project"),
+            TagRef("射命丸文", "射命丸文"),
+        ),
+        pages = 1,
+        illustType = 2,
+        isAnimated = true,
+        url = "https://www.pixiv.net/artworks/153633654",
+        capabilities = mapOf(
+            "favorite" to false,
+            "bookmark" to false,
+            "like" to false,
+            "comments" to false,
+            "download" to true,
+            "preview" to true,
+            "official_url" to true,
+            "artist" to true,
+            "ugoira" to true,
+            "novel" to false,
+        ),
+    )
+
+    private fun ugoiraFrame(): Bitmap {
+        val bitmap = Bitmap.createBitmap(455, 560, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        paint.shader = LinearGradient(
+            0f, 0f, 455f, 560f,
+            0xFFB3E5FC.toInt(), 0xFF4FC3F7.toInt(),
+            Shader.TileMode.CLAMP,
+        )
+        canvas.drawRect(0f, 0f, 455f, 560f, paint)
+        paint.shader = null
+        paint.color = AndroidColor.argb(80, 255, 255, 255)
+        canvas.drawCircle(330f, 170f, 100f, paint)
+        paint.color = AndroidColor.WHITE
+        paint.textSize = 64f
+        paint.textAlign = Paint.Align.CENTER
+        paint.isFakeBoldText = true
+        canvas.drawText("帧 2", 227f, 320f, paint)
+        return bitmap
+    }
+
+    private fun fakeUgoiraAuthorWorks() = listOf(
+        work("u1", "动图作品一", 1, 612, 1).copy(illustType = 2, isAnimated = true),
+        work("u2", "静态作品二", 3, 540, 2),
+        work("u3", "动图作品三", 1, 498, 3).copy(illustType = 2, isAnimated = true),
+    )
+
+    private fun fakeUgoiraRelated() = listOf(
+        work("ur1", "相关动图一", 1, 874, 5).copy(illustType = 2, isAnimated = true),
+        work("ur2", "相关推荐二", 5, 765, 6),
+        work("ur3", "相关推荐三", 2, 690, 7),
     )
 
     private fun previewPages(): Pair<List<PreviewPageMeta>, List<Bitmap>> {

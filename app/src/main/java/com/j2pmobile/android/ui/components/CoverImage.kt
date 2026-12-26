@@ -32,9 +32,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.unit.dp
 import com.j2pmobile.android.CoverRequest
 import com.j2pmobile.android.NetConfig
 import com.j2pmobile.android.R
@@ -152,7 +154,7 @@ suspend fun warmCover(url: String) {
  * 注意：**不做点击放大**（第 4 步的既定交互调整），点击行为由外层卡片统一处理。
  */
 @Composable
-fun CoverImage(url: String, modifier: Modifier = Modifier) {
+fun CoverImage(url: String, modifier: Modifier = Modifier, blurred: Boolean = false) {
     var bitmap by remember(url) { mutableStateOf(CoverCache.get(url)) }
 
     LaunchedEffect(url) {
@@ -170,10 +172,12 @@ fun CoverImage(url: String, modifier: Modifier = Modifier) {
 
     val current = bitmap
     if (current != null) {
+        // SFW 虚化：先把图缩到极小再放大（所有 API 级别都会糊掉，不只靠 Android 12+ 的 RenderEffect）
+        val shown: Bitmap = if (blurred) rememberedBlurSource(url, current) else current
         Image(
-            bitmap = current.asImageBitmap(),
+            bitmap = shown.asImageBitmap(),
             contentDescription = null,
-            modifier = modifier,
+            modifier = if (blurred) modifier.blur(24.dp) else modifier,
             contentScale = ContentScale.Crop,
         )
     } else {
@@ -188,4 +192,24 @@ fun CoverImage(url: String, modifier: Modifier = Modifier) {
             )
         }
     }
+}
+
+/** 虚化用的超小缩略图（缓存复用；原图不被修改）。 */
+@Composable
+private fun rememberedBlurSource(url: String, source: Bitmap): Bitmap =
+    remember(url, source) { blurredBitmap(source) }
+
+/** 把封面缩成极小图再交回上层放大（SFW 虚化用；所有 API 级别都会糊掉）。 */
+fun blurredBitmap(source: Bitmap): Bitmap = try {
+    val width = source.width.coerceAtLeast(1)
+    val height = source.height.coerceAtLeast(1)
+    val smallW = 12
+    val smallH = (height.toLong() * smallW / width).toInt().coerceAtLeast(1)
+    val first = Bitmap.createScaledBitmap(source, smallW, smallH, true)
+    // 再缩一轮让块状感更弱，放大后呈现近似高斯模糊的柔和色块
+    val secondW = 6
+    val secondH = (smallH.toLong() * secondW / smallW).toInt().coerceAtLeast(1)
+    Bitmap.createScaledBitmap(first, secondW, secondH, true)
+} catch (_: Throwable) {
+    source
 }

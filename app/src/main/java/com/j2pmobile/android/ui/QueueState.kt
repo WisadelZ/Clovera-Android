@@ -59,6 +59,8 @@ class QueueState {
     var keywordInput by mutableStateOf("")
     var keyword by mutableStateOf("")
     var statusFilter by mutableStateOf(TaskStatus.FILTER_ALL)
+    /** 来源筛选：`all` / `jm` / `pixiv`（默认全部）。 */
+    var sourceFilter by mutableStateOf("all")
     var sortKey by mutableStateOf("added")
     var sortDesc by mutableStateOf(false)
 
@@ -75,7 +77,7 @@ class QueueState {
 
     /** 拉一次快照并写回界面状态；失败时保留上一次结果，只记日志。 */
     suspend fun refresh() {
-        when (val result = ApiBridge.queueSnapshot(keyword, statusFilter, sortKey, sortDesc)) {
+        when (val result = ApiBridge.queueSnapshot(keyword, statusFilter, sortKey, sortDesc, sourceFilter)) {
             is ApiResult.Ok -> {
                 tasks = result.value.tasks
                 stats = result.value.stats

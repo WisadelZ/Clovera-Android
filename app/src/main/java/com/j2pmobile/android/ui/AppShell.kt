@@ -21,6 +21,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -52,6 +53,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -67,8 +69,11 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import com.j2pmobile.android.AlbumItem
 import com.j2pmobile.android.ApiBridge
 import com.j2pmobile.android.ApiResult
+import com.j2pmobile.android.DownloadJob
+import com.j2pmobile.android.DownloadMode
 import com.j2pmobile.android.MediaKind
 import com.j2pmobile.android.NoticeCenter
 import com.j2pmobile.android.ProviderState
@@ -78,15 +83,19 @@ import com.j2pmobile.android.Platform
 import com.j2pmobile.android.QueueBridge
 import com.j2pmobile.android.R
 import com.j2pmobile.android.ReaderSource
+import com.j2pmobile.android.ShelfItem
 import com.j2pmobile.android.SourceNode
 import com.j2pmobile.android.SourceState
 import com.j2pmobile.android.Updater
 import com.j2pmobile.android.forceRestart
 import com.j2pmobile.android.ui.components.CoverCache
+import com.j2pmobile.android.ui.components.PixivErrorDialog
+import com.j2pmobile.android.ui.components.PixivErrorKind
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import java.io.File
 
 /**
@@ -121,20 +130,88 @@ fun AppShell(onRecreate: () -> Unit) {
     val search = remember { SearchState() }
     val pixivSearch = remember { PixivSearchState() }
     val pixivResults = remember { PixivSearchResultsState() }
+    val pixivBookmarks = remember { PixivBookmarksState() }
+    val pixivCollection = remember { PixivCollectionState() }
+    val pixivUserList = remember { PixivUserListState() }
+    val pixivNewWorks = remember { PixivNewWorksState() }
     val ranking = remember { RankingState() }
     val artist = remember { ArtistState() }
+    // 本地状态标记（已下载/已读/已收藏）+ 「隐藏已下载」共用开关（持久化）
+    val workStates = remember { LocalWorkStatesStore() }
+    var hideDownloaded by remember { mutableStateOf(HideDownloadedPref.read(context)) }
+    val onToggleHideDownloaded: () -> Unit = {
+        hideDownloaded = !hideDownloaded
+        HideDownloadedPref.write(context, hideDownloaded)
+    }
+    // Pixiv 安全模式（Task 2.19）：开关状态 + 「本次允许」放行键 + 兜底三选窗
+    val sfw = remember { SfwController() }
+    sfw.onPersist = { value ->
+        scope.launch {
+            ApiBridge.updateConfig(
+                JSONObject().put(
+                    "providers",
+                    JSONObject().put("pixiv", JSONObject().put("sfw", value)),
+                )
+            )
+        }
+    }
+    sfw.openSettings = { stack = stack + AppRoute.Settings }
+    // 统一错误回退弹窗（Task 3.4）：全局只此一份，页面通过 onPixivError 上报四类 Pixiv 错误
+    val errorCenter = remember { PixivErrorCenter() }
+    // Pixiv 批量入队（Task 4.7.3）：长按作品卡进入多选，底部操作条统一入队
+    val batch = remember { PixivBatchController() }
+    val reportPixivError: PixivErrorReporter = { err, retry -> errorCenter.report(err, retry) }
     val tagFavorite = remember { TagFavoriteState() }
     val history = remember { HistoryState() }
     val explorer = remember { ExplorerState() }
     val reader = remember { ReaderState() }
+    // 阅读器取页失败（Pixiv 在线本子）同样走统一错误回退弹窗（Task 3.4）
+    reader.onPixivError = reportPixivError
     // 页面级缓存：详情 / 预览缩略图 / 评论在切走再回来时直接复用，随进程退出彻底释放
     val pageCache = remember { PageCache() }
     val updateCenter = remember { UpdateCenter(context, scope) }
     var albumId by remember { mutableStateOf("") }
     var albumSource by remember { mutableStateOf("jm") }
+    // 当前小说（详情与阅读器共用）：novelTitle 由脚本异步回填，顶栏/阅读器标题用
+    var novelId by remember { mutableStateOf("") }
+    var novelTitle by remember { mutableStateOf("") }
+    // 小说阅读器沉浸（点正文切换；沉浸时收起顶栏与底栏）
+    var novelImmersive by remember { mutableStateOf(false) }
+    // 系列页（Task 5.3）：当前系列类型（illust/novel）与 ID
+    var seriesKind by remember { mutableStateOf("illust") }
+    var seriesId by remember { mutableStateOf("") }
     var exploreSource by remember { mutableStateOf("jm") }
     var providers by remember { mutableStateOf<List<ProviderState>>(emptyList()) }
     val current = stack.last()
+
+    // 批量入队只在浏览主页 / 搜索 / 榜单 / 画师页开放；离开这些页面时退出多选
+    LaunchedEffect(current) {
+        batch.allowed = current == AppRoute.Explore || current == AppRoute.PixivSearch ||
+            current == AppRoute.PixivSearchResults || current == AppRoute.Ranking ||
+            current == AppRoute.Artist || current == AppRoute.ArtistWorks
+        if (!batch.allowed && batch.selecting) batch.clear()
+    }
+
+    // 进入 Pixiv 相关页面时刷新本地状态（Python 侧实时扫描下载目录 + 历史 + 本地书签）
+    LaunchedEffect(current) {
+        // 登录 / 验证页未成功就离开时，清掉错误弹窗暂存的重试动作，避免以后误触发
+        if (current != AppRoute.WebLogin && current != AppRoute.WebVerify) {
+            errorCenter.clearAfterAuth()
+        }
+        when (current) {
+            AppRoute.Explore, AppRoute.PixivSearch, AppRoute.PixivSearchResults,
+            AppRoute.Ranking, AppRoute.Artist, AppRoute.ArtistWorks,
+            AppRoute.Album, AppRoute.NovelDetail, AppRoute.PixivBookmarks,
+            AppRoute.PixivCollection,
+            -> workStates.refresh()
+            else -> Unit
+        }
+    }
+
+    // 任务完成 / 取消等终态通知（Task 4.10）：刷新本地状态角标，不依赖当前所在页面
+    LaunchedEffect(Unit) {
+        QueueBridge.workRevision.collect { workStates.refresh() }
+    }
 
     // 阅读器标题点击后的资料弹窗（在线本子 / 本地 PDF / 图片文件夹统一成同一组字段）
     var readerMetaOpen by remember { mutableStateOf(false) }
@@ -159,14 +236,30 @@ fun AppShell(onRecreate: () -> Unit) {
     }
 
     /** 打开作品详情：同步记录来源，供详情页按源请求与隐藏 JM 专有动作。 */
-    fun openAlbum(source: String, id: String) {
-        albumSource = source
-        albumId = id
-        stack = stack + AppRoute.Album
+    fun openAlbum(source: String, id: String, r18: Boolean = false, title: String = "") {
+        val src = source.ifBlank { "jm" }
+        val proceed = {
+            // 只有「本次允许」放行的同一部作品能带着放行键进来，其余一律清掉
+            if (sfw.allowedKey != "$src|$id") sfw.allowedKey = null
+            albumSource = src
+            albumId = id
+            stack = stack + AppRoute.Album
+        }
+        if (sfw.isBlocked(src, id, r18)) {
+            sfw.pending = SfwPending("$src|$id", title, onAllow = { proceed() })
+        } else {
+            proceed()
+        }
+    }
+
+    /** 列表 / 历史里的作品条目点击：带上条目的来源、r18 与标题走统一详情入口。 */
+    fun openAlbumItem(item: AlbumItem) {
+        openAlbum(item.source.ifBlank { "jm" }, item.id, r18 = item.r18, title = item.name)
     }
 
     /** 打开榜单页：按来源与类别进入（Pixiv 主页的「查看更多」/ 禁漫日周月榜共用）。 */
     fun openRanking(source: String, kind: String, content: String) {
+        sfw.allowedKey = null
         ranking.open(kind, source, content)
         stack = stack + AppRoute.Ranking
     }
@@ -175,6 +268,7 @@ fun AppShell(onRecreate: () -> Unit) {
     fun openArtist(uid: String) {
         val id = uid.trim()
         if (id.isEmpty()) return
+        sfw.allowedKey = null
         artist.open(id)
         stack = stack.filterNot { it == AppRoute.Artist || it == AppRoute.ArtistWorks } + AppRoute.Artist
     }
@@ -185,10 +279,56 @@ fun AppShell(onRecreate: () -> Unit) {
         stack = stack + AppRoute.ArtistWorks
     }
 
+    /** 打开小说详情：栈里已有小说详情/阅读器先清掉，系列切换与相关推荐直达新作品详情。 */
+    fun openNovel(id: String, r18: Boolean = false, title: String = "") {
+        val target = id.trim()
+        if (target.isEmpty()) return
+        val proceed = {
+            if (sfw.allowedKey != "pixiv|$target") sfw.allowedKey = null
+            novelId = target
+            novelTitle = title
+            novelImmersive = false
+            stack = stack.filterNot { it == AppRoute.NovelDetail || it == AppRoute.NovelReader } +
+                AppRoute.NovelDetail
+        }
+        if (sfw.isBlocked("pixiv", target, r18)) {
+            sfw.pending = SfwPending("pixiv|$target", title, onAllow = { proceed() })
+        } else {
+            proceed()
+        }
+    }
+
+    /** 小说详情「开始阅读」：进入独立阅读器页。 */
+    fun openNovelReader() {
+        if (novelId.isBlank()) return
+        if (sfw.allowedKey != "pixiv|$novelId") sfw.allowedKey = null
+        novelImmersive = false
+        stack = stack + AppRoute.NovelReader
+    }
+
+    /** 打开 Pixiv 系列页（Task 5.3）：kind=illust（插画/漫画）或 novel（小说）。 */
+    fun openSeries(kind: String, id: String) {
+        val sid = id.trim()
+        if (sid.isEmpty()) return
+        seriesKind = if (kind == "novel") "novel" else "illust"
+        seriesId = sid
+        stack = stack + AppRoute.Series
+    }
+
+    /** 阅读器里切上一话/下一话：只换当前小说，不新增栈层（返回回到新作品详情）。 */
+    fun switchNovelInReader(id: String) {
+        val target = id.trim()
+        if (target.isEmpty()) return
+        if (sfw.allowedKey != "pixiv|$target") sfw.allowedKey = null
+        novelId = target
+        novelTitle = ""
+    }
+
     /** 记录 Pixiv 搜索历史并进入结果页（标签进入带标签页头；关键词默认插画 tab）。 */
     fun openPixivResults(keyword: String, category: String = MediaKind.ILLUST, fromTag: Boolean = false) {
         val word = keyword.trim()
         if (word.isEmpty()) return
+        sfw.allowedKey = null
         pixivSearch.history = PixivSearchHistory.add(context, word)
         pixivSearch.input = word
         pixivResults.open(word, category, fromTag)
@@ -206,6 +346,7 @@ fun AppShell(onRecreate: () -> Unit) {
 
     /** 打开 Pixiv 搜索落地页（AppBar 搜索图标进入）。 */
     fun openPixivSearchLanding() {
+        sfw.allowedKey = null
         pixivSearch.input = ""
         pixivSearch.typed = PixivTypedSuggest()
         stack = stack + AppRoute.PixivSearch
@@ -222,11 +363,38 @@ fun AppShell(onRecreate: () -> Unit) {
         }
     }
 
-    /** 关掉阅读会话：清掉状态并让 Python 释放句柄（缓存随之回收）。 */
+    /** 写入漫画阅读进度（Task 2.17 继续阅读）：在线与本地都按 source|albumId 记页码/总页数。 */
+    fun saveMangaProgress(source: ReaderSource, page: Int) {
+        val albumId = source.albumId
+        if (albumId.isBlank() || source.pageCount <= 0) return
+        val target = page.coerceIn(0, source.pageCount - 1)
+        scope.launch {
+            ApiBridge.progressSave(
+                source = source.source.ifBlank { "jm" },
+                kind = "manga",
+                albumId = albumId,
+                page = target,
+                total = source.pageCount,
+                name = source.name,
+                online = source.online,
+                localPath = source.localPath,
+                r18 = source.isR18,
+            )
+        }
+    }
+
+    /** 关掉阅读会话：先记下离开时的页码（继续阅读），再清状态并让 Python 释放句柄。 */
     fun closeReader() {
         readerMetaOpen = false
-        if (reader.source == null) return
+        val source = reader.source
+        if (source == null) return
+        val page = if (reader.vertical) {
+            reader.listState.firstVisibleItemIndex
+        } else {
+            reader.pagerState.currentPage
+        }
         val handle = reader.handle
+        saveMangaProgress(source, page)
         reader.reset()
         scope.launch { ApiBridge.readerClose(handle) }
     }
@@ -253,13 +421,101 @@ fun AppShell(onRecreate: () -> Unit) {
         if (stack.size <= 1) return
         val leaving = stack.last()
         stack = stack.dropLast(1)
+        // 离开详情页即清掉「本次允许」；详情 ↔ 自己的阅读器之间来回不失效
+        if (leaving == AppRoute.Album || leaving == AppRoute.NovelDetail) sfw.allowedKey = null
         if (leaving == AppRoute.Reader) closeReader()
+        if (leaving == AppRoute.NovelReader) novelImmersive = false
+        // 小说页全部退栈后清掉标题，避免顶栏残留上一本小说名
+        if (stack.none { it == AppRoute.NovelDetail || it == AppRoute.NovelReader }) {
+            novelTitle = ""
+            novelImmersive = false
+        }
     }
 
-    /** 打开阅读器（由资源管理器 / 本子详情页把已就绪的会话交进来）。 */
-    fun openReader(source: ReaderSource) {
+    /**
+     * 打开阅读器（由资源管理器 / 本子详情页 / 继续阅读把已就绪的会话交进来）。
+     * [jumpTo] 为上次阅读页（0 起）；打开即写入一条进度（Task 2.17 主人裁决⑦）。
+     */
+    fun openReader(source: ReaderSource, jumpTo: Int? = null) {
+        if (sfw.allowedKey != "${source.source.ifBlank { "jm" }}|${source.albumId}") {
+            sfw.allowedKey = null
+        }
         reader.open(source)
+        val target = (jumpTo ?: 0).coerceIn(0, (source.pageCount - 1).coerceAtLeast(0))
+        reader.pendingJump = target
         stack = stack + AppRoute.Reader
+        saveMangaProgress(source, target)
+    }
+
+    /** 继续阅读点漫画条目：在线发起阅读会话 / 本地用记录路径重开，失败保留列表并提示。 */
+    fun openContinueItem(item: ShelfItem) {
+        val src = item.source.ifBlank { "jm" }
+        val key = "$src|${item.id}"
+        val proceed = {
+            if (sfw.allowedKey != key) sfw.allowedKey = null
+            if (item.kind == "novel") {
+                // 小说直接进小说阅读器上次位置（NovelReaderPrefs 已保存百分比）
+                novelId = item.id
+                novelTitle = item.name
+                novelImmersive = false
+                stack = stack + AppRoute.NovelReader
+            } else {
+                scope.launch {
+                    val result = if (item.online) {
+                        ApiBridge.readerOpenOnline(item.id, item.source)
+                    } else if (item.localPath.isNotBlank()) {
+                        ApiBridge.readerOpenLocal(item.localPath)
+                    } else {
+                        ApiResult.Err(context.getString(R.string.continue_open_failed, item.name))
+                    }
+                    when (result) {
+                        is ApiResult.Ok -> {
+                            val source = result.value
+                            if (source == null) {
+                                Toast.makeText(
+                                    context,
+                                    context.getString(
+                                        R.string.continue_open_failed,
+                                        context.getString(R.string.reader_empty),
+                                    ),
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                            } else {
+                                openReader(source, jumpTo = item.page)
+                            }
+                        }
+
+                        is ApiResult.Err -> {
+                            // Pixiv 在线本子：四类错误走统一错误回退弹窗，重试即重新打开该条目
+                            val shown = src == "pixiv" &&
+                                errorCenter.report(result) { openContinueItem(item) }
+                            if (!shown) {
+                                Toast.makeText(
+                                    context,
+                                    context.getString(R.string.continue_open_failed, result.message),
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (sfw.isBlocked(src, item.id, item.r18)) {
+            sfw.pending = SfwPending(key, item.name, onAllow = { proceed() })
+        } else {
+            proceed()
+        }
+    }
+
+    /** 待读条目点击：按来源与作品类型进对应详情页（小说 / 插画漫画）。 */
+    fun openLaterItem(item: ShelfItem) {
+        val src = item.source.ifBlank { "jm" }
+        if (src == "pixiv" && item.kind == MediaKind.NOVEL) {
+            openNovel(item.id, r18 = item.r18, title = item.name)
+        } else {
+            openAlbum(src, item.id, r18 = item.r18, title = item.name)
+        }
     }
 
     // 通知运行时权限（API 33+）：下载前台服务的进度通知需要它。
@@ -281,6 +537,10 @@ fun AppShell(onRecreate: () -> Unit) {
         val app = config.optJSONObject("config")?.optJSONObject("app")
         val mode = app?.optString("theme_mode")
         if (mode != null && mode in ThemeMode.all) themeMode = mode
+        // Pixiv SFW：读 providers.pixiv.sfw（旧配置缺字段视为关闭）
+        val pixivConf = config.optJSONObject("config")?.optJSONObject("providers")
+            ?.optJSONObject("pixiv")
+        sfw.enabled = pixivConf?.optBoolean("sfw", false) == true
         // 自动更新：等界面完全起来（并给冷启动的 Python 预热让路）后再检查；
         // 无更新或出错都保持静默，只有真的发现新版本才弹窗。
         if (app?.optBoolean("auto_update", false) == true) {
@@ -354,13 +614,62 @@ fun AppShell(onRecreate: () -> Unit) {
         favorite.reset()
     }
 
+    /** 批量把 Pixiv 插画/漫画加入下载队列（只提交选中项，遵守 SFW 三选窗）。 */
+    fun enqueuePixivBatch(items: List<AlbumItem>) {
+        if (items.isEmpty()) return
+        val mode = if (download.mergeChapters) DownloadMode.MERGE else DownloadMode.SEPARATE
+        scope.launch {
+            val jobs = items.map { DownloadJob(albumId = it.id, mode = mode, source = "pixiv") }
+            when (val result = ApiBridge.queueEnqueue(jobs)) {
+                is ApiResult.Ok -> {
+                    val added = result.value.added
+                    if (added.isNotEmpty()) {
+                        queue.setStatus(R.string.status_task_enqueued, StatusKind.OK, added.size.toString())
+                    } else {
+                        queue.setStatus(
+                            R.string.status_task_duplicated,
+                            StatusKind.ERR,
+                            result.value.duplicated.distinct().joinToString(", "),
+                        )
+                    }
+                    batch.clear()
+                    queue.refresh()
+                }
+
+                is ApiResult.Err -> {
+                    queue.setStatus(R.string.status_error_hint, StatusKind.ERR, result.message)
+                }
+            }
+        }
+    }
+
+    /** 「加入下载队列」按钮：选中项含 R18 且 SFW 开启时先走与单条入队一致的三选窗。 */
+    fun requestBatchEnqueue() {
+        val items = batch.items()
+        if (items.isEmpty()) return
+        val blocked = items.count { it.source == "pixiv" && it.r18 }
+        val proceed = { enqueuePixivBatch(items) }
+        if (blocked > 0 && sfw.enabled) {
+            sfw.pending = SfwPending(
+                key = "pixiv-batch|${items.joinToString(",") { it.id }}",
+                title = context.getString(R.string.pixiv_batch_r18_title, blocked),
+                onAllow = proceed,
+            )
+        } else {
+            proceed()
+        }
+    }
+
     BackHandler(enabled = stack.size > 1) { popPage() }
 
+    CompositionLocalProvider(LocalSfw provides sfw, LocalPixivBatch provides batch) {
     Jm2pdfTheme(themeMode) {
         Scaffold(
             topBar = {
                 // 阅读器沉浸式：顶栏也收起，画面铺满整屏（点画面可再唤出）
-                if (!(current == AppRoute.Reader && reader.immersive)) {
+                if (!(current == AppRoute.Reader && reader.immersive) &&
+                    !(current == AppRoute.NovelReader && novelImmersive)
+                ) {
                     TopAppBar(
                         title = {
                             // 阅读器用本子名当标题：字号收小（默认 titleLarge 在窄屏上放不下长标题），
@@ -386,6 +695,14 @@ fun AppShell(onRecreate: () -> Unit) {
                                 current == AppRoute.PixivSearchResults &&
                                     pixivResults.keyword.isNotEmpty() -> Text(
                                     text = pixivResults.keyword,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+
+                                // 小说阅读器用小说标题当顶栏标题（取不到时退回通用标题）
+                                current == AppRoute.NovelReader && novelTitle.isNotEmpty() -> Text(
+                                    text = novelTitle,
                                     style = MaterialTheme.typography.titleMedium,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
@@ -429,6 +746,15 @@ fun AppShell(onRecreate: () -> Unit) {
                                     )
                                 }
                             }
+                            if (current == AppRoute.PixivUserHome) {
+                                // 草稿 pixiv-user.html：个人首页右上角齿轮直达设置
+                                IconButton(onClick = { stack = stack + AppRoute.Settings }) {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_settings),
+                                        contentDescription = stringResource(R.string.settings_title),
+                                    )
+                                }
+                            }
                             if (current == AppRoute.Reader) {
                                 // 左边「打开书签」（多个书签的图标），右边「阅读设置」（小齿轮）；
                                 // 两者都是独立页面（压栈），返回键逐级退回阅读器
@@ -462,22 +788,46 @@ fun AppShell(onRecreate: () -> Unit) {
                 // 阅读器整屏都留给画面，底部导航收起（返回键回上一级）；
                 // 「阅读设置 / 书签」是阅读器的二级页，同样不显示底部导航
                 if (current != AppRoute.Reader &&
+                    current != AppRoute.NovelReader &&
                     current != AppRoute.ReaderSettings &&
-                    current != AppRoute.Bookmarks
+                    current != AppRoute.Bookmarks &&
+                    current != AppRoute.WebLogin &&
+                    current != AppRoute.WebVerify &&
+                    // Task 3.5–3.10：账号来源详情页、Pixiv 个人首页 / 书签 / 收藏 / 关注粉丝 / 新作页按草稿无底部标签
+                    current != AppRoute.JmAccount &&
+                    current != AppRoute.PixivUserHome &&
+                    current != AppRoute.PixivBookmarks &&
+                    current != AppRoute.PixivCollection &&
+                    current != AppRoute.PixivFollowing &&
+                    current != AppRoute.PixivFollowers &&
+                    current != AppRoute.PixivNewWorks
                 ) {
-                    NavigationBar {
-                        AppRoute.tabs.forEach { tab ->
-                            NavigationBarItem(
-                                selected = current == tab,
-                                onClick = { stack = listOf(tab) },
-                                icon = {
-                                    Icon(
-                                        painter = painterResource(tabIconRes(tab)),
-                                        contentDescription = null,
-                                    )
-                                },
-                                label = { Text(stringResource(tab.titleRes)) },
+                    Column {
+                        // Task 4.7.3 批量入队操作条（多选模式才显示）
+                        if (batch.selecting) {
+                            PixivBatchBar(
+                                selectedCount = batch.selected.size,
+                                onEnqueue = { requestBatchEnqueue() },
+                                onCancel = { batch.clear() },
                             )
+                        }
+                        NavigationBar {
+                            AppRoute.tabs.forEach { tab ->
+                                NavigationBarItem(
+                                    selected = current == tab,
+                                    onClick = {
+                                        sfw.allowedKey = null
+                                        stack = listOf(tab)
+                                    },
+                                    icon = {
+                                        Icon(
+                                            painter = painterResource(tabIconRes(tab)),
+                                            contentDescription = null,
+                                        )
+                                    },
+                                    label = { Text(stringResource(tab.titleRes)) },
+                                )
+                            }
                         }
                     }
                 }
@@ -506,11 +856,18 @@ fun AppShell(onRecreate: () -> Unit) {
                             PixivExploreScreen(
                                 state = pixivExplore,
                                 onOpenAlbum = { id -> openAlbum("pixiv", id) },
+                                onOpenNovel = { id -> openNovel(id) },
                                 onOpenRanking = { content -> openRanking("pixiv", "day", content) },
                                 onOpenTagSearch = { tag, category ->
                                     openPixivResults(tag, category, fromTag = true)
                                 },
                                 modifier = Modifier.fillMaxSize(),
+                                workStates = workStates.data,
+                                hideDownloaded = hideDownloaded,
+                                onToggleHideDownloaded = onToggleHideDownloaded,
+                                sfwEnabled = sfw.enabled,
+                                onToggleSfw = { sfw.updateEnabled(!sfw.enabled) },
+                                onPixivError = reportPixivError,
                             )
                         },
                         modifier = Modifier.fillMaxSize(),
@@ -544,7 +901,12 @@ fun AppShell(onRecreate: () -> Unit) {
                         },
                         onOpenRelatedAlbum = { id -> openAlbum("pixiv", id) },
                         onOpenArtist = { uid -> openArtist(uid) },
+                        onOpenSeries = { id -> openSeries("illust", id) },
                         modifier = Modifier.fillMaxSize(),
+                        workStates = workStates.data,
+                        hideDownloaded = hideDownloaded,
+                        onSfwBlockedCancel = { popPage() },
+                        onPixivError = reportPixivError,
                     )
 
                     AppRoute.Artist -> ArtistScreen(
@@ -553,6 +915,15 @@ fun AppShell(onRecreate: () -> Unit) {
                         onOpenAlbum = { id -> openAlbum("pixiv", id) },
                         onOpenAllWorks = { openArtistWorks() },
                         modifier = Modifier.fillMaxSize(),
+                        workStates = workStates.data,
+                        hideDownloaded = hideDownloaded,
+                        onToggleHideDownloaded = onToggleHideDownloaded,
+                        onPixivError = reportPixivError,
+                        onOpenFollowing = {
+                            // Task 3.9：画师页「N 已关注」→ 该画师的关注列表（主人裁决 2026-12-25 接通）
+                            pixivUserList.reset(uid = artist.uid, kind = "following")
+                            stack = stack + AppRoute.PixivFollowing
+                        },
                     )
 
                     AppRoute.ArtistWorks -> ArtistScreen(
@@ -560,6 +931,62 @@ fun AppShell(onRecreate: () -> Unit) {
                         allWorks = true,
                         onOpenAlbum = { id -> openAlbum("pixiv", id) },
                         onOpenAllWorks = {},
+                        modifier = Modifier.fillMaxSize(),
+                        workStates = workStates.data,
+                        hideDownloaded = hideDownloaded,
+                        onToggleHideDownloaded = onToggleHideDownloaded,
+                        onPixivError = reportPixivError,
+                        onOpenFollowing = {
+                            pixivUserList.reset(uid = artist.uid, kind = "following")
+                            stack = stack + AppRoute.PixivFollowing
+                        },
+                    )
+
+                    AppRoute.NovelDetail -> NovelDetailScreen(
+                        novelId = novelId,
+                        cache = pageCache,
+                        onOpenReader = { openNovelReader() },
+                        onOpenNovel = { id -> openNovel(id) },
+                        onOpenArtist = { uid -> openArtist(uid) },
+                        onOpenSeries = { id -> openSeries("novel", id) },
+                        onPixivTag = { tag, category ->
+                            openPixivResults(tag, category, fromTag = true)
+                        },
+                        onTitleChange = { novelTitle = it },
+                        modifier = Modifier.fillMaxSize(),
+                        workStates = workStates.data,
+                        hideDownloaded = hideDownloaded,
+                        onSfwBlockedCancel = { popPage() },
+                        onPixivError = reportPixivError,
+                    )
+
+                    AppRoute.NovelReader -> NovelReaderScreen(
+                        novelId = novelId,
+                        cache = pageCache,
+                        immersive = novelImmersive,
+                        onToggleImmersive = { novelImmersive = !novelImmersive },
+                        onOpenNovel = { id -> switchNovelInReader(id) },
+                        onTitleChange = { novelTitle = it },
+                        modifier = Modifier.fillMaxSize(),
+                        onSfwBlockedCancel = { popPage() },
+                        onPixivError = reportPixivError,
+                    )
+
+                    // Task 4.9：画师订阅页（入口=账号中心本地数据区域）
+                    AppRoute.Subscriptions -> SubscriptionsScreen(
+                        onOpenArtist = { uid -> openArtist(uid) },
+                        onOpenAlbum = { id, r18, title -> openAlbum("pixiv", id, r18, title) },
+                        mergeChapters = download.mergeChapters,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+
+                    // Task 5.3：Pixiv 系列页（入口=作品 / 小说详情页「查看系列」）
+                    AppRoute.Series -> SeriesScreen(
+                        kind = seriesKind,
+                        seriesId = seriesId,
+                        onOpenAlbum = { id, r18, title -> openAlbum("pixiv", id, r18, title) },
+                        onOpenNovel = { id -> openNovel(id) },
+                        onOpenArtist = { uid -> openArtist(uid) },
                         modifier = Modifier.fillMaxSize(),
                     )
 
@@ -577,8 +1004,9 @@ fun AppShell(onRecreate: () -> Unit) {
 
                     AppRoute.Account -> AccountScreen(
                         state = account,
-                        onOpenAlbum = { id -> openAlbum("jm", id) },
-                        onOpenFavorites = { stack = stack + AppRoute.Favorite },
+                        onOpenJmAccount = { stack = stack + AppRoute.JmAccount },
+                        onOpenPixivAccount = { stack = stack + AppRoute.PixivUserHome },
+                        onOpenSubscriptions = { stack = stack + AppRoute.Subscriptions },
                         onOpenTagFavorites = {
                             tagFavorite.reset()
                             stack = stack + AppRoute.TagFavorite
@@ -587,11 +1015,130 @@ fun AppShell(onRecreate: () -> Unit) {
                             history.reset()
                             stack = stack + AppRoute.History
                         },
-                        // 账号页预览的 tag 只能跳搜索：用「全部」搜索，返回回到账号页
-                        onOpenTagSearch = { tag ->
+                        // 账号中心预览的 tag 双选：JM 走「全部」搜索；Pixiv 走标签结果页
+                        onOpenJmTagSearch = { tag ->
                             search.open("all", tag)
                             stack = stack + AppRoute.Search
                         },
+                        onOpenPixivTagSearch = { tag ->
+                            openPixivResults(tag, MediaKind.ILLUST, fromTag = true)
+                        },
+                        // Task 2.17：继续阅读 / 待读 折叠菜单 + 完整页
+                        onOpenContinueReading = { stack = stack + AppRoute.ContinueReading },
+                        onOpenLater = { stack = stack + AppRoute.Later },
+                        onContinueItem = { openContinueItem(it) },
+                        onLaterItem = { openLaterItem(it) },
+                        onOpenAlbumItem = { openAlbumItem(it) },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+
+                    // Task 3.5：JMComic 来源详情页（原账号页 JM 内容；本地数据已移至账号中心主屏）
+                    AppRoute.JmAccount -> JmAccountScreen(
+                        state = account,
+                        onOpenAlbum = { id -> openAlbum("jm", id) },
+                        onOpenFavorites = { stack = stack + AppRoute.Favorite },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+
+                    // Task 3.6：Pixiv 个人首页（账号中心 Pixiv 来源卡详情子页）
+                    AppRoute.PixivUserHome -> PixivUserHomeScreen(
+                        onOpenArtist = { uid -> openArtist(uid) },
+                        onOpenNewWorks = {
+                            // Task 3.10：进入新作关注流时重置为默认（插画 / 全部）并重新加载
+                            pixivNewWorks.reset()
+                            stack = stack + AppRoute.PixivNewWorks
+                        },
+                        onOpenCollection = {
+                            // Task 3.8：进入服务端收藏页时重置为默认分段并重新加载
+                            pixivCollection.reset()
+                            stack = stack + AppRoute.PixivCollection
+                        },
+                        onOpenBookmarks = {
+                            // Task 3.7：进入服务端书签页时重置为默认筛选并重新加载
+                            pixivBookmarks.reset()
+                            stack = stack + AppRoute.PixivBookmarks
+                        },
+                        onOpenFollowing = {
+                            // Task 3.9：个人首页「关注」→ 当前登录用户的关注列表
+                            pixivUserList.reset(uid = "", kind = "following")
+                            stack = stack + AppRoute.PixivFollowing
+                        },
+                        onOpenFollowers = {
+                            // Task 3.9：个人首页「粉丝」→ 当前登录用户的粉丝列表
+                            pixivUserList.reset(uid = "", kind = "followers")
+                            stack = stack + AppRoute.PixivFollowers
+                        },
+                        onOpenLocalHistory = {
+                            // 本地浏览记录过滤页：预置来源筛选 Pixiv
+                            history.reset()
+                            history.sourceFilter = "pixiv"
+                            stack = stack + AppRoute.History
+                        },
+                        onOpenSettings = { stack = stack + AppRoute.Settings },
+                        onOpenLogin = { stack = stack + AppRoute.WebLogin },
+                        onSubmitClick = {
+                            // 裁决（2026-12-25）：投稿作品不跳外链，仅提示去 Pixiv 官方渠道投稿
+                            Toast.makeText(
+                                context,
+                                R.string.pixiv_user_submit_hint,
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                        onPixivError = reportPixivError,
+                    )
+
+                    // Task 3.7：Pixiv 服务端书签页（个人首页「书签」入口的二级页）
+                    AppRoute.PixivBookmarks -> PixivBookmarksScreen(
+                        state = pixivBookmarks,
+                        onOpenAlbum = { id, r18, title -> openAlbum("pixiv", id, r18, title) },
+                        onOpenNovel = { id -> openNovel(id) },
+                        onOpenLogin = { stack = stack + AppRoute.WebLogin },
+                        modifier = Modifier.fillMaxSize(),
+                        workStates = workStates.data,
+                        // 首屏加载后会写入服务端已书签缓存，这里再刷一次本地状态让「已收藏」角标生效
+                        onBookmarksLoaded = { scope.launch { workStates.refresh() } },
+                        onPixivError = reportPixivError,
+                    )
+
+                    // Task 3.8：Pixiv 服务端收藏页（个人首页「收藏」入口的二级页）
+                    AppRoute.PixivCollection -> PixivCollectionScreen(
+                        state = pixivCollection,
+                        onOpenAlbum = { id, r18, title -> openAlbum("pixiv", id, r18, title) },
+                        onOpenNovel = { id -> openNovel(id) },
+                        onOpenLogin = { stack = stack + AppRoute.WebLogin },
+                        modifier = Modifier.fillMaxSize(),
+                        workStates = workStates.data,
+                        onPixivError = reportPixivError,
+                    )
+
+                    // Task 3.9：Pixiv 关注 / 粉丝列表（个人首页入口 uid 为空=自已，画师页「N 已关注」入口传画师 uid）
+                    AppRoute.PixivFollowing, AppRoute.PixivFollowers -> UserListScreen(
+                        state = pixivUserList,
+                        onOpenArtist = { uid -> openArtist(uid) },
+                        onOpenLogin = { stack = stack + AppRoute.WebLogin },
+                        modifier = Modifier.fillMaxSize(),
+                        onPixivError = reportPixivError,
+                    )
+
+                    // Task 3.10：Pixiv 新作关注流（个人首页「新作」入口的二级页）
+                    AppRoute.PixivNewWorks -> PixivNewWorksScreen(
+                        state = pixivNewWorks,
+                        onOpenAlbum = { id, r18, title -> openAlbum("pixiv", id, r18, title) },
+                        onOpenNovel = { id -> openNovel(id) },
+                        onOpenLogin = { stack = stack + AppRoute.WebLogin },
+                        modifier = Modifier.fillMaxSize(),
+                        workStates = workStates.data,
+                        onPixivError = reportPixivError,
+                    )
+
+                    AppRoute.ContinueReading -> ContinueReadingScreen(
+                        onOpenItem = { openContinueItem(it) },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+
+                    AppRoute.Later -> LaterScreen(
+                        onOpenItem = { openLaterItem(it) },
                         modifier = Modifier.fillMaxSize(),
                     )
 
@@ -617,31 +1164,47 @@ fun AppShell(onRecreate: () -> Unit) {
                         },
                         onOpenAlbum = { id -> openAlbum("pixiv", id) },
                         modifier = Modifier.fillMaxSize(),
+                        workStates = workStates.data,
+                        hideDownloaded = hideDownloaded,
+                        onPixivError = reportPixivError,
                     )
 
                     AppRoute.PixivSearchResults -> SearchResultsScreen(
                         state = pixivResults,
                         onOpenAlbum = { id -> openAlbum("pixiv", id) },
+                        onOpenNovel = { id -> openNovel(id) },
                         onClear = { clearPixivSearch() },
                         onSwitchTag = { tag -> switchPixivResultTag(tag) },
                         // Task 2.13 画师页接通
                         onOpenArtist = { uid, _ -> openArtist(uid) },
                         modifier = Modifier.fillMaxSize(),
+                        workStates = workStates.data,
+                        hideDownloaded = hideDownloaded,
+                        onToggleHideDownloaded = onToggleHideDownloaded,
+                        onPixivError = reportPixivError,
                     )
 
                     AppRoute.Ranking -> RankingScreen(
                         state = ranking,
                         onOpenAlbum = { source, id -> openAlbum(source, id) },
+                        onOpenNovel = { id -> openNovel(id) },
                         providers = providers,
                         modifier = Modifier.fillMaxSize(),
+                        workStates = workStates.data,
+                        hideDownloaded = hideDownloaded,
+                        onToggleHideDownloaded = onToggleHideDownloaded,
+                        onPixivError = reportPixivError,
                     )
 
                     AppRoute.TagFavorite -> TagFavoriteScreen(
                         state = tagFavorite,
-                        // tag 收藏页跳搜索用「全部」搜索
-                        onJumpSearch = { tag ->
+                        // 双选：禁漫走「全部」搜索；Pixiv 走标签结果页（互不覆盖，不做聚合 C）
+                        onSearchJm = { tag ->
                             search.open("all", tag)
                             stack = stack + AppRoute.Search
+                        },
+                        onSearchPixiv = { tag ->
+                            openPixivResults(tag, MediaKind.ILLUST, fromTag = true)
                         },
                         modifier = Modifier.fillMaxSize(),
                     )
@@ -649,6 +1212,7 @@ fun AppShell(onRecreate: () -> Unit) {
                     AppRoute.History -> HistoryScreen(
                         state = history,
                         onOpenAlbum = { id -> openAlbum("jm", id) },
+                        onOpenAlbumItem = { openAlbumItem(it) },
                         modifier = Modifier.fillMaxSize(),
                     )
 
@@ -656,6 +1220,7 @@ fun AppShell(onRecreate: () -> Unit) {
                         state = explorer,
                         onOpenReader = { openReader(it) },
                         modifier = Modifier.fillMaxSize(),
+                        onLibraryChanged = { scope.launch { workStates.refresh() } },
                     )
 
                     AppRoute.Reader -> ReaderScreen(
@@ -708,6 +1273,10 @@ fun AppShell(onRecreate: () -> Unit) {
                             account.tagPreviewError = null
                             account.historyPreview = null
                             account.historyPreviewError = null
+                            account.continuePreview = null
+                            account.continuePreviewError = null
+                            account.laterPreview = null
+                            account.laterPreviewError = null
                             account.previewSeq += 1
                             favorite.reset()
                             tagFavorite.reset()
@@ -724,10 +1293,16 @@ fun AppShell(onRecreate: () -> Unit) {
                             account.tagPreviewError = null
                             account.historyPreview = null
                             account.historyPreviewError = null
+                            account.continuePreview = null
+                            account.continuePreviewError = null
+                            account.laterPreview = null
+                            account.laterPreviewError = null
                             account.previewSeq += 1
                             tagFavorite.reset()
                             history.reset()
                         },
+                        sfwEnabled = sfw.enabled,
+                        onSfwToggle = { sfw.updateEnabled(it) },
                     )
 
                     AppRoute.Sync -> SyncScreen(
@@ -735,10 +1310,50 @@ fun AppShell(onRecreate: () -> Unit) {
                         modifier = Modifier.fillMaxSize(),
                     )
 
+                    // Task 3.3：Pixiv 内置 WebView 登录 / 验证（入口在账号中心 Pixiv 卡与错误回退弹窗接入）
+                    AppRoute.WebLogin -> WebLoginScreen(
+                        onFinished = {
+                            popPage()
+                            errorCenter.runAfterAuth()
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                        startUrl = PIXIV_LOGIN_START_URL,
+                    )
+
+                    AppRoute.WebVerify -> WebLoginScreen(
+                        onFinished = {
+                            popPage()
+                            errorCenter.runAfterAuth()
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                        startUrl = PIXIV_VERIFY_START_URL,
+                    )
+
                     // 以下页面在第 4 步的后续切片里逐页落地
                     else -> PlaceholderScreen()
                 }
             }
+        }
+
+        // 统一错误回退弹窗（Task 3.4）：四类 Pixiv 错误；去登录 / 完成验证成功后自动重试上一动作
+        errorCenter.prompt?.let { prompt ->
+            PixivErrorDialog(
+                prompt = prompt,
+                onPrimary = {
+                    when (prompt.kind) {
+                        PixivErrorKind.AUTH -> {
+                            errorCenter.holdForAuth()
+                            stack = stack + AppRoute.WebLogin
+                        }
+                        PixivErrorKind.CHALLENGE -> {
+                            errorCenter.holdForAuth()
+                            stack = stack + AppRoute.WebVerify
+                        }
+                        PixivErrorKind.RATE_LIMITED, PixivErrorKind.NETWORK -> errorCenter.retryNow()
+                    }
+                },
+                onDismiss = { errorCenter.dismiss() },
+            )
         }
 
         // 阅读器标题点击后的资料弹窗：字段与资源管理器的元数据弹窗完全一致
@@ -927,6 +1542,17 @@ fun AppShell(onRecreate: () -> Unit) {
                 },
             )
         }
+
+        // Pixiv 安全模式兜底三选窗（去设置 / 取消 / 本次允许）
+        sfw.pending?.let { pending ->
+            SfwGateDialog(
+                pending = pending,
+                onGoSettings = { sfw.goSettings() },
+                onAllow = { sfw.allow() },
+                onCancel = { sfw.cancel() },
+            )
+        }
+    }
     }
 }
 
@@ -953,6 +1579,15 @@ private fun showsSourceButton(
     if (route == AppRoute.Ranking && rankingSource != "jm") return false
     if (route == AppRoute.PixivSearch || route == AppRoute.PixivSearchResults) return false
     if (route == AppRoute.Artist || route == AppRoute.ArtistWorks) return false
+    if (route == AppRoute.NovelDetail || route == AppRoute.NovelReader) return false
+    // Pixiv 个人首页 / 书签页 / 收藏页 / 关注粉丝页 / 新作页 / 登录与验证页不是 JM 上下文：隐藏加载源按钮
+    if (route == AppRoute.PixivUserHome || route == AppRoute.PixivBookmarks ||
+        route == AppRoute.PixivCollection || route == AppRoute.PixivFollowing ||
+        route == AppRoute.PixivFollowers || route == AppRoute.PixivNewWorks ||
+        route == AppRoute.WebLogin || route == AppRoute.WebVerify
+    ) {
+        return false
+    }
     val readerPage = route == AppRoute.Reader || route == AppRoute.ReaderSettings ||
         route == AppRoute.Bookmarks
     if (readerPage) return reader.source?.online == true

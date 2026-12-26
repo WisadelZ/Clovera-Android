@@ -190,12 +190,19 @@ class DownloadTask:
 
     def __init__(self, seq, album_id, mode=MODE_SEPARATE, photo_ids=None,
                  photo_id="", to_pdf=True, discard_images=False,
-                 chapter_index=0, chapter_title="", source="jm"):
+                 chapter_index=0, chapter_title="", source="jm",
+                 illust_type=None):
         self.seq = int(seq)
         self.id = "t-%04d" % self.seq
         self.album_id = str(album_id)
         # 来源（jm / pixiv / ...）：任务身份与后端选择都带来源，同 ID 异源互不覆盖
         self.source = str(source or DEFAULT_SOURCE).strip().lower() or DEFAULT_SOURCE
+        # 作品类型（Pixiv：illustType=2 为动图；禁漫/未知为 None）：任务卡据此显示「动图」角标
+        if illust_type is None or str(illust_type).strip() == "":
+            self.illust_type = None
+        else:
+            value = _as_int(illust_type)
+            self.illust_type = value if value >= 0 else None
         # ---- 任务形态（入队时快照，运行期不再读配置）
         self.mode = mode if mode in (MODE_SEPARATE, MODE_MERGE) else MODE_SEPARATE
         self.photo_id = str(photo_id or "")      # 单独下载：这一条任务负责的章节
@@ -231,6 +238,8 @@ class DownloadTask:
         self.album_chapters = 0     # 本子总章节数（章节序号前缀的位数按它定）
         self.album_pages = 0        # 整本总页数（总文件夹里的整本资料用它）
         self.album_first_id = ""    # 第一章的章节 ID（整本封面 / 完整资料按它取）
+        # 作品是否 R18（Pixiv 安全模式用；旧队列数据缺字段按 False）：运行期 + 落盘
+        self.is_r18 = False
         # 章节标题表 {章节ID: 标题}：合并下载开跑前并发取回（PDF 大纲 / 进度预取共用），
         # 运行期字段（不落盘）
         self.chapter_titles = {}
@@ -325,6 +334,7 @@ class DownloadTask:
             "id": self.id,
             "album_id": self.album_id,
             "source": self.source,
+            "illust_type": self.illust_type,
             "mode": self.mode,
             "photo_id": self.photo_id,
             "photo_ids": list(self.photo_ids),
@@ -352,6 +362,7 @@ class DownloadTask:
             "merge_title": self.merge_title,
             "merge_author": self.merge_author,
             "merge_tags": self.merge_tags,
+            "is_r18": self.is_r18,
             "merge_pages": self.merge_pages,
             "album_chapters": self.album_chapters,
             "album_pages": self.album_pages,
@@ -374,7 +385,8 @@ class DownloadTask:
                    discard_images=bool(data.get("discard_images", False)),
                    chapter_index=_as_int(data.get("chapter_index")),
                    chapter_title=str(data.get("chapter_title") or ""),
-                   source=str(data.get("source") or DEFAULT_SOURCE))
+                   source=str(data.get("source") or DEFAULT_SOURCE),
+                   illust_type=data.get("illust_type"))
         task.id = str(data.get("id") or task.id)
         task.name = str(data.get("name") or "")
         task.pages_total = _as_int(data.get("pages_total"))
@@ -398,6 +410,7 @@ class DownloadTask:
         task.merge_title = str(data.get("merge_title") or "")
         task.merge_author = str(data.get("merge_author") or "")
         task.merge_tags = str(data.get("merge_tags") or "")
+        task.is_r18 = bool(data.get("is_r18"))
         task.merge_pages = _as_int(data.get("merge_pages"))
         task.album_chapters = _as_int(data.get("album_chapters"))
         task.album_pages = _as_int(data.get("album_pages"))
@@ -604,11 +617,14 @@ class _TaskReporter(progress_plugin.ProgressSink):
 class TaskQueue:
     """下载任务队列：调度、进度、暂停 / 取消 / 重试与持久化。"""
 
-    def __init__(self, conf_provider, log=None, t=None, on_change=None):
+    def __init__(self, conf_provider, log=None, t=None, on_change=None,
+                 on_finished=None):
         self._conf_provider = conf_provider
         self._log = log or (lambda message: None)
         self._t = t or (lambda key, **kwargs: key)
         self._on_change = on_change
+        # 任务收尾回调（下载完成 / 失败 / 取消 / 合并失败跳过后触发一次）：界面据此刷新本地状态角标
+        self._on_finished = on_finished
 
         self.lock = threading.RLock()
         self._cond = threading.Condition(self.lock)
@@ -721,6 +737,7 @@ class TaskQueue:
                     chapter_index=job.get("chapter_index") or 0,
                     chapter_title=str(job.get("chapter_title") or ""),
                     source=str(job.get("source") or DEFAULT_SOURCE),
+                    illust_type=job.get("illust_type"),
                 )
                 key = task.key()
                 if key in pending:
@@ -1789,7 +1806,8 @@ class TaskQueue:
             if not os.path.isfile(target_pdf):
                 docinfo = pdf_metadata.album_docinfo(
                     task.merge_title, task.merge_author, task.merge_tags,
-                    series_id, task.merge_pages, source=task.source)
+                    series_id, task.merge_pages, source=task.source,
+                    r18=bool(getattr(task, "is_r18", False)))
                 try:
                     album_info.merge_pdfs(target_pdf, task.merge_pdfs, docinfo,
                                           chapters=chapters, cover_jpeg=cover_jpeg)
@@ -1945,7 +1963,7 @@ class TaskQueue:
                 folder, task.album_first_id or task.album_id, task.merge_title,
                 task.merge_author, task.merge_tags,
                 task.album_pages or task.merge_pages, task.album_chapters, cover_name,
-                source=task.source)
+                source=task.source, r18=bool(getattr(task, "is_r18", False)))
         except OSError:
             logger.warning("整本资料写入失败：%s", folder)
 
@@ -2027,7 +2045,18 @@ class TaskQueue:
         self._log(self._t("log_merge_skipped", id=self._task_log_id(task)))
         self.notify(force=True)
         self.save()
+        self._notify_finished()
         return True
+
+    def _notify_finished(self):
+        """任务进入终态后通知外部（回调异常不得影响队列线程）。"""
+        callback = self._on_finished
+        if callback is None:
+            return
+        try:
+            callback()
+        except Exception:
+            pass
 
     def _finish_task(self, task, pdfs, error, version):
         """收敛任务终态、记日志、统计会话并落盘。
@@ -2112,6 +2141,8 @@ class TaskQueue:
         if cleanup:
             images, cleanup_pdfs, dirs = self._take_cancel_targets(task)
             self._cleanup_canceled_files(task, images, cleanup_pdfs, dirs)
+        if status in FINISHED_STATUSES:
+            self._notify_finished()
 
     def _drop_empty_products(self, task):
         """任务失败 / 被取消时，收走「只有壳、没有内容」的产物目录。

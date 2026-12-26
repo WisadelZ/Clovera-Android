@@ -87,6 +87,7 @@ providers:
       max_delay_ms: 30000
     reading:
       quality: regular
+    sfw: false
 mail:
   enable: false
   server: smtp.qq.com

@@ -30,6 +30,14 @@ enum class AppRoute(@StringRes val titleRes: Int) {
     Download(R.string.nav_download),
     Explorer(R.string.nav_explorer),
     Account(R.string.nav_account),
+    JmAccount(R.string.account_jm_title),
+    PixivUserHome(R.string.pixiv_user_home_title),
+    // Task 3.7–3.10：个人首页的二级入口（实现前落 PlaceholderScreen）
+    PixivBookmarks(R.string.pixiv_user_bookmarks),
+    PixivCollection(R.string.pixiv_user_collection),
+    PixivNewWorks(R.string.pixiv_user_new_works),
+    PixivFollowing(R.string.pixiv_user_following),
+    PixivFollowers(R.string.pixiv_user_followers),
     Album(R.string.album_title),
     Tasks(R.string.btn_tasks),
     Favorite(R.string.favorite_title),
@@ -44,8 +52,18 @@ enum class AppRoute(@StringRes val titleRes: Int) {
     Ranking(R.string.ranking_title),
     Artist(R.string.artist_title),
     ArtistWorks(R.string.artist_all_works_title),
+    NovelDetail(R.string.novel_detail_title),
+    NovelReader(R.string.novel_reader_title),
+    // Task 4.9：画师订阅页（入口=账号中心「画师订阅」行）
+    Subscriptions(R.string.subscriptions_title),
+    // Task 5.3：Pixiv 系列页（入口=作品 / 小说详情页「查看系列」）
+    Series(R.string.series_title),
     TagFavorite(R.string.tag_favorite_title),
-    History(R.string.history_title);
+    History(R.string.history_title),
+    ContinueReading(R.string.continue_reading_title),
+    Later(R.string.later_title),
+    WebLogin(R.string.pixiv_login_title),
+    WebVerify(R.string.pixiv_verify_title);
 
     companion object {
         /** 底部导航的四个入口：顺序即底部按钮顺序（探索 / 下载 / 资源管理器 / 账号）。 */

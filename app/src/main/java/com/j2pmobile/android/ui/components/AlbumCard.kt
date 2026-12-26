@@ -32,6 +32,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.j2pmobile.android.AlbumItem
+import com.j2pmobile.android.ui.LocalSfw
 
 /** 封面宽高比固定 3:4，与桌面版 COVER_WIDTH / COVER_HEIGHT 一致。 */
 private const val COVER_RATIO = 3f / 4f
@@ -62,6 +63,7 @@ fun AlbumCard(
                 .fillMaxWidth()
                 .aspectRatio(COVER_RATIO)
                 .clip(RoundedCornerShape(6.dp)),
+            blurred = LocalSfw.current.blurs(item),
         )
         Spacer(Modifier.height(6.dp))
         Text(

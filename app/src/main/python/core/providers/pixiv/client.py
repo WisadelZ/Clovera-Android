@@ -50,6 +50,7 @@ from core.providers.base import (
     NovelDetail,
     SearchPage,
     Tag,
+    UserListPage,
     UserProfile,
     WorkItem,
 )
@@ -64,6 +65,8 @@ NOVEL_SEARCH_PAGE_SIZE = 30    # 小说搜索
 RANKING_PAGE_SIZE = 50         # 榜单（ranking.php 与 ajax/ranking/novel）
 SEARCH_MAX_PAGES = 10          # 单关键词最多翻 10 页（插画/漫画 600 条、小说 300 条）
 USER_WORKS_PAGE_SIZE = 48      # 画师作品分页（illustmanga/tag 等）
+BOOKMARK_PAGE_SIZE = 24        # 服务端书签分页（Task 3.7；官方 Web 同量级，待登录校准）
+USER_FOLLOW_PAGE_SIZE = 24     # 关注 / 粉丝列表分页（Task 3.9；结构待登录校准）
 
 # 图片请求不共用 AJAX 的串行限流桶（阅读器预取是并发的，由配置的图片并发数约束）
 _IMAGE_LIMITER = net.RateLimiter(0)
@@ -77,6 +80,15 @@ _NOVEL_MARK_RE = re.compile(r"\[(pixivimage|uploadedimage):(\d+)\]|\[newpage\]",
 # ---------------------------------------------------------------------------
 # 基础工具
 # ---------------------------------------------------------------------------
+
+def _is_pixiv_host(url):
+    """Cookie 只允许发给 ``.pixiv.net``（图片域 i.pximg.net 等永远不带登录凭据）。"""
+    try:
+        host = (urllib.parse.urlparse(str(url or "")).hostname or "").lower()
+    except Exception:
+        return False
+    return host == "pixiv.net" or host.endswith(".pixiv.net")
+
 
 def _require_id(value, label="作品 ID"):
     text = str(value if value is not None else "").strip()
@@ -158,6 +170,28 @@ def _iter_works(raw):
 
 def _profile_image(row):
     return str(row.get("profileImageUrl") or row.get("profile_img") or "")
+
+
+def _user_item(row):
+    """关注 / 粉丝列表行 → ``UserProfile``（字段名按公开口径容错，待登录态抓包校准）。"""
+    image = ""
+    for key in ("profileImageUrl", "profileImage", "avatar", "image", "userImage"):
+        value = str(row.get(key) or "").strip()
+        if value:
+            image = value
+            break
+    followed_raw = row.get("isFollowed")
+    if followed_raw is None:
+        followed_raw = row.get("followed")
+    return UserProfile(
+        source="pixiv",
+        id=str(row.get("userId") or row.get("user_id") or row.get("id") or "").strip(),
+        name=str(row.get("userName") or row.get("name") or row.get("user_name") or "").strip(),
+        account=str(row.get("pixivId") or row.get("account") or row.get("pixiv_id") or "").strip(),
+        avatar_url=image,
+        comment=str(row.get("comment") or row.get("commentPlain") or row.get("comment_html") or "").strip(),
+        followed=bool(followed_raw) if followed_raw is not None else False,
+    )
 
 
 def _illust_item(row, source="pixiv"):
@@ -352,6 +386,109 @@ def _search_page(block, page, page_size, item_fn, source="pixiv"):
                       extra={"max_pages": last_page or None})
 
 
+def _bookmark_tag_rows(raw):
+    """书签标签 / 作品标签响应 → ``[{tag, count}]``。
+
+    响应结构待登录态抓包校准（Task 3.7）：容错数组、``{public, private}`` 分组、
+    ``{tags/data/items/workTags}`` 包裹与纯字符串项；按首次出现顺序去重。
+    """
+    rows = []
+
+    def _collect(value, depth=0):
+        if depth > 3 or value is None:
+            return
+        if isinstance(value, list):
+            for item in value:
+                if isinstance(item, dict):
+                    tag = item.get("tag")
+                    if not isinstance(tag, str) or not tag.strip():
+                        tag = item.get("name") if isinstance(item.get("name"), str) else ""
+                    tag = str(tag or "").strip()
+                    if tag:
+                        rows.append({
+                            "tag": tag,
+                            "count": _int(item.get("cnt") if item.get("cnt") is not None
+                                          else item.get("count") if item.get("count") is not None
+                                          else item.get("total")),
+                        })
+                elif isinstance(item, str) and item.strip():
+                    rows.append({"tag": item.strip(), "count": 0})
+            return
+        if isinstance(value, dict):
+            tag = value.get("tag")
+            if isinstance(tag, str) and tag.strip():
+                rows.append({
+                    "tag": tag.strip(),
+                    "count": _int(value.get("cnt") if value.get("cnt") is not None
+                                  else value.get("count") if value.get("count") is not None
+                                  else value.get("total")),
+                })
+                return
+            found = False
+            for key in ("public", "private", "tags", "data", "items", "works",
+                        "bookmarkTags", "workTags"):
+                if key in value:
+                    found = True
+                    _collect(value.get(key), depth + 1)
+            if not found:
+                for val in value.values():
+                    if isinstance(val, (list, dict)):
+                        _collect(val, depth + 1)
+
+    _collect(raw)
+    out = []
+    seen = set()
+    for row in rows:
+        if row["tag"] in seen:
+            continue
+        seen.add(row["tag"])
+        out.append(row)
+    return out
+
+
+def _period_rows(raw):
+    """书签时间段响应 → ``[{key, label, start, end}]``（结构待登录态抓包校准）。"""
+    rows = []
+
+    def _collect(value, depth=0):
+        if depth > 3 or value is None:
+            return
+        if isinstance(value, list):
+            for item in value:
+                if isinstance(item, dict):
+                    key = ""
+                    for name in ("key", "id", "period", "value", "mode"):
+                        text = str(item.get(name) or "").strip()
+                        if text:
+                            key = text
+                            break
+                    label = ""
+                    for name in ("label", "name", "title", "text"):
+                        text = str(item.get(name) or "").strip()
+                        if text:
+                            label = text
+                            break
+                    if not key and not label:
+                        continue
+                    start = str(item.get("start") or item.get("start_date")
+                                or item.get("from") or "").strip()
+                    end = str(item.get("end") or item.get("end_date")
+                              or item.get("to") or "").strip()
+                    rows.append({"key": key or label, "label": label or key,
+                                 "start": start, "end": end})
+                elif isinstance(item, str) and item.strip():
+                    rows.append({"key": item.strip(), "label": item.strip(),
+                                 "start": "", "end": ""})
+            return
+        if isinstance(value, dict):
+            for key in ("periods", "data", "items", "list"):
+                if key in value:
+                    _collect(value.get(key), depth + 1)
+
+    _collect(raw)
+    return rows
+
+
 def _embedded_image_url(info):
     """从 ``textEmbeddedImages`` 条目里挑图片地址（上传图/插画嵌图共用优先级）。"""
     if not isinstance(info, dict):
@@ -494,13 +631,15 @@ class PixivClient(object):
     def _request_json(self, method, path, params=None, data=None, json_body=None,
                       auth=False, error_kind=None):
         method_up = str(method or "GET").upper()
-        kwargs = {"params": params, "headers": self._headers(auth=auth)}
+        url = self._url(path)
+        # 登录 Cookie 仅随 .pixiv.net 请求发出（Task 3.2）；图片域走独立 fetch_image_bytes
+        kwargs = {"params": params, "headers": self._headers(auth=bool(auth) and _is_pixiv_host(url))}
         if json_body is not None:
             kwargs["json"] = json_body
         if data is not None:
             kwargs["data"] = data
         session = self._session_or_create()
-        resp = net.request_with_retry(session, method_up, self._url(path), source="pixiv",
+        resp = net.request_with_retry(session, method_up, url, source="pixiv",
                                       conf=self.conf(), **kwargs)
         try:
             payload = resp.json()
@@ -530,6 +669,24 @@ class PixivClient(object):
         """POST 统一出口（预留 CSRF 头；登录写操作接入后使用）。"""
         return self._request_json("POST", path, params=params, data=data, json_body=json_body,
                                   auth=auth, error_kind=error_kind)
+
+    def user_self(self, lang="zh"):
+        """当前登录用户摘要：``/ajax/user/self``（需登录 Cookie；未登录 401 → auth_required）。
+
+        响应结构以真机抓包为准，这里同时兼容 ``body.userData`` 与 ``body`` 直接放字段两种形态。
+        """
+        payload = self.get("/ajax/user/self", params={"lang": lang}, auth=True,
+                           error_kind=KIND_AUTH)
+        body = payload.get("body") if isinstance(payload.get("body"), dict) else {}
+        data = body.get("userData") if isinstance(body.get("userData"), dict) else body
+        image = str(data.get("image") or data.get("profileImageUrl")
+                    or body.get("image") or "").replace("\\/", "/")
+        return {
+            "user_id": str(data.get("userId") or data.get("id") or body.get("userId") or ""),
+            "nickname": str(data.get("name") or data.get("nickname") or body.get("name") or ""),
+            "image": image,
+            "premium": bool(data.get("premium") or data.get("isPremium")),
+        }
 
     # ------------------------------------------------------------------
     # 2.1 作品详情 / 原图列表 / 动图
@@ -836,6 +993,162 @@ class PixivClient(object):
         return SearchPage(items=items, total=0, page=page, page_size=RANKING_PAGE_SIZE,
                           last_page=0, accessible_total=None,
                           has_more=has_more, capped=False, extra=extra)
+
+    # ------------------------------------------------------------------
+    # 系列页（Task 5.3）：插画/漫画 `/ajax/series/{id}`、小说 `/ajax/novel/series/{id}`
+    # + `/ajax/novel/series_content/{id}`；均匿名实测可用（2026-12-25）。
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _series_thumb_map(raw):
+        """系列缩略图 → {作品 ID: {title,url,...}}；兼容 dict 与 list 两种形态。"""
+        out = {}
+        if isinstance(raw, dict):
+            for key, value in raw.items():
+                wid = str(key or "").strip()
+                if not wid:
+                    continue
+                if isinstance(value, dict):
+                    out[wid] = value
+                elif isinstance(value, str):
+                    out[wid] = {"url": value}
+        elif isinstance(raw, list):
+            for row in raw:
+                if not isinstance(row, dict):
+                    continue
+                wid = str(row.get("id") or row.get("illustId") or row.get("novelId") or "").strip()
+                if wid:
+                    out[wid] = row
+        return out
+
+    def illust_series(self, series_id, p=1, lang="zh"):
+        """插画 / 漫画系列：``/ajax/series/{seriesId}``（顺序 + 缩略图 + 标题，匿名可用）。"""
+        sid = _require_id(series_id, "系列 ID")
+        page_no = max(1, _int(p, 1))
+        payload = self.get("/ajax/series/%s" % sid, params={"p": page_no, "lang": lang})
+        body = payload.get("body") if isinstance(payload.get("body"), dict) else {}
+        page = body.get("page") if isinstance(body.get("page"), dict) else {}
+        meta_rows = body.get("illustSeries") if isinstance(body.get("illustSeries"), list) else []
+        meta = meta_rows[0] if meta_rows and isinstance(meta_rows[0], dict) else {}
+        users = body.get("users") if isinstance(body.get("users"), list) else []
+        author = users[0] if users and isinstance(users[0], dict) else {}
+        thumbs = body.get("thumbnails") if isinstance(body.get("thumbnails"), dict) else {}
+        by_id = self._series_thumb_map(thumbs.get("illust"))
+        works = []
+        for row in page.get("series") or []:
+            if not isinstance(row, dict):
+                continue
+            wid = str(row.get("workId") or "").strip()
+            if not wid:
+                continue
+            item = by_id.get(wid) or {}
+            sub = str(item.get("subCategory") or "").strip()
+            works.append({
+                "work_id": wid,
+                "order": _int(row.get("order")),
+                "title": str(item.get("title") or ""),
+                "cover_url": str(item.get("url") or ""),
+                "kind": "manga" if sub == "manga" or item.get("illustType") == 1 else "illust",
+                "illust_type": _int(item.get("illustType")),
+                "r18": _int(item.get("xRestrict")) > 0,
+                "author": str(item.get("userName") or author.get("name") or ""),
+                "author_id": str(item.get("userId") or meta.get("userId")
+                                 or author.get("userId") or ""),
+                "page_count": _int(item.get("pageCount") or item.get("page_count")),
+            })
+        works.sort(key=lambda row: row["order"] if row["order"] > 0 else 999999)
+        cover_url = str(meta.get("url") or "")
+        if not cover_url:
+            cover_url = next((row["cover_url"] for row in works if row["cover_url"]), "")
+        return {
+            "series_id": sid,
+            "title": str(meta.get("title") or ""),
+            "description": str(meta.get("description") or meta.get("caption") or ""),
+            "caption": str(meta.get("caption") or ""),
+            "cover_url": cover_url,
+            "author_id": str(meta.get("userId") or author.get("userId") or ""),
+            "author_name": str(author.get("name") or ""),
+            "author_image": str(_profile_image(author) or ""),
+            "total": _int(page.get("total")) or len(works),
+            "page": page_no,
+            "is_watched": bool(page.get("isWatched")),
+            "is_notifying": bool(page.get("isNotifying")),
+            "works": works,
+        }
+
+    def novel_series(self, series_id, lang="zh"):
+        """小说系列元数据：``/ajax/novel/series/{id}``（匿名可用）。"""
+        sid = _require_id(series_id, "系列 ID")
+        payload = self.get("/ajax/novel/series/%s" % sid, params={"lang": lang})
+        body = payload.get("body") if isinstance(payload.get("body"), dict) else {}
+        cover = body.get("cover")
+        if isinstance(cover, dict):
+            cover_url = str(cover.get("url") or "")
+        else:
+            cover_url = str(cover or "")
+        return {
+            "series_id": sid,
+            "title": str(body.get("title") or ""),
+            "description": str(body.get("caption") or ""),
+            "caption": str(body.get("caption") or ""),
+            "cover_url": cover_url,
+            "author_id": str(body.get("userId") or ""),
+            "author_name": str(body.get("userName") or ""),
+            "author_image": str(body.get("profileImageUrl") or ""),
+            "total": _int(body.get("publishedContentCount"))
+            or _int(body.get("displaySeriesContentCount")),
+            "r18": _int(body.get("xRestrict")) > 0,
+            "is_original": bool(body.get("isOriginal")),
+            "is_concluded": bool(body.get("isConcluded")),
+            "is_watched": bool(body.get("isWatched")),
+            "is_notifying": bool(body.get("isNotifying")),
+            "tags": [str(tag) for tag in (body.get("tags") or []) if str(tag)],
+            "works": [],
+        }
+
+    def novel_series_content(self, series_id, limit=10, last_order=0, order_by="asc", lang="zh"):
+        """小说系列章节列表：``/ajax/novel/series_content/{id}``（匿名可用）。"""
+        sid = _require_id(series_id, "系列 ID")
+        size = max(1, min(30, _int(limit, 10)))
+        order = order_by if order_by in ("asc", "desc") else "asc"
+        payload = self.get("/ajax/novel/series_content/%s" % sid, params={
+            "limit": size,
+            "last_order": max(0, _int(last_order, 0)),
+            "order_by": order,
+            "lang": lang,
+        })
+        body = payload.get("body") if isinstance(payload.get("body"), dict) else {}
+        page = body.get("page") if isinstance(body.get("page"), dict) else {}
+        rows = page.get("seriesContents") if isinstance(page.get("seriesContents"), list) else []
+        thumbs = body.get("thumbnails") if isinstance(body.get("thumbnails"), dict) else {}
+        by_id = self._series_thumb_map(thumbs.get("novel"))
+        works = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            nid = str(row.get("id") or "").strip()
+            if not nid:
+                continue
+            series_info = row.get("series") if isinstance(row.get("series"), dict) else {}
+            thumb = by_id.get(nid) or {}
+            works.append({
+                "work_id": nid,
+                "order": _int(series_info.get("contentOrder")),
+                "title": str(row.get("title") or ""),
+                "cover_url": str(thumb.get("url") or ""),
+                "kind": "novel",
+                "r18": _int(row.get("xRestrict")) > 0,
+                "word_count": _int(row.get("wordCount")),
+                "reading_time": _int(row.get("readingTime")),
+                "bookmark_count": _int(row.get("bookmarkCount")),
+                "create_date": str(row.get("createDate") or ""),
+            })
+        last_order = works[-1]["order"] if works else max(0, _int(last_order, 0))
+        return {
+            "works": works,
+            "last_order": last_order,
+            "has_more": len(works) >= size,
+        }
 
     def top_manga(self, mode="all", lang="zh"):
         """漫画主页：``/ajax/top/manga`` 的 ranking/tags/genreTags/editorRecommend 等。"""
@@ -1317,3 +1630,195 @@ class PixivClient(object):
             if isinstance(row, dict):
                 out.append(_illust_item(row))
         return out
+
+    # ------------------------------------------------------------------
+    # 2.5 服务端书签（Task 3.7；均需登录 Cookie，响应结构与参数枚举待登录态抓包校准）
+    # ------------------------------------------------------------------
+    def _bookmark_category(self, kind):
+        k = str(kind or "illust").strip().lower()
+        if k in ("illust", "illusts", "artwork", "artworks", "manga"):
+            return "illusts"
+        if k in ("novel", "novels"):
+            return "novels"
+        raise ValueError("不支持的书签类型：%s" % kind)
+
+    def user_bookmarks(self, uid, kind="illust", tag="", offset=0, limit=BOOKMARK_PAGE_SIZE,
+                       work_tag="", order="", start_date="", end_date="", rest="show", lang="zh"):
+        """服务端书签列表（需登录）：``/ajax/user/{uid}/illusts|novels/bookmarks``。
+
+        参数按官方前端公开记录（``tag/offset/limit/rest/work_tag/order``）先实现；
+        ``order``（拟议 ``date_d``/``date_a``）与时间段参数（``start_date``/``end_date``）
+        的枚举待登录态抓包校准。``kind``：``illust``（插画+漫画）或 ``novel``。
+        """
+        user_id = _require_id(uid, "用户 ID")
+        category = self._bookmark_category(kind)
+        offset = max(0, int(offset))
+        limit = max(1, min(int(limit or BOOKMARK_PAGE_SIZE), 200))
+        params = {
+            "tag": str(tag or ""),
+            "offset": offset,
+            "limit": limit,
+            "rest": str(rest or "show"),
+            "work_tag": str(work_tag or ""),
+            "order": str(order or ""),
+            "lang": lang,
+        }
+        if str(start_date or "").strip():
+            params["start_date"] = str(start_date).strip()
+        if str(end_date or "").strip():
+            params["end_date"] = str(end_date).strip()
+        payload = self.get("/ajax/user/%s/%s/bookmarks" % (user_id, category),
+                           params=params, auth=True)
+        body = payload.get("body") if isinstance(payload.get("body"), dict) else {}
+        raw = body.get(category)
+        if raw is None:
+            raw = body.get("works") if body.get("works") is not None else body.get("data")
+        rows = _iter_works(raw)
+        item_fn = _illust_item if category == "illusts" else _novel_item
+        items = [item_fn(row) for row in rows if str(row.get("id") or "").strip()]
+        total = _int(body.get("total"))
+        has_more = (offset + len(items)) < total if total > 0 else len(items) >= limit
+        return SearchPage(items=items, total=total, page=offset // limit + 1, page_size=limit,
+                          last_page=0, accessible_total=total or None, has_more=has_more,
+                          capped=False,
+                          extra={"offset": offset, "limit": limit, "tag": str(tag or ""),
+                                 "work_tag": str(work_tag or ""), "order": str(order or ""),
+                                 "category": category, "rest": str(rest or "show"),
+                                 "start_date": str(start_date or ""),
+                                 "end_date": str(end_date or "")})
+
+    def bookmark_tags(self, uid, kind="illust", lang="zh"):
+        """书签标签（需登录）：``/ajax/user/{uid}/illusts|novels/bookmark/tags``。"""
+        user_id = _require_id(uid, "用户 ID")
+        category = self._bookmark_category(kind)
+        payload = self.get("/ajax/user/%s/%s/bookmark/tags" % (user_id, category),
+                           params={"lang": lang}, auth=True)
+        return _bookmark_tag_rows(payload.get("body"))
+
+    def bookmark_work_tags(self, uid, kind="illust", word="", lang="zh"):
+        """书签作品标签候选（需登录）：``/ajax/user/{uid}/bookmarks/illusts|novels/work_tags?word=``。"""
+        user_id = _require_id(uid, "用户 ID")
+        category = self._bookmark_category(kind)
+        payload = self.get("/ajax/user/%s/bookmarks/%s/work_tags" % (user_id, category),
+                           params={"word": str(word or ""), "lang": lang}, auth=True)
+        return _bookmark_tag_rows(payload.get("body"))
+
+    def bookmark_periods(self, uid, kind="illust", rest="show", lang="zh"):
+        """书签时间段（需登录）：``/ajax/user/{uid}/illusts|novels/bookmarks/periods``。"""
+        user_id = _require_id(uid, "用户 ID")
+        category = self._bookmark_category(kind)
+        payload = self.get("/ajax/user/%s/%s/bookmarks/periods" % (user_id, category),
+                           params={"rest": str(rest or "show"), "lang": lang}, auth=True)
+        return _period_rows(payload.get("body"))
+
+    # ------------------------------------------------------------------
+    # 2.6 服务端收藏（Task 3.8；候选 Collection 口径，需登录，真实口径与响应结构待登录态抓包校准）
+    # ------------------------------------------------------------------
+    def user_collection_bookmarks(self, uid, kind="illust", offset=0, limit=BOOKMARK_PAGE_SIZE, lang="zh"):
+        """服务端收藏列表（需登录，候选 Collection 口径）：``/ajax/user/{uid}/collections/bookmarks``。
+
+        ``work_category``：插画/漫画 ``illustManga``、小说 ``novel``。官方「收藏」真实口径
+        （Collection 或 like 列表）与返回结构待登录态抓包校准（Task 3.8）。
+        """
+        user_id = _require_id(uid, "用户 ID")
+        k = str(kind or "illust").strip().lower()
+        is_novel = k in ("novel", "novels")
+        offset = max(0, int(offset))
+        limit = max(1, min(int(limit or BOOKMARK_PAGE_SIZE), 200))
+        params = {
+            "work_category": "novel" if is_novel else "illustManga",
+            "offset": offset,
+            "limit": limit,
+            "lang": lang,
+        }
+        payload = self.get("/ajax/user/%s/collections/bookmarks" % user_id,
+                           params=params, auth=True)
+        body = payload.get("body") if isinstance(payload.get("body"), dict) else {}
+        raw = body.get("novels" if is_novel else "illusts")
+        if raw is None:
+            for key in ("works", "items", "data", "bookmarks"):
+                if body.get(key) is not None:
+                    raw = body.get(key)
+                    break
+        rows = _iter_works(raw)
+        item_fn = _novel_item if is_novel else _illust_item
+        items = [item_fn(row) for row in rows if str(row.get("id") or "").strip()]
+        total = _int(body.get("total"))
+        has_more = (offset + len(items)) < total if total > 0 else len(items) >= limit
+        return SearchPage(items=items, total=total, page=offset // limit + 1, page_size=limit,
+                          last_page=0, accessible_total=total or None, has_more=has_more,
+                          capped=False,
+                          extra={"offset": offset, "limit": limit,
+                                 "work_category": "novel" if is_novel else "illustManga"})
+
+    # ------------------------------------------------------------------
+    # 2.7 关注 / 粉丝列表（Task 3.9；均需登录 Cookie，响应结构与字段待登录态抓包校准）
+    # ------------------------------------------------------------------
+    def _user_relation_list(self, kind, uid, offset, limit, extra):
+        user_id = _require_id(uid, "用户 ID")
+        offset = max(0, int(offset))
+        limit = max(1, min(int(limit or USER_FOLLOW_PAGE_SIZE), 200))
+        params = {"offset": offset, "limit": limit, "lang": "zh"}
+        params.update(extra or {})
+        payload = self.get("/ajax/user/%s/%s" % (user_id, kind), params=params, auth=True)
+        body = payload.get("body") if isinstance(payload.get("body"), dict) else {}
+        raw = None
+        for key in ("users", "list", "items", "data"):
+            if body.get(key) is not None:
+                raw = body.get(key)
+                break
+        users = [_user_item(row) for row in _iter_works(raw)]
+        users = [user for user in users if user.id]
+        total = _int(body.get("total"))
+        has_more = (offset + len(users)) < total if total > 0 else len(users) >= limit
+        return UserListPage(items=users, total=total, offset=offset, limit=limit, has_more=has_more)
+
+    def user_following(self, uid, offset=0, limit=USER_FOLLOW_PAGE_SIZE, rest="show",
+                       tag="", accepting_requests=""):
+        """关注列表（需登录）：``/ajax/user/{uid}/following``。"""
+        return self._user_relation_list("following", uid, offset, limit, {
+            "rest": str(rest or "show"),
+            "tag": str(tag or ""),
+            "acceptingRequests": str(accepting_requests or ""),
+        })
+
+    def user_followers(self, uid, offset=0, limit=USER_FOLLOW_PAGE_SIZE):
+        """粉丝列表（需登录）：``/ajax/user/{uid}/followers``。"""
+        return self._user_relation_list("followers", uid, offset, limit, {})
+
+    # ------------------------------------------------------------------
+    # 2.8 新作关注流（Task 3.10；需登录 Cookie，响应结构与 tag/mode 枚举待登录态抓包校准）
+    # ------------------------------------------------------------------
+    def follow_latest(self, kind="illust", page=1, tag="", mode="", lang="zh"):
+        """新作关注流（需登录）：``/ajax/follow_latest/illust|novel``。
+
+        ``p`` 为页码（拟议 1 起），``tag``/``mode`` 透传（``关注`` 筛选拟议传 ``tag=follow``，
+        枚举待登录态抓包校准）。响应容错 ``illusts/novels/works/items/data``。
+        """
+        k = str(kind or "illust").strip().lower()
+        category = "novels" if k in ("novel", "novels") else "illusts"
+        page = max(1, int(page or 1))
+        params = {"p": page, "tag": str(tag or ""), "mode": str(mode or ""), "lang": lang}
+        endpoint = "novel" if category == "novels" else "illust"
+        payload = self.get("/ajax/follow_latest/%s" % endpoint, params=params, auth=True)
+        body = payload.get("body") if isinstance(payload.get("body"), dict) else {}
+        raw = body.get(category)
+        if raw is None:
+            for key in ("works", "items", "data"):
+                if body.get(key) is not None:
+                    raw = body.get(key)
+                    break
+        rows = _iter_works(raw)
+        item_fn = _novel_item if category == "novels" else _illust_item
+        items = [item_fn(row) for row in rows if str(row.get("id") or "").strip()]
+        total = _int(body.get("total"))
+        if total > 0:
+            has_more = bool(items) and page * len(items) < total
+        else:
+            # 无 total 时按本页非空推断（Kotlin 侧还会在「合并后无新增去重项」时停止）
+            has_more = bool(items)
+        return SearchPage(items=items, total=total, page=page, page_size=len(items) or 24,
+                          last_page=0, accessible_total=total or None, has_more=has_more,
+                          capped=False,
+                          extra={"p": page, "tag": str(tag or ""), "mode": str(mode or ""),
+                                 "category": category})
