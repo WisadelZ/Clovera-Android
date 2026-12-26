@@ -220,6 +220,21 @@ fun AppShell(onRecreate: () -> Unit) {
         QueueBridge.workRevision.collect { workStates.refresh() }
     }
 
+    // Task 5.1：进入 Pixiv 探索页时校验登录身份；身份变化（登录/退出/切号）作废插画主页缓存，避免串状态
+    LaunchedEffect(current, exploreSource) {
+        if (current != AppRoute.Explore || exploreSource != "pixiv") return@LaunchedEffect
+        val identity = when (val state = ApiBridge.pixivLoginState(verify = false)) {
+            is ApiResult.Ok -> if (state.value.loggedIn && !state.value.expired) {
+                state.value.userId
+            } else {
+                ""
+            }
+            is ApiResult.Err -> ""
+        }
+        val loaded = pixivExplore.illust.data?.identity
+        if (loaded != null && loaded != identity) pixivExplore.invalidateIllust()
+    }
+
     // 阅读器标题点击后的资料弹窗（在线本子 / 本地 PDF / 图片文件夹统一成同一组字段）
     var readerMetaOpen by remember { mutableStateOf(false) }
     var readerMeta by remember { mutableStateOf<PdfMeta?>(null) }
@@ -1424,6 +1439,8 @@ fun AppShell(onRecreate: () -> Unit) {
                     // Task 3.3：Pixiv 内置 WebView 登录 / 验证（入口在账号中心 Pixiv 卡与错误回退弹窗接入）
                     AppRoute.WebLogin -> WebLoginScreen(
                         onFinished = {
+                            // Task 5.1：登录 / 切号后作废插画主页缓存，避免沿用上一个身份的数据
+                            pixivExplore.invalidateIllust()
                             popPage()
                             errorCenter.runAfterAuth()
                         },

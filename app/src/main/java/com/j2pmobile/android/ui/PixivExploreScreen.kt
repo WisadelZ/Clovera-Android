@@ -122,6 +122,14 @@ class PixivExploreState {
         illustRefreshing = false
         illustRefreshError = null
     }
+
+    /** 作废插画主页缓存并让未返回请求失效（Task 5.1：登录/退出/切号身份变化时调用）。 */
+    fun invalidateIllust() {
+        epoch += 1
+        illust = PixivHomeLoad()
+        illustRefreshing = false
+        illustRefreshError = null
+    }
 }
 
 /**

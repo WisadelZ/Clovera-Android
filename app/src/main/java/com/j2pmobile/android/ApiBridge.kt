@@ -773,6 +773,9 @@ data class PixivHomeIllustData(
     val recommend: List<AlbumItem> = emptyList(),
     val popularTags: List<String> = emptyList(),
     val recommendTags: List<String> = emptyList(),
+    /** Task 5.1：登录态个性化流是否生效；[identity] 为数据所属身份（空串=匿名，登录用户=用户 ID）。 */
+    val personalized: Boolean = false,
+    val identity: String = "",
 )
 
 data class HomeTagGroup(
@@ -3582,6 +3585,8 @@ private fun JSONObject.toPixivHomeIllustData(): PixivHomeIllustData {
         recommend = optJSONArray("recommend").toAlbumItems(),
         popularTags = tags?.optJSONArray("popular").toStringList(),
         recommendTags = tags?.optJSONArray("recommend").toStringList(),
+        personalized = optBoolean("personalized"),
+        identity = optString("identity"),
     )
 }
 

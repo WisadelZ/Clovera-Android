@@ -615,6 +615,39 @@ def _comment_item(row):
     }
 
 
+def _extract_illust_rows(body):
+    """从 ``top/illust``、``discovery/artworks`` 的 body 中容错取作品行（结构待真机校准，Task 5.1）。"""
+    raw = None
+    if isinstance(body, list):
+        raw = body
+    elif isinstance(body, dict):
+        for key in ("illusts", "works", "items", "recommend", "artworks", "data",
+                    "recommendIllusts", "illust"):
+            value = body.get(key)
+            if isinstance(value, list):
+                raw = value
+                if value:
+                    break
+            elif isinstance(value, dict):
+                nested = _extract_illust_rows(value)
+                if nested:
+                    return nested
+        if raw is None:
+            mapped = [v for v in body.values()
+                      if isinstance(v, dict) and (v.get("id") or v.get("illustId"))]
+            if mapped:
+                raw = mapped
+    rows = []
+    for row in (raw or []):
+        if not isinstance(row, dict):
+            continue
+        if isinstance(row.get("illust"), dict):
+            rows.append(row.get("illust"))
+        elif row.get("id") or row.get("illustId"):
+            rows.append(row)
+    return rows
+
+
 class PixivClient(object):
     """Pixiv 网页端 AJAX 客户端（默认匿名；Cookie/CSRF 为登录态扩展点）。"""
 
@@ -1413,6 +1446,22 @@ class PixivClient(object):
         body = payload.get("body") if isinstance(payload.get("body"), dict) else {}
         rows = body.get("illusts") if isinstance(body.get("illusts"), list) else []
         return [_illust_item(row) for row in rows if isinstance(row, dict)]
+
+    def top_illust(self, mode="all", lang="zh"):
+        """登录后插画主页顶部流：``GET /ajax/top/illust``（匿名 400；结构待真机校准，Task 5.1）。
+
+        响应结构未知，按 ``_extract_illust_rows`` 容错取作品行（``illusts/works/items/...``）。
+        """
+        payload = self.get("/ajax/top/illust", params={"mode": mode, "lang": lang})
+        rows = _extract_illust_rows(payload.get("body"))
+        return [_illust_item(row) for row in rows]
+
+    def discovery_artworks(self, mode="all", limit=10, lang="zh"):
+        """登录后个性化推荐：``GET /ajax/discovery/artworks``（匿名 401；结构待真机校准，Task 5.1）。"""
+        payload = self.get("/ajax/discovery/artworks",
+                           params={"mode": mode, "limit": max(1, int(limit)), "lang": lang})
+        rows = _extract_illust_rows(payload.get("body"))
+        return [_illust_item(row) for row in rows]
 
     def novel_discovery(self, mode="all", limit=60, lang="zh"):
         """小说发现流（≤60 条）：``/ajax/novel/discovery``。"""

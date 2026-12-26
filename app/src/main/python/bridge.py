@@ -1317,23 +1317,64 @@ def pixiv_search_tags(tag):
 
 
 def pixiv_home_illust():
-    """探索页插画主页数据：日榜（前 50）+ 随机推荐 10 条 + 热门/推荐标签。"""
+    """探索页插画主页数据：日榜（前 50）+ 推荐 10 条 + 热门/推荐标签。
+
+    登录态（Task 5.1）：优先官方个性化流——``discovery/artworks`` 替换「为你推荐」，
+    ``top/illust`` 可用则替换主页顶部流；任一失败静默回退匿名拼装、不阻塞其它区块。
+    响应带 ``personalized`` 与 ``identity``（未登录空串 / 登录用户 ID），供界面区分匿名与用户
+    并在身份变化（登录/退出/切号）时作废缓存；接口结构待真机校准。
+    """
     try:
         client = _provider("pixiv").client(config.load_conf())
-        ranking = client.ranking(content="illust", mode="daily", p=1)
-        recommend = client.illust_discovery(mode="all", limit=10)
-        suggestion = client.search_suggestion(word="")
-        popular_tags = [row["tag"] for row in (suggestion.get("popular_tags", {}).get("illust") or []) if row.get("tag")]
-        recommend_tags = [row["tag"] for row in (suggestion.get("recommend_tags", {}).get("illust") or []) if row.get("tag")]
-        return _ok(
-            ranking={
+        identity = ""
+        personalized = False
+        top_items = None
+        recommend = None
+        if getattr(client, "cookie_header", ""):
+            try:
+                identity = _pixiv_uid(client)
+            except Exception:
+                identity = ""
+        if identity:
+            try:
+                rows = client.discovery_artworks(mode="all", limit=10)
+                if rows:
+                    recommend = rows
+                    personalized = True
+            except Exception:
+                recommend = None
+            try:
+                top = client.top_illust(mode="all")
+                if top:
+                    top_items = top
+            except Exception:
+                top_items = None
+        if top_items:
+            ranking_block = {
+                "date": "",
+                "date_range_text": "",
+                "items": [_work_json(item) for item in top_items],
+                "total": len(top_items),
+            }
+        else:
+            ranking = client.ranking(content="illust", mode="daily", p=1)
+            ranking_block = {
                 "date": str((ranking.extra or {}).get("date") or ""),
                 "date_range_text": str((ranking.extra or {}).get("date_range_text") or ""),
                 "items": [_work_json(item) for item in ranking.items],
                 "total": int(ranking.total or 0),
-            },
+            }
+        if recommend is None:
+            recommend = client.illust_discovery(mode="all", limit=10)
+        suggestion = client.search_suggestion(word="")
+        popular_tags = [row["tag"] for row in (suggestion.get("popular_tags", {}).get("illust") or []) if row.get("tag")]
+        recommend_tags = [row["tag"] for row in (suggestion.get("recommend_tags", {}).get("illust") or []) if row.get("tag")]
+        return _ok(
+            ranking=ranking_block,
             recommend=[_work_json(item) for item in recommend],
             tags={"popular": popular_tags, "recommend": recommend_tags},
+            personalized=personalized,
+            identity=identity,
             source="pixiv",
         )
     except Exception as exc:
