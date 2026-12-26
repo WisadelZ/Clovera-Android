@@ -53,6 +53,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -114,6 +115,7 @@ import com.j2pmobile.android.ui.components.WorkStatusBadge
 import com.j2pmobile.android.ui.components.WorkCardSkeleton
 import com.j2pmobile.android.ui.components.formatCount
 import com.j2pmobile.android.ui.components.isUgoiraWork
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -170,6 +172,8 @@ fun PixivAlbumScreen(
     onSfwBlockedCancel: () -> Unit = {},
     /** 统一错误回退弹窗上报（Task 3.4）：Pixiv 详情页在线加载错误上报。 */
     onPixivError: PixivErrorReporter? = null,
+    /** 书签/点赞/关注写操作成功后刷新本地状态角标（Task 3.11）。 */
+    onLocalStatesChanged: () -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
     val sfw = LocalSfw.current
@@ -204,6 +208,17 @@ fun PixivAlbumScreen(
     var inLater by remember(cacheKey) { mutableStateOf(false) }
     // Task 2.18：详情页标签长按收藏（弹收藏夹选择弹窗，点击仍跳标签搜索）
     var collectTag by remember(cacheKey) { mutableStateOf<String?>(null) }
+    // Task 3.11：收藏（点赞）/ 书签 / 作者关注 写操作状态
+    var writeBusy by remember(cacheKey) { mutableStateOf(false) }
+    var followBusy by remember(cacheKey) { mutableStateOf(false) }
+    var confirmUnfollow by remember(cacheKey) { mutableStateOf(false) }
+    val detailRevision = cache.detailRevision
+    val authorUid = detail?.authorId.orEmpty()
+    val authorFollowed = cache.followState[authorUid] ?: false
+    LaunchedEffect(cacheKey, detailRevision) {
+        val latest = cache.detail(cacheKey) ?: return@LaunchedEffect
+        if (latest !== detail) detail = latest
+    }
 
     fun setStatus(res: Int, kind: StatusKind, arg: String? = null) {
         statusRes = res
@@ -248,6 +263,150 @@ fun PixivAlbumScreen(
             is ApiResult.Ok -> inLater = result.value.contains("pixiv|$albumId")
             is ApiResult.Err -> Unit
         }
+    }
+
+    /** 详情状态统一出口：同步更新页面状态与共享缓存（登录后重试写回时可被新组合观察）。 */
+    fun applyDetail(next: AlbumDetail) {
+        detail = next
+        cache.putDetail(cacheKey, next)
+    }
+
+    /** 写操作失败：四类错误交统一错误弹窗（可重试），其余在状态行提示。 */
+    fun handleWriteError(err: ApiResult.Err, retry: () -> Unit, failRes: Int) {
+        if (onPixivError != null && isPixivDialogError(err)) {
+            onPixivError.invoke(err) { retry() }
+        } else {
+            setStatus(failRes, StatusKind.ERR, err.message.ifBlank { err.code })
+        }
+    }
+
+    fun bookmarkKindArg(kind: String): String = if (kind == MediaKind.MANGA) "manga" else "illust"
+
+    fun performBookmarkToggle(launchScope: CoroutineScope? = null) {
+        val current = detail ?: return
+        if (writeBusy) return
+        val launch = launchScope ?: scope
+        writeBusy = true
+        if (current.favorited) {
+            val bid = current.bookmarkId.trim()
+            if (bid.isEmpty()) {
+                writeBusy = false
+                setStatus(R.string.pixiv_bookmark_id_missing, StatusKind.ERR)
+                return
+            }
+            applyDetail(
+                current.copy(
+                    favorited = false,
+                    bookmarks = (current.bookmarks - 1).coerceAtLeast(0),
+                    bookmarkId = "",
+                )
+            )
+            launch.launch {
+                val result = ApiBridge.pixivBookmarkDelete(bookmarkKindArg(current.kind), albumId, bid)
+                writeBusy = false
+                when (result) {
+                    is ApiResult.Ok -> onLocalStatesChanged()
+                    is ApiResult.Err -> {
+                        applyDetail(current)
+                        handleWriteError(
+                            result,
+                            retry = { performBookmarkToggle(PixivActionScope) },
+                            failRes = R.string.pixiv_bookmark_failed,
+                        )
+                    }
+                }
+            }
+        } else {
+            applyDetail(current.copy(favorited = true, bookmarks = current.bookmarks + 1))
+            launch.launch {
+                val result = ApiBridge.pixivBookmarkAdd(bookmarkKindArg(current.kind), albumId)
+                writeBusy = false
+                when (result) {
+                    is ApiResult.Ok -> {
+                        val bid = result.value.bookmarkId
+                        if (bid.isNotBlank()) {
+                            val latest = detail
+                            if (latest != null && latest.favorited) {
+                                applyDetail(latest.copy(bookmarkId = bid))
+                            }
+                        }
+                        onLocalStatesChanged()
+                    }
+
+                    is ApiResult.Err -> {
+                        applyDetail(current)
+                        handleWriteError(
+                            result,
+                            retry = { performBookmarkToggle(PixivActionScope) },
+                            failRes = R.string.pixiv_bookmark_failed,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun performLike(launchScope: CoroutineScope? = null) {
+        val current = detail ?: return
+        if (writeBusy || current.liked) return
+        val launch = launchScope ?: scope
+        writeBusy = true
+        applyDetail(current.copy(liked = true, likesCount = current.likesCount + 1))
+        launch.launch {
+            val result = ApiBridge.pixivLike(bookmarkKindArg(current.kind), albumId)
+            writeBusy = false
+            when (result) {
+                is ApiResult.Ok -> {
+                    val count = result.value.likeCount
+                    if (count > 0) {
+                        val latest = detail
+                        if (latest != null && latest.liked) {
+                            applyDetail(latest.copy(likesCount = count))
+                        }
+                    }
+                    onLocalStatesChanged()
+                }
+
+                is ApiResult.Err -> {
+                    applyDetail(current)
+                    handleWriteError(
+                        result,
+                        retry = { performLike(PixivActionScope) },
+                        failRes = R.string.pixiv_like_failed,
+                    )
+                }
+            }
+        }
+    }
+
+    fun performFollow(follow: Boolean, launchScope: CoroutineScope? = null) {
+        val uid = detail?.authorId?.trim().orEmpty()
+        if (uid.isBlank() || followBusy) return
+        val launch = launchScope ?: scope
+        val previous = authorFollowed
+        followBusy = true
+        cache.setFollowed(uid, follow)
+        launch.launch {
+            val result = if (follow) ApiBridge.pixivFollow(uid) else ApiBridge.pixivUnfollow(uid)
+            followBusy = false
+            when (result) {
+                is ApiResult.Ok -> onLocalStatesChanged()
+                is ApiResult.Err -> {
+                    cache.setFollowed(uid, previous)
+                    handleWriteError(
+                        result,
+                        retry = { performFollow(follow, PixivActionScope) },
+                        failRes = R.string.pixiv_follow_failed,
+                    )
+                }
+            }
+        }
+    }
+
+    fun onAuthorFollowClick() {
+        val uid = detail?.authorId?.trim().orEmpty()
+        if (uid.isBlank() || followBusy) return
+        if (authorFollowed) confirmUnfollow = true else performFollow(true)
     }
 
     suspend fun loadPreviewFromNetwork() {
@@ -473,6 +632,16 @@ fun PixivAlbumScreen(
         }
     }
 
+    // Task 3.11：作者是否已关注（缓存中已有写操作结果时不再用服务端旧值覆盖）
+    LaunchedEffect(cacheKey, detail?.authorId) {
+        val uid = detail?.authorId?.trim().orEmpty()
+        if (uid.isBlank() || cache.followState.containsKey(uid)) return@LaunchedEffect
+        when (val result = ApiBridge.pixivArtistInfo(uid)) {
+            is ApiResult.Ok -> cache.setFollowed(uid, result.value.followed)
+            is ApiResult.Err -> Unit
+        }
+    }
+
     val current = detail
     val sfwKey = "pixiv|$albumId"
     val sfwBlocked = current != null && current.isR18 && sfw.enabled && sfw.allowedKey != sfwKey
@@ -518,6 +687,12 @@ fun PixivAlbumScreen(
             onOpenArtist = onOpenArtist,
             onOpenSeries = onOpenSeries,
             onDownload = ::downloadNow,
+            onLike = { performLike() },
+            onBookmark = { performBookmarkToggle() },
+            onFollowClick = ::onAuthorFollowClick,
+            followed = authorFollowed,
+            followBusy = followBusy,
+            writeBusy = writeBusy,
             statusRes = statusRes,
             statusArg = statusArg,
             statusKind = statusKind,
@@ -532,6 +707,26 @@ fun PixivAlbumScreen(
     }
     collectTag?.let { tag ->
         TagCollectDialog(tagName = tag, source = "pixiv", onDismiss = { collectTag = null })
+    }
+    if (confirmUnfollow) {
+        AlertDialog(
+            onDismissRequest = { confirmUnfollow = false },
+            title = { Text(stringResource(R.string.pixiv_unfollow_title)) },
+            text = { Text(stringResource(R.string.pixiv_unfollow_message, detail?.author.orEmpty())) },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmUnfollow = false
+                    performFollow(false)
+                }) {
+                    Text(stringResource(R.string.pixiv_unfollow_action))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmUnfollow = false }) {
+                    Text(stringResource(R.string.btn_cancel))
+                }
+            },
+        )
     }
 }
 
@@ -559,6 +754,12 @@ internal fun PixivAlbumDetailContent(
     onOpenRelatedAlbum: (String) -> Unit,
     onOpenPixivTag: (String, String) -> Unit,
     onDownload: () -> Unit,
+    onLike: () -> Unit = {},
+    onBookmark: () -> Unit = {},
+    onFollowClick: () -> Unit = {},
+    followed: Boolean = false,
+    followBusy: Boolean = false,
+    writeBusy: Boolean = false,
     statusRes: Int,
     statusArg: String?,
     statusKind: StatusKind,
@@ -656,6 +857,12 @@ internal fun PixivAlbumDetailContent(
                     onOpenArtist = onOpenArtist,
                     onOpenSeries = onOpenSeries,
                     onDownload = onDownload,
+                    onLike = onLike,
+                    onBookmark = onBookmark,
+                    onFollowClick = onFollowClick,
+                    followed = followed,
+                    followBusy = followBusy,
+                    writeBusy = writeBusy,
                     onOpenOfficial = {
                         openPixivUrl(context, detail.url)
                     },
@@ -700,6 +907,12 @@ internal fun PixivAlbumDetailContent(
                     onOpenArtist = onOpenArtist,
                     onOpenSeries = onOpenSeries,
                     onDownload = onDownload,
+                    onLike = onLike,
+                    onBookmark = onBookmark,
+                    onFollowClick = onFollowClick,
+                    followed = followed,
+                    followBusy = followBusy,
+                    writeBusy = writeBusy,
                     onOpenOfficial = { openPixivUrl(context, detail.url) },
                     statusRes = statusRes,
                     statusArg = statusArg,
@@ -1207,6 +1420,12 @@ private fun PixivDetailSheet(
     onOpenArtist: (String) -> Unit,
     onOpenSeries: (String) -> Unit = {},
     onDownload: () -> Unit,
+    onLike: () -> Unit = {},
+    onBookmark: () -> Unit = {},
+    onFollowClick: () -> Unit = {},
+    followed: Boolean = false,
+    followBusy: Boolean = false,
+    writeBusy: Boolean = false,
     onOpenOfficial: () -> Unit,
     statusRes: Int,
     statusArg: String?,
@@ -1234,15 +1453,15 @@ private fun PixivDetailSheet(
             PixivDetailInfo(
                 detail = detail,
                 onOpenPixivTag = onOpenPixivTag,
-                onOpenSeries = onOpenSeries,
                 onDownload = onDownload,
                 onOpenOfficial = onOpenOfficial,
+                onLike = onLike,
+                onBookmark = onBookmark,
+                writeBusy = writeBusy,
                 statusRes = statusRes,
                 statusArg = statusArg,
                 statusKind = statusKind,
                 modifier = Modifier.padding(horizontal = 14.dp),
-                inLater = inLater,
-                onToggleLater = onToggleLater,
                 onTagLongClick = onTagLongClick,
             )
             Spacer(Modifier.height(14.dp))
@@ -1260,6 +1479,17 @@ private fun PixivDetailSheet(
                 modifier = Modifier.padding(horizontal = 14.dp),
                 workStates = workStates,
                 hideDownloaded = hideDownloaded,
+                followed = followed,
+                followBusy = followBusy,
+                onFollowClick = onFollowClick,
+            )
+            Spacer(Modifier.height(10.dp))
+            PixivSecondaryActionBar(
+                detail = detail,
+                inLater = inLater,
+                onToggleLater = onToggleLater,
+                onOpenSeries = onOpenSeries,
+                modifier = Modifier.padding(horizontal = 14.dp),
             )
             Spacer(Modifier.height(14.dp))
             HorizontalDivider(
@@ -1295,6 +1525,12 @@ private fun PixivDetailDrawer(
     onOpenArtist: (String) -> Unit,
     onOpenSeries: (String) -> Unit = {},
     onDownload: () -> Unit,
+    onLike: () -> Unit = {},
+    onBookmark: () -> Unit = {},
+    onFollowClick: () -> Unit = {},
+    followed: Boolean = false,
+    followBusy: Boolean = false,
+    writeBusy: Boolean = false,
     onOpenOfficial: () -> Unit,
     statusRes: Int,
     statusArg: String?,
@@ -1363,15 +1599,15 @@ private fun PixivDetailDrawer(
             PixivDetailInfo(
                 detail = detail,
                 onOpenPixivTag = onOpenPixivTag,
-                onOpenSeries = onOpenSeries,
                 onDownload = onDownload,
                 onOpenOfficial = onOpenOfficial,
+                onLike = onLike,
+                onBookmark = onBookmark,
+                writeBusy = writeBusy,
                 statusRes = statusRes,
                 statusArg = statusArg,
                 statusKind = statusKind,
                 modifier = Modifier.padding(horizontal = 14.dp),
-                inLater = inLater,
-                onToggleLater = onToggleLater,
                 onTagLongClick = onTagLongClick,
             )
             Spacer(Modifier.height(14.dp))
@@ -1389,6 +1625,17 @@ private fun PixivDetailDrawer(
                 modifier = Modifier.padding(horizontal = 14.dp),
                 workStates = workStates,
                 hideDownloaded = hideDownloaded,
+                followed = followed,
+                followBusy = followBusy,
+                onFollowClick = onFollowClick,
+            )
+            Spacer(Modifier.height(10.dp))
+            PixivSecondaryActionBar(
+                detail = detail,
+                inLater = inLater,
+                onToggleLater = onToggleLater,
+                onOpenSeries = onOpenSeries,
+                modifier = Modifier.padding(horizontal = 14.dp),
             )
             Spacer(Modifier.height(14.dp))
             HorizontalDivider(
@@ -1463,14 +1710,14 @@ private fun PixivDetailInfo(
     onOpenPixivTag: (String, String) -> Unit,
     onDownload: () -> Unit,
     onOpenOfficial: () -> Unit,
+    onLike: () -> Unit,
+    onBookmark: () -> Unit,
+    writeBusy: Boolean,
     statusRes: Int,
     statusArg: String?,
     statusKind: StatusKind,
     modifier: Modifier = Modifier,
-    inLater: Boolean = false,
-    onToggleLater: () -> Unit = {},
     onTagLongClick: (String) -> Unit = {},
-    onOpenSeries: (String) -> Unit = {},
 ) {
     Column(modifier = modifier.fillMaxWidth()) {
         PixivMetaLine(detail = detail)
@@ -1497,10 +1744,10 @@ private fun PixivDetailInfo(
             detail = detail,
             onDownload = onDownload,
             onOpenOfficial = onOpenOfficial,
+            onLike = onLike,
+            onBookmark = onBookmark,
+            writeBusy = writeBusy,
             modifier = Modifier.padding(top = 12.dp),
-            inLater = inLater,
-            onToggleLater = onToggleLater,
-            onOpenSeries = onOpenSeries,
         )
         if (statusKind != StatusKind.IDLE) {
             Spacer(Modifier.height(6.dp))
@@ -1587,25 +1834,45 @@ private fun PixivTagFlow(
     }
 }
 
+/**
+ * 主操作栏（Task 3.11.2 裁决「主四枚 + 次级行」）：收藏（点赞，单向）/ 书签 / 下载 / 官网 一排四枚；
+ * 待读与查看系列移到作者卡下方的 [PixivSecondaryActionBar]。
+ */
 @Composable
 private fun PixivActionBar(
     detail: AlbumDetail,
     onDownload: () -> Unit,
     onOpenOfficial: () -> Unit,
+    onLike: () -> Unit,
+    onBookmark: () -> Unit,
+    writeBusy: Boolean = false,
     modifier: Modifier = Modifier,
-    inLater: Boolean = false,
-    onToggleLater: () -> Unit = {},
-    onOpenSeries: (String) -> Unit = {},
 ) {
     val caps = detail.capabilities
     val canDownload = caps["download"] ?: true
     val canOfficial = (caps["official_url"] ?: detail.url.isNotBlank()) && detail.url.isNotBlank()
-    val seriesId = detail.seriesNav["seriesId"]?.toString()?.trim().orEmpty()
-    if (!canDownload && !canOfficial && seriesId.isEmpty()) return
     Row(
         modifier = modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        PixivActionTile(
+            iconRes = if (detail.liked) R.drawable.ic_favorite else R.drawable.ic_favorite_border,
+            label = stringResource(R.string.pixiv_detail_favorite),
+            extra = if (detail.likesCount > 0) formatCount(detail.likesCount) else null,
+            onClick = onLike,
+            modifier = Modifier.weight(1f),
+            active = detail.liked,
+            enabled = !detail.liked && !writeBusy,
+        )
+        PixivActionTile(
+            iconRes = R.drawable.ic_bookmark,
+            label = stringResource(R.string.pixiv_detail_bookmark),
+            extra = if (detail.bookmarks > 0) formatCount(detail.bookmarks) else null,
+            onClick = onBookmark,
+            modifier = Modifier.weight(1f),
+            active = detail.favorited,
+            enabled = !writeBusy,
+        )
         if (canDownload) {
             PixivActionTile(
                 iconRes = R.drawable.ic_download,
@@ -1628,7 +1895,23 @@ private fun PixivActionBar(
                 modifier = Modifier.weight(1f),
             )
         }
-        // Task 2.17 待读双态按钮：第 3 枚同款 tile（未加入「待读」↔ 已加入「已待读」主色高亮）
+    }
+}
+
+/** 次级操作行（作者卡下方）：待读双态 + 查看系列（有系列时）。 */
+@Composable
+private fun PixivSecondaryActionBar(
+    detail: AlbumDetail,
+    inLater: Boolean,
+    onToggleLater: () -> Unit,
+    onOpenSeries: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val seriesId = detail.seriesNav["seriesId"]?.toString()?.trim().orEmpty()
+    Row(
+        modifier = modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
         PixivActionTile(
             iconRes = R.drawable.ic_bookmark,
             label = stringResource(
@@ -1639,7 +1922,6 @@ private fun PixivActionBar(
             modifier = Modifier.weight(1f),
             active = inLater,
         )
-        // Task 5.3：「查看系列」（仅当详情响应带 seriesNavData.seriesId 时显示）
         if (seriesId.isNotEmpty()) {
             PixivActionTile(
                 iconRes = R.drawable.ic_bookmarks,
@@ -1660,14 +1942,15 @@ private fun PixivActionTile(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     active: Boolean = false,
+    enabled: Boolean = true,
 ) {
-    val contentColor = if (active) {
-        MaterialTheme.colorScheme.primary
-    } else {
-        MaterialTheme.colorScheme.onSurface
+    val contentColor = when {
+        active -> MaterialTheme.colorScheme.primary
+        !enabled -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f)
+        else -> MaterialTheme.colorScheme.onSurface
     }
     Surface(
-        modifier = modifier.clickable(onClick = onClick),
+        modifier = modifier.clickable(enabled = enabled, onClick = onClick),
         shape = RoundedCornerShape(12.dp),
         color = MaterialTheme.colorScheme.surface,
         border = BorderStroke(
@@ -1717,6 +2000,9 @@ private fun PixivAuthorCard(
     modifier: Modifier = Modifier,
     workStates: LocalWorkStatesData = LocalWorkStatesData(),
     hideDownloaded: Boolean = false,
+    followed: Boolean = false,
+    followBusy: Boolean = false,
+    onFollowClick: () -> Unit = {},
 ) {
     val artistClickable = detail.authorId.isNotBlank()
     Column(modifier = modifier.fillMaxWidth()) {
@@ -1738,7 +2024,22 @@ private fun PixivAuthorCard(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            // 关注按钮：按主人裁决（方案1）暂不渲染，待 Task 3.11 写操作落地后补回。
+            // Task 3.11.2：恢复作者卡关注按钮（未关注「加关注」/ 已关注；点击已关注由父级弹确认取关）
+            OutlinedButton(
+                onClick = onFollowClick,
+                enabled = !followBusy && artistClickable,
+                shape = RoundedCornerShape(50),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                modifier = Modifier.height(32.dp),
+            ) {
+                Text(
+                    text = stringResource(
+                        if (followed) R.string.pixiv_follow_state_followed else R.string.artist_follow
+                    ),
+                    style = MaterialTheme.typography.labelMedium,
+                    maxLines = 1,
+                )
+            }
         }
         val works = workStates.filterVisible(
             authorWorks.data.orEmpty(), hideDownloaded, LocalSfw.current.enabled

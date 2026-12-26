@@ -17,6 +17,10 @@
 package com.j2pmobile.android.ui
 
 import android.graphics.Bitmap
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import com.j2pmobile.android.AlbumDetail
 import com.j2pmobile.android.CommentItem
 import com.j2pmobile.android.NovelDetailData
@@ -105,10 +109,28 @@ class PageCache {
     /** 小说 ID（cacheKey `novel|id`）→ 小说详情与正文（纯文本，详情页与阅读器共用）。 */
     private val novels = LruMap<String, NovelDetailData>(DETAIL_CAPACITY)
 
+    /** 详情缓存版本：写操作乐观更新 / 登录后重试写回时驱动详情页同步状态（Task 3.11）。 */
+    var detailRevision by mutableStateOf(0)
+        private set
+
+    /** 小说详情缓存版本（Task 3.11）。 */
+    var novelRevision by mutableStateOf(0)
+        private set
+
+    /** 画师关注状态覆盖（uid → 是否已关注）：写操作成功后写入，供详情页作者卡等观察同步。 */
+    val followState = mutableStateMapOf<String, Boolean>()
+
+    fun setFollowed(uid: String, followed: Boolean) {
+        if (uid.isNotBlank()) followState[uid] = followed
+    }
+
     fun detail(albumId: String): AlbumDetail? = if (albumId.isEmpty()) null else details[albumId]
 
     fun putDetail(albumId: String, value: AlbumDetail) {
-        if (albumId.isNotEmpty()) details.put(albumId, value)
+        if (albumId.isNotEmpty()) {
+            details.put(albumId, value)
+            detailRevision += 1
+        }
     }
 
     fun comments(albumId: String): AlbumComments? =
@@ -128,7 +150,10 @@ class PageCache {
         if (cacheKey.isEmpty()) null else novels[cacheKey]
 
     fun putNovel(cacheKey: String, value: NovelDetailData) {
-        if (cacheKey.isNotEmpty()) novels.put(cacheKey, value)
+        if (cacheKey.isNotEmpty()) {
+            novels.put(cacheKey, value)
+            novelRevision += 1
+        }
     }
 
     /** 设置页「清除缓存」：丢掉全部页面缓存（不影响登录态、配置与下载任务）。 */

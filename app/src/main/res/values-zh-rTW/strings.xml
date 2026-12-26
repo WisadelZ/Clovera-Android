@@ -963,4 +963,30 @@
     <string name="series_works_count">共 %1$d 話</string>
     <string name="series_words">%1$d 字</string>
     <string name="series_load_more">載入更多</string>
+
+    <!-- Pixiv 寫操作（Task 3.11） -->
+    <string name="pixiv_detail_favorite">收藏</string>
+    <string name="pixiv_detail_bookmark">書籤</string>
+    <string name="pixiv_unfollow_title">取消關注</string>
+    <string name="pixiv_unfollow_message">確定要取消關注 @%1$s 嗎？</string>
+    <string name="pixiv_unfollow_action">取消關注</string>
+    <string name="pixiv_follow_failed">關注操作失敗：%1$s</string>
+    <string name="pixiv_like_failed">按讚操作失敗：%1$s</string>
+    <string name="pixiv_bookmark_failed">書籤操作失敗：%1$s</string>
+    <string name="pixiv_bookmark_id_missing">缺少書籤 ID，請重新整理詳情後重試</string>
+    <string name="pixiv_bookmark_tag_manage">管理 ›</string>
+    <string name="pixiv_bookmark_tag_manage_title">標籤管理</string>
+    <string name="pixiv_bookmark_tag_rename">重新命名</string>
+    <string name="pixiv_bookmark_tag_delete">刪除</string>
+    <string name="pixiv_bookmark_tag_rename_title">重新命名標籤</string>
+    <string name="pixiv_bookmark_tag_rename_hint">輸入新的標籤名稱</string>
+    <string name="pixiv_bookmark_tag_delete_title">刪除標籤</string>
+    <string name="pixiv_bookmark_tag_delete_message">將從所有書籤中移除「%1$s」，確定嗎？</string>
+    <string name="pixiv_bookmark_tag_empty">暫無書籤標籤</string>
+    <string name="pixiv_bookmark_tag_failed">操作失敗：%1$s</string>
+    <string name="pixiv_bookmark_tag_renamed">已重新命名標籤</string>
+    <string name="pixiv_bookmark_tag_deleted">已刪除標籤</string>
+    <string name="pixiv_batch_bookmark">書籤</string>
+    <string name="pixiv_batch_bookmark_done">已新增 %1$d 個書籤，略過 %2$d 個</string>
+    <string name="pixiv_batch_bookmark_failed">批次書籤失敗：%1$s</string>
 </resources>

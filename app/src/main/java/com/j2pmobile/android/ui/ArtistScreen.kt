@@ -56,6 +56,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -338,10 +339,41 @@ fun ArtistScreen(
         }
     }
 
-    fun showLoginRequired() {
-        statusRes = R.string.artist_login_required
-        statusArg = null
-        statusKind = StatusKind.ERR
+    // Task 3.11.2：画师关注/取关（已关注点击先弹确认，再调官方取关接口）
+    var followBusy by remember(state.uid) { mutableStateOf(false) }
+    var confirmUnfollow by remember(state.uid) { mutableStateOf(false) }
+
+    fun performFollow(follow: Boolean, launchScope: CoroutineScope? = null) {
+        val profile = state.profile ?: return
+        val uid = state.uid.trim()
+        if (uid.isBlank() || followBusy) return
+        val launch = launchScope ?: scope
+        val previous = profile.followed
+        followBusy = true
+        state.profile = profile.copy(followed = follow)
+        launch.launch {
+            val result = if (follow) ApiBridge.pixivFollow(uid) else ApiBridge.pixivUnfollow(uid)
+            followBusy = false
+            when (result) {
+                is ApiResult.Ok -> Unit
+                is ApiResult.Err -> {
+                    state.profile = state.profile?.copy(followed = previous) ?: profile
+                    if (onPixivError != null && isPixivDialogError(result)) {
+                        onPixivError.invoke(result) { performFollow(follow, PixivActionScope) }
+                    } else {
+                        statusRes = R.string.pixiv_follow_failed
+                        statusArg = result.message.ifBlank { result.code }
+                        statusKind = StatusKind.ERR
+                    }
+                }
+            }
+        }
+    }
+
+    fun onFollowClick() {
+        val profile = state.profile ?: return
+        if (state.uid.isBlank() || followBusy) return
+        if (profile.followed) confirmUnfollow = true else performFollow(true)
     }
 
     fun selectTag(tag: String) {
@@ -409,7 +441,8 @@ fun ArtistScreen(
                     onRetryProfile = { scope.launch { loadArtistBase(state, scope, onPixivError) } },
                     onSelectTab = { state.tab = it },
                     onSelectTag = ::selectTag,
-                    onFollowClick = ::showLoginRequired,
+                    onFollowClick = ::onFollowClick,
+                    followBusy = followBusy,
                     subscribed = subscribed,
                     subscribeBusy = subscribeBusy,
                     onSubscribeClick = ::toggleSubscribe,
@@ -496,7 +529,8 @@ fun ArtistScreen(
                 ) {
                     ArtistProfileDialog(
                         profile = profile,
-                        onFollowClick = ::showLoginRequired,
+                        onFollowClick = ::onFollowClick,
+                        followBusy = followBusy,
                         onOpenLink = { url -> openPixivUrl(context, url) },
                         onDismiss = { showProfile = false },
                         modifier = Modifier
@@ -509,6 +543,33 @@ fun ArtistScreen(
     }
     collectTag?.let { tag ->
         TagCollectDialog(tagName = tag, source = "pixiv", onDismiss = { collectTag = null })
+    }
+    if (confirmUnfollow) {
+        AlertDialog(
+            onDismissRequest = { confirmUnfollow = false },
+            title = { Text(stringResource(R.string.pixiv_unfollow_title)) },
+            text = {
+                Text(
+                    stringResource(
+                        R.string.pixiv_unfollow_message,
+                        state.profile?.name.orEmpty(),
+                    )
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmUnfollow = false
+                    performFollow(false)
+                }) {
+                    Text(stringResource(R.string.pixiv_unfollow_action))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmUnfollow = false }) {
+                    Text(stringResource(R.string.btn_cancel))
+                }
+            },
+        )
     }
 }
 
@@ -643,6 +704,7 @@ private fun ArtistHeaderBlock(
     onSelectTab: (ArtistTab) -> Unit,
     onSelectTag: (String) -> Unit,
     onFollowClick: () -> Unit,
+    followBusy: Boolean = false,
     onOpenProfile: () -> Unit,
     onOpenLink: (String) -> Unit,
     subscribed: Boolean = false,
@@ -661,6 +723,7 @@ private fun ArtistHeaderBlock(
             state = state,
             onRetry = onRetryProfile,
             onFollowClick = onFollowClick,
+            followBusy = followBusy,
             onOpenProfile = onOpenProfile,
             onOpenLink = onOpenLink,
             statusRes = statusRes,
@@ -709,6 +772,7 @@ private fun ArtistHeader(
     statusRes: Int,
     statusArg: String?,
     statusKind: StatusKind,
+    followBusy: Boolean = false,
     onOpenFollowing: () -> Unit = {},
     subscribed: Boolean = false,
     subscribeBusy: Boolean = false,
@@ -762,6 +826,7 @@ private fun ArtistHeader(
                         subscribed = subscribed,
                         subscribeBusy = subscribeBusy,
                         onSubscribeClick = onSubscribeClick,
+                        followBusy = followBusy,
                     )
 
                     profileError != null -> Column(
@@ -810,6 +875,7 @@ private fun ArtistHeaderBody(
     subscribed: Boolean = false,
     subscribeBusy: Boolean = false,
     onSubscribeClick: () -> Unit = {},
+    followBusy: Boolean = false,
 ) {
     if (profile.premium) {
         Surface(shape = RoundedCornerShape(50), color = Color(0xB3000000)) {
@@ -838,17 +904,34 @@ private fun ArtistHeaderBody(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Button(
-            onClick = onFollowClick,
-            modifier = Modifier.width(ARTIST_FOLLOW_WIDTH).height(ARTIST_FOLLOW_HEIGHT),
-            shape = RoundedCornerShape(50),
-            contentPadding = PaddingValues(horizontal = 16.dp),
-        ) {
-            Text(
-                text = stringResource(R.string.artist_follow),
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold,
-            )
+        if (profile.followed) {
+            OutlinedButton(
+                onClick = onFollowClick,
+                enabled = !followBusy,
+                modifier = Modifier.width(ARTIST_FOLLOW_WIDTH).height(ARTIST_FOLLOW_HEIGHT),
+                shape = RoundedCornerShape(50),
+                contentPadding = PaddingValues(horizontal = 16.dp),
+            ) {
+                Text(
+                    text = stringResource(R.string.pixiv_follow_state_followed),
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+        } else {
+            Button(
+                onClick = onFollowClick,
+                enabled = !followBusy,
+                modifier = Modifier.width(ARTIST_FOLLOW_WIDTH).height(ARTIST_FOLLOW_HEIGHT),
+                shape = RoundedCornerShape(50),
+                contentPadding = PaddingValues(horizontal = 16.dp),
+            ) {
+                Text(
+                    text = stringResource(R.string.artist_follow),
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
         }
         // Task 4.9：订阅开关（本地订阅，与官方关注独立；未登录也可订阅）
         OutlinedButton(
@@ -1207,6 +1290,7 @@ private fun ArtistEmpty() {
 private fun ArtistProfileDialog(
     profile: UserProfile,
     onFollowClick: () -> Unit,
+    followBusy: Boolean = false,
     onOpenLink: (String) -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
@@ -1268,16 +1352,32 @@ private fun ArtistProfileDialog(
                 }
             }
             Spacer(Modifier.height(12.dp))
-            Button(
-                onClick = onFollowClick,
-                modifier = Modifier.fillMaxWidth().height(40.dp),
-                shape = RoundedCornerShape(50),
-            ) {
-                Text(
-                    text = stringResource(R.string.artist_follow),
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                )
+            if (profile.followed) {
+                OutlinedButton(
+                    onClick = onFollowClick,
+                    enabled = !followBusy,
+                    modifier = Modifier.fillMaxWidth().height(40.dp),
+                    shape = RoundedCornerShape(50),
+                ) {
+                    Text(
+                        text = stringResource(R.string.pixiv_follow_state_followed),
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            } else {
+                Button(
+                    onClick = onFollowClick,
+                    enabled = !followBusy,
+                    modifier = Modifier.fillMaxWidth().height(40.dp),
+                    shape = RoundedCornerShape(50),
+                ) {
+                    Text(
+                        text = stringResource(R.string.artist_follow),
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
             }
             if (profile.comment.isNotBlank()) {
                 Spacer(Modifier.height(14.dp))

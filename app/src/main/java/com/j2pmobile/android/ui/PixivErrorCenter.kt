@@ -22,9 +22,25 @@ import androidx.compose.runtime.setValue
 import com.j2pmobile.android.ApiResult
 import com.j2pmobile.android.ui.components.PixivErrorPrompt
 import com.j2pmobile.android.ui.components.pixivErrorPromptOf
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 
 /** 页面向上上报 Pixiv 错误：错误本体 + 「重试上一动作」的回调（Task 3.4）。 */
 typealias PixivErrorReporter = (ApiResult.Err, () -> Unit) -> Unit
+
+/** 是否属于统一错误回退弹窗接管的四类错误（auth_required / challenge_required / rate_limited / network）。 */
+fun isPixivDialogError(err: ApiResult.Err): Boolean =
+    err.code == "auth_required" || err.code == "challenge_required" ||
+        err.code == "rate_limited" || err.code == "network"
+
+/**
+ * 写操作重试用的应用级协程作用域。
+ *
+ * 登录返回后原页面的组合可能已销毁、其 `rememberCoroutineScope` 已取消，自动重试仍须能执行；
+ * 状态同步依赖 AppShell 持有的状态对象或 [PageCache] 的版本号。
+ */
+val PixivActionScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
 /**
  * 统一错误回退弹窗的全局状态（Task 3.4；由 AppShell 持有并在顶层渲染弹窗）。

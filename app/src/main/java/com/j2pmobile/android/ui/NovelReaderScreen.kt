@@ -51,6 +51,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import android.widget.Toast
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -81,6 +82,7 @@ import com.j2pmobile.android.NovelDetailData
 import com.j2pmobile.android.NovelTextBlock
 import com.j2pmobile.android.R
 import com.j2pmobile.android.ui.components.CoverImage
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
@@ -279,6 +281,89 @@ fun NovelReaderScreen(
     var loadError by remember(novelId) { mutableStateOf<String?>(null) }
     var statusRes by remember(novelId) { mutableStateOf(R.string.status_ready) }
     var statusKind by remember(novelId) { mutableStateOf(StatusKind.IDLE) }
+    // Task 3.11：阅读器书签真实写操作（复用详情 extra 的 bookmarked / bookmark_id）
+    var writeBusy by remember(novelId) { mutableStateOf(false) }
+
+    fun applyDetail(next: NovelDetailData) {
+        detail = next
+        cache.putNovel(cacheKey, next)
+    }
+
+    fun handleWriteError(err: ApiResult.Err, retry: () -> Unit) {
+        if (onPixivError != null && isPixivDialogError(err)) {
+            onPixivError.invoke(err) { retry() }
+        } else {
+            Toast.makeText(
+                context,
+                context.getString(
+                    R.string.pixiv_bookmark_failed,
+                    err.message.ifBlank { err.code },
+                ),
+                Toast.LENGTH_SHORT,
+            ).show()
+        }
+    }
+
+    fun performBookmarkToggle(launchScope: CoroutineScope? = null) {
+        if (previewDetail != null) return
+        val cur = detail ?: return
+        if (writeBusy) return
+        val launch = launchScope ?: scope
+        val bookmarked = cur.extra["bookmarked"] == true
+        val bookmarkId = cur.extra["bookmark_id"]?.toString().orEmpty().trim()
+        val count = cur.extraInt("bookmark_count")
+        writeBusy = true
+        if (bookmarked) {
+            if (bookmarkId.isEmpty()) {
+                writeBusy = false
+                Toast.makeText(context, R.string.pixiv_bookmark_id_missing, Toast.LENGTH_SHORT).show()
+                return
+            }
+            applyDetail(
+                cur.copy(
+                    extra = cur.extra + ("bookmarked" to false) +
+                        ("bookmark_id" to "") + ("bookmark_count" to (count - 1).coerceAtLeast(0))
+                )
+            )
+            launch.launch {
+                val result = ApiBridge.pixivBookmarkDelete("novel", novelId, bookmarkId)
+                writeBusy = false
+                when (result) {
+                    is ApiResult.Ok -> Unit
+                    is ApiResult.Err -> {
+                        applyDetail(cur)
+                        handleWriteError(result) { performBookmarkToggle(PixivActionScope) }
+                    }
+                }
+            }
+        } else {
+            applyDetail(
+                cur.copy(
+                    extra = cur.extra + ("bookmarked" to true) + ("bookmark_count" to (count + 1))
+                )
+            )
+            launch.launch {
+                val result = ApiBridge.pixivBookmarkAdd("novel", novelId)
+                writeBusy = false
+                when (result) {
+                    is ApiResult.Ok -> {
+                        val bid = result.value.bookmarkId
+                        if (bid.isNotBlank()) {
+                            val latest = detail
+                            if (latest != null && latest.extra["bookmarked"] == true) {
+                                applyDetail(latest.copy(extra = latest.extra + ("bookmark_id" to bid)))
+                            }
+                        }
+                    }
+
+                    is ApiResult.Err -> {
+                        applyDetail(cur)
+                        handleWriteError(result) { performBookmarkToggle(PixivActionScope) }
+                    }
+                }
+            }
+        }
+    }
 
     // 排版设置（本地持久化）
     var fontSize by remember { mutableIntStateOf(NovelReaderPrefs.fontSize(context)) }
@@ -519,10 +604,8 @@ fun NovelReaderScreen(
                                 background = value
                                 NovelReaderPrefs.saveBackground(context, value)
                             },
-                            onBookmark = {
-                                statusRes = R.string.novel_bookmark_pending
-                                statusKind = StatusKind.IDLE
-                            },
+                            onBookmark = { performBookmarkToggle() },
+                            bookmarked = current.extra["bookmarked"] == true,
                             onOpenNovel = onOpenNovel,
                         )
                     }
@@ -579,6 +662,7 @@ private fun NovelReaderControls(
     onCycleSpacing: () -> Unit,
     onSelectBackground: (NovelBackground) -> Unit,
     onBookmark: () -> Unit,
+    bookmarked: Boolean = false,
     onOpenNovel: (String) -> Unit,
 ) {
     var dragging by remember { mutableStateOf<Float?>(null) }
@@ -661,6 +745,11 @@ private fun NovelReaderControls(
                     Icon(
                         painter = painterResource(R.drawable.ic_bookmark),
                         contentDescription = stringResource(R.string.novel_bookmark),
+                        tint = if (bookmarked) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurface
+                        },
                     )
                 }
                 if (series?.prevId?.isNotBlank() == true) {

@@ -36,10 +36,12 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -63,6 +65,7 @@ import com.j2pmobile.android.R
 import com.j2pmobile.android.UserProfile
 import com.j2pmobile.android.ui.components.CoverImage
 import com.j2pmobile.android.ui.components.SkeletonBox
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 
 /** 关注 / 粉丝列表每页条数（与 Python 侧 `USER_FOLLOW_PAGE_SIZE` 一致）。 */
@@ -262,6 +265,49 @@ fun UserListScreen(
         loadFirst()
     }
 
+    // Task 3.11.2：行内关注/取关（已关注点击先确认；乐观更新失败回滚）
+    var followBusyId by remember(state.openSeq) { mutableStateOf("") }
+    var confirmUnfollow by remember(state.openSeq) { mutableStateOf<UserProfile?>(null) }
+
+    fun performFollow(user: UserProfile, follow: Boolean, launchScope: CoroutineScope? = null) {
+        if (user.id.isBlank() || followBusyId == user.id) return
+        val launch = launchScope ?: scope
+        val previous = user.followed
+        followBusyId = user.id
+        state.items = state.items.map {
+            if (it.id == user.id) it.copy(followed = follow) else it
+        }
+        launch.launch {
+            val result = if (follow) ApiBridge.pixivFollow(user.id) else ApiBridge.pixivUnfollow(user.id)
+            followBusyId = ""
+            when (result) {
+                is ApiResult.Ok -> Unit
+                is ApiResult.Err -> {
+                    state.items = state.items.map {
+                        if (it.id == user.id) it.copy(followed = previous) else it
+                    }
+                    if (onPixivError != null && isPixivDialogError(result)) {
+                        onPixivError.invoke(result) { performFollow(user, follow, PixivActionScope) }
+                    } else {
+                        Toast.makeText(
+                            context,
+                            context.getString(
+                                R.string.pixiv_follow_failed,
+                                result.message.ifBlank { result.code },
+                            ),
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+                }
+            }
+        }
+    }
+
+    fun onUserFollowClick(user: UserProfile) {
+        if (followBusyId == user.id) return
+        if (user.followed) confirmUnfollow = user else performFollow(user, true)
+    }
+
     UserListContent(
         ui = PixivUserListUiState(
             kind = state.kind,
@@ -279,12 +325,30 @@ fun UserListScreen(
         onRetry = { loadFirst() },
         onLoadMore = ::loadMore,
         onOpenArtist = onOpenArtist,
-        onFollowClick = {
-            Toast.makeText(context, R.string.pixiv_follow_pending, Toast.LENGTH_SHORT).show()
-        },
+        onFollowClick = { user -> onUserFollowClick(user) },
         onLogin = onOpenLogin,
         modifier = modifier,
     )
+    confirmUnfollow?.let { user ->
+        AlertDialog(
+            onDismissRequest = { confirmUnfollow = null },
+            title = { Text(stringResource(R.string.pixiv_unfollow_title)) },
+            text = { Text(stringResource(R.string.pixiv_unfollow_message, user.name)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmUnfollow = null
+                    performFollow(user, false)
+                }) {
+                    Text(stringResource(R.string.pixiv_unfollow_action))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmUnfollow = null }) {
+                    Text(stringResource(R.string.btn_cancel))
+                }
+            },
+        )
+    }
 }
 
 /** 关注 / 粉丝页无状态界面（供预览测试注入假数据直接出图）。 */
@@ -296,7 +360,7 @@ fun UserListContent(
     onRetry: () -> Unit = {},
     onLoadMore: () -> Unit = {},
     onOpenArtist: (String) -> Unit = {},
-    onFollowClick: () -> Unit = {},
+    onFollowClick: (UserProfile) -> Unit = {},
     onLogin: () -> Unit = {},
 ) {
     if (ui.loggedOut) {
@@ -345,7 +409,7 @@ fun UserListContent(
                     UserListItemRow(
                         user = user,
                         onOpen = { onOpenArtist(user.id) },
-                        onFollowClick = onFollowClick,
+                        onFollowClick = { onFollowClick(user) },
                     )
                     HorizontalDivider(
                         color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),

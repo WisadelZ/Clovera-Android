@@ -656,6 +656,29 @@ def _merge_server_bookmark_keys(items):
         _save_server_bookmark_keys(merged)
 
 
+def _merge_server_bookmark_ids(work_ids):
+    """按作品 ID 把服务端书签并入本地已书签缓存（Task 3.11 写操作成功后调用）。"""
+    new_keys = ["pixiv|%s" % str(wid).strip() for wid in (work_ids or []) if str(wid or "").strip()]
+    if not new_keys:
+        return
+    merged = set(_load_server_bookmark_keys())
+    before = len(merged)
+    merged.update(new_keys)
+    if len(merged) != before:
+        _save_server_bookmark_keys(merged)
+
+
+def _remove_server_bookmark_ids(work_ids):
+    """按作品 ID 从本地已书签缓存移除（Task 3.11 删除书签成功后调用，保持缓存一致）。"""
+    remove = {"pixiv|%s" % str(wid).strip() for wid in (work_ids or []) if str(wid or "").strip()}
+    if not remove:
+        return
+    current = _load_server_bookmark_keys()
+    kept = [key for key in current if key not in remove]
+    if len(kept) != len(current):
+        _save_server_bookmark_keys(kept)
+
+
 def _clear_server_bookmark_cache():
     """清空服务端已书签缓存（退出登录 / 重新提交登录时调用，防换号串数据）。"""
     try:
@@ -853,6 +876,183 @@ def pixiv_new_works(kind="illust", page=1, tag="", mode=""):
         payload["tag"] = str(extra.get("tag") or "")
         payload["mode"] = str(extra.get("mode") or "")
         return _ok(**payload)
+    except Exception as exc:
+        return _fail(exc)
+
+
+# ---------------------------------------------------------------------------
+# Pixiv 写操作（Task 3.11）：书签 / 点赞 / 关注 / Collection（官方 JS 口径，待真机抓包校准）
+# ---------------------------------------------------------------------------
+
+def _as_tag_list(tags):
+    """标签参数容错：列表/元组，或 JSON 数组串 / 逗号分隔串。"""
+    if isinstance(tags, (list, tuple)):
+        return [str(tag).strip() for tag in tags if str(tag or "").strip()]
+    text = str(tags or "").strip()
+    if not text:
+        return []
+    if text.startswith("["):
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, list):
+                return [str(tag).strip() for tag in parsed if str(tag or "").strip()]
+        except Exception:
+            pass
+    return [part.strip() for part in text.split(",") if part.strip()]
+
+
+def pixiv_bookmark_add(kind="illust", work_id="", restrict=0, comment="", tags=""):
+    """添加书签（Task 3.11，需登录）：插画/漫画 ``/ajax/illusts/bookmarks/add``，小说 ``/ajax/novels/bookmarks/add``。
+
+    成功后同步本地已书签缓存（``pixiv_bookmarked.json``）。
+    """
+    try:
+        client = _provider("pixiv").client(config.load_conf())
+        wid = str(work_id or "").strip()
+        if not wid:
+            raise ValueError("作品 ID 为空")
+        is_novel = _bookmark_kind_key(kind) == "novels"
+        tag_list = _as_tag_list(tags)
+        if is_novel:
+            result = client.novel_bookmark_add(
+                wid, restrict=int(restrict or 0), comment=str(comment or ""), tags=tag_list)
+        else:
+            result = client.illust_bookmark_add(
+                wid, restrict=int(restrict or 0), comment=str(comment or ""), tags=tag_list)
+        _merge_server_bookmark_ids([wid])
+        return _ok(
+            kind="novel" if is_novel else "illust",
+            id=wid,
+            bookmarked=True,
+            bookmark_id=str(result.get("bookmark_id") or ""),
+            source="pixiv",
+        )
+    except Exception as exc:
+        return _fail(exc)
+
+
+def pixiv_bookmark_delete(kind="illust", work_id="", bookmark_id=""):
+    """删除书签（Task 3.11，需登录）：插画需 ``bookmark_id``、小说需 ``book_id``（来自详情 bookmarkData.id）。
+
+    成功后从本地已书签缓存移除该作品键。
+    """
+    try:
+        client = _provider("pixiv").client(config.load_conf())
+        wid = str(work_id or "").strip()
+        bid = str(bookmark_id or "").strip()
+        if not bid:
+            raise ValueError("书签 ID 为空")
+        is_novel = _bookmark_kind_key(kind) == "novels"
+        if is_novel:
+            client.novel_bookmark_delete(bid)
+        else:
+            client.illust_bookmark_delete(bid)
+        if wid:
+            _remove_server_bookmark_ids([wid])
+        return _ok(
+            kind="novel" if is_novel else "illust",
+            id=wid,
+            bookmarked=False,
+            bookmark_id=bid,
+            source="pixiv",
+        )
+    except Exception as exc:
+        return _fail(exc)
+
+
+def pixiv_like(kind="illust", work_id=""):
+    """点赞（Task 3.11，需登录；官方前端单向不可取消）：插画/漫画 ``/ajax/illusts/like``，小说 ``/ajax/novels/like``。"""
+    try:
+        client = _provider("pixiv").client(config.load_conf())
+        wid = str(work_id or "").strip()
+        if not wid:
+            raise ValueError("作品 ID 为空")
+        is_novel = _bookmark_kind_key(kind) == "novels"
+        result = client.novel_like(wid) if is_novel else client.illust_like(wid)
+        return _ok(
+            kind="novel" if is_novel else "illust",
+            id=wid,
+            liked=bool(result.get("liked", True)),
+            like_count=int(result.get("like_count") or 0),
+            source="pixiv",
+        )
+    except Exception as exc:
+        return _fail(exc)
+
+
+def pixiv_collection_add(collection_id, restrict=0):
+    """Collection 收藏（Task 3.11，需登录；口径待真机校准）。"""
+    try:
+        client = _provider("pixiv").client(config.load_conf())
+        result = client.collection_bookmark_add(collection_id, restrict=int(restrict or 0))
+        return _ok(**result, source="pixiv")
+    except Exception as exc:
+        return _fail(exc)
+
+
+def pixiv_collection_remove(ids=""):
+    """Collection 取消收藏（Task 3.11，需登录；``ids`` 支持列表或逗号分隔串）。"""
+    try:
+        client = _provider("pixiv").client(config.load_conf())
+        if isinstance(ids, (list, tuple)):
+            values = [str(x).strip() for x in ids if str(x or "").strip()]
+        else:
+            values = [part.strip() for part in str(ids or "").split(",") if part.strip()]
+        result = client.collection_bookmark_remove(values)
+        return _ok(**result, source="pixiv")
+    except Exception as exc:
+        return _fail(exc)
+
+
+def pixiv_follow(user_id, restrict=0):
+    """关注用户（Task 3.11，需登录）：``POST /bookmark_add.php``（mode=add&type=user）。"""
+    try:
+        client = _provider("pixiv").client(config.load_conf())
+        result = client.follow_user(user_id, restrict=int(restrict or 0))
+        return _ok(user_id=str(result.get("user_id") or ""), followed=True, source="pixiv")
+    except Exception as exc:
+        return _fail(exc)
+
+
+def pixiv_unfollow(user_id):
+    """取消关注用户（Task 3.11，需登录）：``POST /rpc_group_setting.php``（mode=del&type=bookuser）。"""
+    try:
+        client = _provider("pixiv").client(config.load_conf())
+        result = client.unfollow_user(user_id)
+        return _ok(user_id=str(result.get("user_id") or ""), followed=False, source="pixiv")
+    except Exception as exc:
+        return _fail(exc)
+
+
+def pixiv_bookmark_rename_tag(kind="illust", old_tag="", new_tag=""):
+    """重命名书签标签（Task 3.11，需登录；口径待真机校准）。"""
+    try:
+        client = _provider("pixiv").client(config.load_conf())
+        result = client.bookmark_rename_tag(kind, old_tag, new_tag)
+        return _ok(**result, source="pixiv")
+    except Exception as exc:
+        return _fail(exc)
+
+
+def pixiv_bookmark_delete_tag(kind="illust", tag=""):
+    """删除书签标签（Task 3.11，需登录）：先翻页收集该标签下书签 ID 再 ``remove_tags``（口径待真机校准）。"""
+    try:
+        from core.net import ProviderError, KIND_NETWORK
+        client = _provider("pixiv").client(config.load_conf())
+        uid = _pixiv_uid(client)
+        label = str(tag or "").strip()
+        if not label:
+            raise ValueError("标签为空")
+        ids = client.bookmark_tag_bookmark_ids(uid, kind, label)
+        if not ids:
+            raise ProviderError(KIND_NETWORK, "未找到该书签标签下的书签记录 ID（响应结构待真机校准）")
+        client.bookmark_remove_tags(kind, [label], ids)
+        return _ok(
+            kind="novel" if _bookmark_kind_key(kind) == "novels" else "illust",
+            tag=label,
+            removed=len(ids),
+            source="pixiv",
+        )
     except Exception as exc:
         return _fail(exc)
 
@@ -1626,6 +1826,7 @@ def _detail_extra_json(detail):
         "word_count": int(detail.word_count or 0),
         "is_login_only": bool(extra.get("is_login_only")),
         "series_nav": extra.get("series_nav"),
+        "bookmark_id": str(extra.get("bookmark_id") or ""),
         "capabilities": dict(detail.capabilities or {}),
         "urls": extra.get("urls"),
     }

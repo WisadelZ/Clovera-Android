@@ -43,6 +43,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
@@ -85,6 +86,7 @@ import com.j2pmobile.android.ui.components.WorkCardSkeleton
 import com.j2pmobile.android.ui.components.WorkStatusBadge
 import com.j2pmobile.android.ui.components.formatCount
 import com.j2pmobile.android.ui.components.readingMinutes
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 
 /** 小说详情头部封面（2:3，与官方居中封面 / 草稿草稿封面比例一致）。 */
@@ -176,6 +178,8 @@ fun NovelDetailScreen(
     onSfwBlockedCancel: () -> Unit = {},
     /** 统一错误回退弹窗上报（Task 3.4）：小说详情页在线加载错误上报。 */
     onPixivError: PixivErrorReporter? = null,
+    /** 收藏（点赞）/书签/关注写操作成功后刷新本地状态角标（Task 3.11）。 */
+    onLocalStatesChanged: () -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
     val sfw = LocalSfw.current
@@ -201,6 +205,17 @@ fun NovelDetailScreen(
     var inLater by remember(cacheKey) { mutableStateOf(false) }
     // Task 2.18：小说标签长按收藏（弹收藏夹选择弹窗，点击仍跳标签搜索）
     var collectTag by remember(cacheKey) { mutableStateOf<String?>(null) }
+    // Task 3.11：收藏（点赞）/ 书签 / 作者关注 写操作状态
+    var writeBusy by remember(cacheKey) { mutableStateOf(false) }
+    var followBusy by remember(cacheKey) { mutableStateOf(false) }
+    var confirmUnfollow by remember(cacheKey) { mutableStateOf(false) }
+    val novelRevision = cache.novelRevision
+    val authorUid = detail?.authorId.orEmpty()
+    val authorFollowed = cache.followState[authorUid] ?: false
+    LaunchedEffect(cacheKey, novelRevision) {
+        val latest = cache.novel(cacheKey) ?: return@LaunchedEffect
+        if (latest !== detail) detail = latest
+    }
 
     fun setStatus(res: Int, kind: StatusKind, arg: String? = null) {
         statusRes = res
@@ -248,6 +263,156 @@ fun NovelDetailScreen(
             is ApiResult.Ok -> inLater = result.value.contains("pixiv|$novelId")
             is ApiResult.Err -> Unit
         }
+    }
+
+    fun applyDetail(next: NovelDetailData) {
+        detail = next
+        cache.putNovel(cacheKey, next)
+    }
+
+    fun handleWriteError(err: ApiResult.Err, retry: () -> Unit, failRes: Int) {
+        if (onPixivError != null && isPixivDialogError(err)) {
+            onPixivError.invoke(err) { retry() }
+        } else {
+            setStatus(failRes, StatusKind.ERR, err.message.ifBlank { err.code })
+        }
+    }
+
+    fun performLike(launchScope: CoroutineScope? = null) {
+        val cur = detail ?: return
+        if (writeBusy || cur.extra["liked"] == true) return
+        val launch = launchScope ?: scope
+        writeBusy = true
+        applyDetail(
+            cur.copy(
+                extra = cur.extra + ("liked" to true) +
+                    ("like_count" to (cur.extraInt("like_count") + 1))
+            )
+        )
+        launch.launch {
+            val result = ApiBridge.pixivLike("novel", novelId)
+            writeBusy = false
+            when (result) {
+                is ApiResult.Ok -> {
+                    val count = result.value.likeCount
+                    if (count > 0) {
+                        val latest = detail
+                        if (latest != null && latest.extra["liked"] == true) {
+                            applyDetail(latest.copy(extra = latest.extra + ("like_count" to count)))
+                        }
+                    }
+                    onLocalStatesChanged()
+                }
+
+                is ApiResult.Err -> {
+                    applyDetail(cur)
+                    handleWriteError(
+                        result,
+                        retry = { performLike(PixivActionScope) },
+                        failRes = R.string.pixiv_like_failed,
+                    )
+                }
+            }
+        }
+    }
+
+    fun performBookmarkToggle(launchScope: CoroutineScope? = null) {
+        val cur = detail ?: return
+        if (writeBusy) return
+        val launch = launchScope ?: scope
+        val bookmarked = cur.extra["bookmarked"] == true
+        val bookmarkId = cur.extra["bookmark_id"]?.toString().orEmpty().trim()
+        val count = cur.extraInt("bookmark_count")
+        writeBusy = true
+        if (bookmarked) {
+            if (bookmarkId.isEmpty()) {
+                writeBusy = false
+                setStatus(R.string.pixiv_bookmark_id_missing, StatusKind.ERR)
+                return
+            }
+            applyDetail(
+                cur.copy(
+                    extra = cur.extra + ("bookmarked" to false) +
+                        ("bookmark_id" to "") + ("bookmark_count" to (count - 1).coerceAtLeast(0))
+                )
+            )
+            launch.launch {
+                val result = ApiBridge.pixivBookmarkDelete("novel", novelId, bookmarkId)
+                writeBusy = false
+                when (result) {
+                    is ApiResult.Ok -> onLocalStatesChanged()
+                    is ApiResult.Err -> {
+                        applyDetail(cur)
+                        handleWriteError(
+                            result,
+                            retry = { performBookmarkToggle(PixivActionScope) },
+                            failRes = R.string.pixiv_bookmark_failed,
+                        )
+                    }
+                }
+            }
+        } else {
+            applyDetail(
+                cur.copy(
+                    extra = cur.extra + ("bookmarked" to true) + ("bookmark_count" to (count + 1))
+                )
+            )
+            launch.launch {
+                val result = ApiBridge.pixivBookmarkAdd("novel", novelId)
+                writeBusy = false
+                when (result) {
+                    is ApiResult.Ok -> {
+                        val bid = result.value.bookmarkId
+                        if (bid.isNotBlank()) {
+                            val latest = detail
+                            if (latest != null && latest.extra["bookmarked"] == true) {
+                                applyDetail(latest.copy(extra = latest.extra + ("bookmark_id" to bid)))
+                            }
+                        }
+                        onLocalStatesChanged()
+                    }
+
+                    is ApiResult.Err -> {
+                        applyDetail(cur)
+                        handleWriteError(
+                            result,
+                            retry = { performBookmarkToggle(PixivActionScope) },
+                            failRes = R.string.pixiv_bookmark_failed,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun performFollow(follow: Boolean, launchScope: CoroutineScope? = null) {
+        val uid = detail?.authorId?.trim().orEmpty()
+        if (uid.isBlank() || followBusy) return
+        val launch = launchScope ?: scope
+        val previous = authorFollowed
+        followBusy = true
+        cache.setFollowed(uid, follow)
+        launch.launch {
+            val result = if (follow) ApiBridge.pixivFollow(uid) else ApiBridge.pixivUnfollow(uid)
+            followBusy = false
+            when (result) {
+                is ApiResult.Ok -> onLocalStatesChanged()
+                is ApiResult.Err -> {
+                    cache.setFollowed(uid, previous)
+                    handleWriteError(
+                        result,
+                        retry = { performFollow(follow, PixivActionScope) },
+                        failRes = R.string.pixiv_follow_failed,
+                    )
+                }
+            }
+        }
+    }
+
+    fun onAuthorFollowClick() {
+        val uid = detail?.authorId?.trim().orEmpty()
+        if (uid.isBlank() || followBusy) return
+        if (authorFollowed) confirmUnfollow = true else performFollow(true)
     }
 
     fun loadDetailFromNetwork() {
@@ -298,7 +463,13 @@ fun NovelDetailScreen(
     fun loadAuthor(uid: String) {
         scope.launch {
             when (val result = ApiBridge.pixivArtistInfo(uid)) {
-                is ApiResult.Ok -> authorAvatar = result.value.imageBig.ifBlank { result.value.avatarUrl }
+                is ApiResult.Ok -> {
+                    authorAvatar = result.value.imageBig.ifBlank { result.value.avatarUrl }
+                    if (!cache.followState.containsKey(uid)) {
+                        cache.setFollowed(uid, result.value.followed)
+                    }
+                }
+
                 is ApiResult.Err -> Unit
             }
         }
@@ -390,9 +561,14 @@ fun NovelDetailScreen(
             onOpenArtist = onOpenArtist,
             onOpenPixivTag = onPixivTag,
             onOpenSeries = onOpenSeries,
-            onFavoriteClick = { setStatus(R.string.novel_favorite_pending, StatusKind.IDLE) },
-            onBookmarkClick = { setStatus(R.string.novel_bookmark_pending, StatusKind.IDLE) },
-            onFollowClick = { setStatus(R.string.artist_login_required, StatusKind.ERR) },
+            onFavoriteClick = { performLike() },
+            onBookmarkClick = { performBookmarkToggle() },
+            onFollowClick = ::onAuthorFollowClick,
+            liked = current.extra["liked"] == true,
+            bookmarked = current.extra["bookmarked"] == true,
+            following = authorFollowed,
+            writeBusy = writeBusy,
+            followBusy = followBusy,
             statusRes = statusRes,
             statusArg = statusArg,
             statusKind = statusKind,
@@ -406,6 +582,26 @@ fun NovelDetailScreen(
     }
     collectTag?.let { tag ->
         TagCollectDialog(tagName = tag, source = "pixiv", onDismiss = { collectTag = null })
+    }
+    if (confirmUnfollow) {
+        AlertDialog(
+            onDismissRequest = { confirmUnfollow = false },
+            title = { Text(stringResource(R.string.pixiv_unfollow_title)) },
+            text = { Text(stringResource(R.string.pixiv_unfollow_message, detail?.author.orEmpty())) },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmUnfollow = false
+                    performFollow(false)
+                }) {
+                    Text(stringResource(R.string.pixiv_unfollow_action))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmUnfollow = false }) {
+                    Text(stringResource(R.string.btn_cancel))
+                }
+            },
+        )
     }
 }
 
@@ -432,6 +628,11 @@ internal fun NovelDetailContent(
     onFavoriteClick: () -> Unit,
     onBookmarkClick: () -> Unit,
     onFollowClick: () -> Unit,
+    liked: Boolean = false,
+    bookmarked: Boolean = false,
+    following: Boolean = false,
+    writeBusy: Boolean = false,
+    followBusy: Boolean = false,
     statusRes: Int,
     statusArg: String?,
     statusKind: StatusKind,
@@ -576,16 +777,20 @@ internal fun NovelDetailContent(
             NovelNotice(stringResource(R.string.novel_login_required))
         }
 
-        // ---------------- 收藏 / 书签 / 待读（Task 2.17 复用该操作行加双态按钮） ----------------
+        // ---------------- 收藏（点赞，单向）/ 书签 / 待读（Task 3.11.2 接入真实写操作） ----------------
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(
                 onClick = onFavoriteClick,
+                enabled = !liked && !writeBusy,
                 modifier = Modifier.weight(1f),
                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
             ) {
                 Icon(
-                    painter = painterResource(R.drawable.ic_star_border),
+                    painter = painterResource(
+                        if (liked) R.drawable.ic_favorite else R.drawable.ic_favorite_border
+                    ),
                     contentDescription = null,
+                    tint = if (liked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
                     modifier = Modifier.size(16.dp),
                 )
                 Spacer(Modifier.width(4.dp))
@@ -593,12 +798,14 @@ internal fun NovelDetailContent(
             }
             OutlinedButton(
                 onClick = onBookmarkClick,
+                enabled = !writeBusy,
                 modifier = Modifier.weight(1f),
                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
             ) {
                 Icon(
                     painter = painterResource(R.drawable.ic_bookmark),
                     contentDescription = null,
+                    tint = if (bookmarked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
                     modifier = Modifier.size(16.dp),
                 )
                 Spacer(Modifier.width(4.dp))
@@ -675,6 +882,8 @@ internal fun NovelDetailContent(
             onFollowClick = onFollowClick,
             workStates = workStates,
             hideDownloaded = hideDownloaded,
+            following = following,
+            followBusy = followBusy,
         )
 
         HorizontalDivider(color = dividerColor)
@@ -895,6 +1104,8 @@ private fun NovelAuthorSection(
     onFollowClick: () -> Unit,
     workStates: LocalWorkStatesData = LocalWorkStatesData(),
     hideDownloaded: Boolean = false,
+    following: Boolean = false,
+    followBusy: Boolean = false,
 ) {
     val artistClickable = detail.authorId.isNotBlank()
     val works = workStates.filterVisible(
@@ -928,15 +1139,18 @@ private fun NovelAuthorSection(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            // 加关注：与画师页（2.13）一致（主人补充裁决⑥）；点击提示登录，真实写操作归 Task 3.11.2
+            // 加关注：与画师页（2.13）一致（Task 3.11.2 接入真实关注/取关）
             OutlinedButton(
                 onClick = onFollowClick,
+                enabled = !followBusy && detail.authorId.isNotBlank(),
                 shape = RoundedCornerShape(50),
                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
                 modifier = Modifier.height(32.dp),
             ) {
                 Text(
-                    text = stringResource(R.string.artist_follow),
+                    text = stringResource(
+                        if (following) R.string.pixiv_follow_state_followed else R.string.artist_follow
+                    ),
                     style = MaterialTheme.typography.labelMedium,
                     maxLines = 1,
                 )

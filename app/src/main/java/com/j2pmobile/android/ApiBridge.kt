@@ -263,6 +263,8 @@ data class AlbumDetail(
     val wordCount: Int = 0,
     val isLoginOnly: Boolean = false,
     val seriesNav: Map<String, Any> = emptyMap(),
+    /** 登录态书签记录 ID（Task 3.11 删除书签需要；来自详情 bookmarkData.id，待真机校准）。 */
+    val bookmarkId: String = "",
     val capabilities: Map<String, Boolean> = emptyMap(),
     val urls: Map<String, Any> = emptyMap(),
 )
@@ -888,6 +890,28 @@ data class PixivRecommendData(
     val nextIds: List<String> = emptyList(),
     val details: Map<String, Any> = emptyMap(),
     val source: String = "pixiv",
+)
+
+/** Pixiv 书签写操作结果（Task 3.11；`bookmarkId` 为删除书签时所需的服务端书签 ID，待真机校准）。 */
+data class PixivBookmarkWriteResult(
+    val kind: String = "",
+    val id: String = "",
+    val bookmarked: Boolean = false,
+    val bookmarkId: String = "",
+)
+
+/** Pixiv 点赞写操作结果（Task 3.11；官方前端单向：已点赞后不可取消）。 */
+data class PixivLikeResult(
+    val kind: String = "",
+    val id: String = "",
+    val liked: Boolean = true,
+    val likeCount: Int = 0,
+)
+
+/** Pixiv 关注写操作结果（Task 3.11）。 */
+data class PixivFollowResult(
+    val userId: String = "",
+    val followed: Boolean = false,
 )
 
 data class NovelTextBlock(
@@ -2628,6 +2652,113 @@ object ApiBridge {
         ApiResult.Ok(result.toPixivExportBackupData())
     }
 
+    // ------------------------------------------------- Pixiv 写操作（Task 3.11；需登录，待真机抓包校准）
+
+    /** 添加 Pixiv 书签（[kind]：`illust`/`manga`/`novel`；默认公开、无标签；成功后同步本地已书签缓存）。 */
+    suspend fun pixivBookmarkAdd(
+        kind: String,
+        workId: String,
+        restrict: Int = 0,
+        comment: String = "",
+        tags: List<String> = emptyList(),
+    ): ApiResult<PixivBookmarkWriteResult> = withContext(Dispatchers.IO) {
+        val tagJson = JSONArray(tags).toString()
+        val result = PythonBridge.call(
+            "pixiv_bookmark_add", kind, workId, restrict, comment, tagJson,
+        )
+        if (!result.optBoolean("ok")) return@withContext result.toErr("pixiv")
+        ApiResult.Ok(result.toPixivBookmarkWriteResult())
+    }
+
+    /** 删除 Pixiv 书签（需详情里的书签 ID [bookmarkId]；成功后同步本地已书签缓存）。 */
+    suspend fun pixivBookmarkDelete(
+        kind: String,
+        workId: String,
+        bookmarkId: String,
+    ): ApiResult<PixivBookmarkWriteResult> = withContext(Dispatchers.IO) {
+        val result = PythonBridge.call("pixiv_bookmark_delete", kind, workId, bookmarkId)
+        if (!result.optBoolean("ok")) return@withContext result.toErr("pixiv")
+        ApiResult.Ok(result.toPixivBookmarkWriteResult())
+    }
+
+    /** Pixiv 点赞（[kind]：`illust`/`manga`/`novel`；官方前端单向，已点赞后不调用）。 */
+    suspend fun pixivLike(kind: String, workId: String): ApiResult<PixivLikeResult> =
+        withContext(Dispatchers.IO) {
+            val result = PythonBridge.call("pixiv_like", kind, workId)
+            if (!result.optBoolean("ok")) return@withContext result.toErr("pixiv")
+            ApiResult.Ok(
+                PixivLikeResult(
+                    kind = result.optString("kind"),
+                    id = result.optString("id"),
+                    liked = result.optBoolean("liked", true),
+                    likeCount = result.optInt("like_count"),
+                )
+            )
+        }
+
+    /** 关注 Pixiv 用户（`POST /bookmark_add.php`，mode=add&type=user）。 */
+    suspend fun pixivFollow(userId: String, restrict: Int = 0): ApiResult<PixivFollowResult> =
+        withContext(Dispatchers.IO) {
+            val result = PythonBridge.call("pixiv_follow", userId, restrict)
+            if (!result.optBoolean("ok")) return@withContext result.toErr("pixiv")
+            ApiResult.Ok(
+                PixivFollowResult(
+                    userId = result.optString("user_id"),
+                    followed = result.optBoolean("followed", true),
+                )
+            )
+        }
+
+    /** 取消关注 Pixiv 用户（`POST /rpc_group_setting.php`，mode=del&type=bookuser）。 */
+    suspend fun pixivUnfollow(userId: String): ApiResult<PixivFollowResult> =
+        withContext(Dispatchers.IO) {
+            val result = PythonBridge.call("pixiv_unfollow", userId)
+            if (!result.optBoolean("ok")) return@withContext result.toErr("pixiv")
+            ApiResult.Ok(
+                PixivFollowResult(
+                    userId = result.optString("user_id"),
+                    followed = result.optBoolean("followed", false),
+                )
+            )
+        }
+
+    /** Collection 收藏（Task 3.11；口径待真机校准）。 */
+    suspend fun pixivCollectionAdd(
+        collectionId: String,
+        restrict: Int = 0,
+    ): ApiResult<PixivBookmarkWriteResult> = withContext(Dispatchers.IO) {
+        val result = PythonBridge.call("pixiv_collection_add", collectionId, restrict)
+        if (!result.optBoolean("ok")) return@withContext result.toErr("pixiv")
+        ApiResult.Ok(result.toPixivBookmarkWriteResult())
+    }
+
+    /** Collection 取消收藏（Task 3.11；口径待真机校准）。 */
+    suspend fun pixivCollectionRemove(ids: List<String>): ApiResult<Boolean> =
+        withContext(Dispatchers.IO) {
+            val result = PythonBridge.call("pixiv_collection_remove", ids.joinToString(","))
+            if (!result.optBoolean("ok")) return@withContext result.toErr("pixiv")
+            ApiResult.Ok((result.optJSONArray("removed")?.length() ?: 0) > 0)
+        }
+
+    /** 重命名书签标签（Task 3.11；`POST /ajax/illusts|novels/bookmarks/rename_tag`，待真机校准）。 */
+    suspend fun pixivBookmarkRenameTag(
+        kind: String,
+        oldTag: String,
+        newTag: String,
+    ): ApiResult<Boolean> = withContext(Dispatchers.IO) {
+        val result = PythonBridge.call("pixiv_bookmark_rename_tag", kind, oldTag, newTag)
+        if (!result.optBoolean("ok")) return@withContext result.toErr("pixiv")
+        ApiResult.Ok(result.optBoolean("renamed"))
+    }
+
+    /** 删除书签标签（Task 3.11；先收集该标签下书签 ID 再 `remove_tags`，待真机校准）。 */
+    suspend fun pixivBookmarkDeleteTag(kind: String, tag: String): ApiResult<Int> =
+        withContext(Dispatchers.IO) {
+            val result = PythonBridge.call("pixiv_bookmark_delete_tag", kind, tag)
+            if (!result.optBoolean("ok")) return@withContext result.toErr("pixiv")
+            ApiResult.Ok(result.optInt("removed"))
+        }
+
     /** 画师最新投稿。 */
     suspend fun pixivArtistLatest(uid: String): ApiResult<PixivArtistLatestData> =
         withContext(Dispatchers.IO) {
@@ -3058,6 +3189,7 @@ internal fun JSONObject.toAlbumDetailData(defaultSource: String): AlbumDetail {
         wordCount = optInt("word_count"),
         isLoginOnly = optBoolean("is_login_only", false),
         seriesNav = optJSONObject("series_nav")?.toAnyMap() ?: emptyMap(),
+        bookmarkId = optString("bookmark_id"),
         capabilities = optJSONObject("capabilities")?.toBooleanMap() ?: emptyMap(),
         urls = optJSONObject("urls")?.toAnyMap() ?: emptyMap(),
     )
@@ -3672,6 +3804,14 @@ private fun JSONObject.toUserProfile(): UserProfile {
         extra = extra?.toAnyMap() ?: emptyMap(),
     )
 }
+
+internal fun JSONObject.toPixivBookmarkWriteResult(): PixivBookmarkWriteResult =
+    PixivBookmarkWriteResult(
+        kind = optString("kind"),
+        id = optString("id"),
+        bookmarked = optBoolean("bookmarked"),
+        bookmarkId = optString("bookmark_id"),
+    )
 
 internal fun JSONObject.toNovelDetailData(defaultSource: String): NovelDetailData {
     val blocks = ArrayList<NovelTextBlock>()

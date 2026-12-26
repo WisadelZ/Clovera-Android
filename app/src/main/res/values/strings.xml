@@ -965,4 +965,30 @@
     <string name="series_works_count">%1$d works</string>
     <string name="series_words">%1$d words</string>
     <string name="series_load_more">Load more</string>
+
+    <!-- Pixiv write actions (Task 3.11) -->
+    <string name="pixiv_detail_favorite">Favorite</string>
+    <string name="pixiv_detail_bookmark">Bookmark</string>
+    <string name="pixiv_unfollow_title">Unfollow</string>
+    <string name="pixiv_unfollow_message">Unfollow @%1$s?</string>
+    <string name="pixiv_unfollow_action">Unfollow</string>
+    <string name="pixiv_follow_failed">Follow action failed: %1$s</string>
+    <string name="pixiv_like_failed">Like action failed: %1$s</string>
+    <string name="pixiv_bookmark_failed">Bookmark action failed: %1$s</string>
+    <string name="pixiv_bookmark_id_missing">Bookmark ID is missing; refresh the details and try again</string>
+    <string name="pixiv_bookmark_tag_manage">Manage ›</string>
+    <string name="pixiv_bookmark_tag_manage_title">Manage tags</string>
+    <string name="pixiv_bookmark_tag_rename">Rename</string>
+    <string name="pixiv_bookmark_tag_delete">Delete</string>
+    <string name="pixiv_bookmark_tag_rename_title">Rename tag</string>
+    <string name="pixiv_bookmark_tag_rename_hint">Enter a new tag name</string>
+    <string name="pixiv_bookmark_tag_delete_title">Delete tag</string>
+    <string name="pixiv_bookmark_tag_delete_message">Remove "%1$s" from all bookmarks?</string>
+    <string name="pixiv_bookmark_tag_empty">No bookmark tags yet</string>
+    <string name="pixiv_bookmark_tag_failed">Action failed: %1$s</string>
+    <string name="pixiv_bookmark_tag_renamed">Tag renamed</string>
+    <string name="pixiv_bookmark_tag_deleted">Tag deleted</string>
+    <string name="pixiv_batch_bookmark">Bookmark</string>
+    <string name="pixiv_batch_bookmark_done">Added %1$d bookmarks, skipped %2$d</string>
+    <string name="pixiv_batch_bookmark_failed">Bulk bookmark failed: %1$s</string>
 </resources>

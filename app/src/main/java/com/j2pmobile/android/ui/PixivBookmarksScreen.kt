@@ -190,6 +190,8 @@ fun PixivBookmarksScreen(
     workStates: LocalWorkStatesData = LocalWorkStatesData(),
     onBookmarksLoaded: () -> Unit = {},
     onPixivError: PixivErrorReporter? = null,
+    /** Task 3.11.2：标签行「管理 ›」入口 → 独立标签管理页。 */
+    onOpenTagManage: () -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
 
@@ -450,6 +452,7 @@ fun PixivBookmarksScreen(
         onOpenAlbum = onOpenAlbum,
         onOpenNovel = onOpenNovel,
         onLogin = onOpenLogin,
+        onOpenTagManage = onOpenTagManage,
         modifier = modifier,
     )
 
@@ -606,6 +609,7 @@ fun PixivBookmarksContent(
     onOpenAlbum: (id: String, r18: Boolean, title: String) -> Unit = { _, _, _ -> },
     onOpenNovel: (id: String) -> Unit = {},
     onLogin: () -> Unit = {},
+    onOpenTagManage: () -> Unit = {},
 ) {
     if (ui.loggedOut) {
         PixivLoggedOutGuide(
@@ -635,6 +639,7 @@ fun PixivBookmarksContent(
                     workTag = ui.workTag,
                     onSelectTag = onSelectTag,
                     onOpenWorkTag = onOpenWorkTagDialog,
+                    onOpenManage = onOpenTagManage,
                 )
                 BookmarkFilterLine(label = stringResource(R.string.pixiv_bookmark_sort_label)) {
                     BookmarkChip(
@@ -866,6 +871,7 @@ private fun BookmarkTagChipsRow(
     workTag: String,
     onSelectTag: (String) -> Unit,
     onOpenWorkTag: () -> Unit,
+    onOpenManage: () -> Unit = {},
 ) {
     Row(
         modifier = Modifier
@@ -887,6 +893,12 @@ private fun BookmarkTagChipsRow(
             )
         }
         BookmarkWorkTagChip(workTag = workTag, onClick = onOpenWorkTag)
+        // Task 3.11.2：恢复标签行末尾「管理 ›」入口（进入独立标签管理页）
+        BookmarkChip(
+            text = stringResource(R.string.pixiv_bookmark_tag_manage),
+            selected = false,
+            onClick = onOpenManage,
+        )
     }
 }
 

@@ -16,6 +16,7 @@
  */
 package com.j2pmobile.android.ui
 
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -23,6 +24,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -89,13 +91,15 @@ class PixivBatchController {
 /** 页面读取批量选择控制器的入口（预览测试不提供时为 null，不启用多选）。 */
 val LocalPixivBatch = staticCompositionLocalOf<PixivBatchController?> { null }
 
-/** 多选模式下固定在底部的操作条：已选 N 项 · 加入下载队列 · 取消。 */
+/** 多选模式下固定在底部的操作条：已选 N 项 · 取消 · 书签（Task 3.11.3）· 加入下载队列。 */
 @Composable
 fun PixivBatchBar(
     selectedCount: Int,
     onEnqueue: () -> Unit,
     onCancel: () -> Unit,
     modifier: Modifier = Modifier,
+    onBookmark: (() -> Unit)? = null,
+    bookmarking: Boolean = false,
 ) {
     Surface(
         modifier = modifier.fillMaxWidth(),
@@ -113,6 +117,16 @@ fun PixivBatchBar(
             Spacer(Modifier.weight(1f))
             TextButton(onClick = onCancel) {
                 Text(stringResource(R.string.btn_cancel))
+            }
+            if (onBookmark != null) {
+                Spacer(Modifier.width(4.dp))
+                OutlinedButton(
+                    onClick = onBookmark,
+                    enabled = selectedCount > 0 && !bookmarking,
+                    contentPadding = PaddingValues(horizontal = 10.dp),
+                ) {
+                    Text(stringResource(R.string.pixiv_batch_bookmark), maxLines = 1)
+                }
             }
             Spacer(Modifier.width(6.dp))
             Button(onClick = onEnqueue, enabled = selectedCount > 0) {

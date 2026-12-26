@@ -174,6 +174,8 @@ fun AlbumScreen(
     onSfwBlockedCancel: () -> Unit = {},
     /** 统一错误回退弹窗上报（Task 3.4）：Pixiv 详情页透传给 PixivAlbumScreen。 */
     onPixivError: PixivErrorReporter? = null,
+    /** 书签/点赞/关注写操作成功后刷新本地状态角标（Task 3.11）。 */
+    onLocalStatesChanged: () -> Unit = {},
 ) {
     if (source == "pixiv") {
         PixivAlbumScreen(
@@ -191,6 +193,7 @@ fun AlbumScreen(
             hideDownloaded = hideDownloaded,
             onSfwBlockedCancel = onSfwBlockedCancel,
             onPixivError = onPixivError,
+            onLocalStatesChanged = onLocalStatesChanged,
         )
     } else {
         JmAlbumScreen(

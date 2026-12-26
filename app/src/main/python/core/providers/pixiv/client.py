@@ -609,17 +609,20 @@ class PixivClient(object):
             finally:
                 self._session = None
 
-    def _headers(self, auth=False):
+    def _headers(self, auth=False, csrf=None):
         """每次请求附带的头：``auth=True`` 且已挂 Cookie 时带 ``Cookie``；
-        已设置 CSRF/用户 ID 时附带对应扩展头（登录写操作）。"""
+        ``csrf``（默认跟随 ``auth``）时附带登录写操作所需的 CSRF / 用户头。"""
         headers = {}
         if auth and self.cookie_header:
             headers["Cookie"] = self.cookie_header
-        if self.csrf_token:
-            headers["x-csrf-token"] = self.csrf_token
-            headers["x-pixiv-next"] = "1"
-        if self.user_id:
-            headers["x-user-id"] = self.user_id
+        if csrf is None:
+            csrf = auth
+        if csrf and self.cookie_header:
+            if self.csrf_token:
+                headers["x-csrf-token"] = self.csrf_token
+                headers["x-pixiv-next"] = "1"
+            if self.user_id:
+                headers["x-user-id"] = self.user_id
         return headers
 
     def _url(self, path):
@@ -629,11 +632,13 @@ class PixivClient(object):
         return BASE_URL + (text if text.startswith("/") else "/" + text)
 
     def _request_json(self, method, path, params=None, data=None, json_body=None,
-                      auth=False, error_kind=None):
+                      auth=False, error_kind=None, allow_list=False):
         method_up = str(method or "GET").upper()
         url = self._url(path)
-        # 登录 Cookie 仅随 .pixiv.net 请求发出（Task 3.2）；图片域走独立 fetch_image_bytes
-        kwargs = {"params": params, "headers": self._headers(auth=bool(auth) and _is_pixiv_host(url))}
+        # 登录 Cookie / CSRF 头仅随 .pixiv.net 请求发出（Task 3.2/3.11）；图片域走独立 fetch_image_bytes
+        pixiv_host = _is_pixiv_host(url)
+        headers = self._headers(auth=bool(auth) and pixiv_host, csrf=bool(auth) and pixiv_host)
+        kwargs = {"params": params, "headers": headers}
         if json_body is not None:
             kwargs["json"] = json_body
         if data is not None:
@@ -645,6 +650,11 @@ class PixivClient(object):
             payload = resp.json()
         except Exception:
             raise ProviderError(KIND_NETWORK, "Pixiv 返回内容无法解析（不是有效 JSON）", status=resp.status_code)
+        if isinstance(payload, list):
+            # /bookmark_add.php（关注）与 /rpc_group_setting.php（取关）返回 JSON 数组
+            if allow_list:
+                return payload
+            raise ProviderError(KIND_NETWORK, "Pixiv 返回结构异常", status=resp.status_code)
         if not isinstance(payload, dict):
             raise ProviderError(KIND_NETWORK, "Pixiv 返回结构异常", status=resp.status_code)
         if payload.get("error") is True:
@@ -665,20 +675,36 @@ class PixivClient(object):
         """GET 统一出口（自动限流/重试/错误分类/JSON 外壳校验）。"""
         return self._request_json("GET", path, params=params, auth=auth, error_kind=error_kind)
 
-    def post(self, path, data=None, json_body=None, params=None, auth=True, error_kind=None):
-        """POST 统一出口（预留 CSRF 头；登录写操作接入后使用）。"""
+    def post(self, path, data=None, json_body=None, params=None, auth=True, error_kind=None,
+             allow_list=False):
+        """POST 统一出口（CSRF 头由 ``_headers`` 附带；登录写操作使用）。"""
         return self._request_json("POST", path, params=params, data=data, json_body=json_body,
-                                  auth=auth, error_kind=error_kind)
+                                  auth=auth, error_kind=error_kind, allow_list=allow_list)
 
-    def user_self(self, lang="zh"):
-        """当前登录用户摘要：``/ajax/user/self``（需登录 Cookie；未登录 401 → auth_required）。
+    def _self_fields(self, lang="zh"):
+        """``/ajax/user/self`` 解析：兼容顶层 fields、``body`` 包裹与 ``userData`` / 扁平结构。
 
-        响应结构以真机抓包为准，这里同时兼容 ``body.userData`` 与 ``body`` 直接放字段两种形态。
+        匿名时返回 ``userData=null`` 且顶层带 ``token``；登录后 ``userData`` 为当前用户信息。
         """
         payload = self.get("/ajax/user/self", params={"lang": lang}, auth=True,
                            error_kind=KIND_AUTH)
         body = payload.get("body") if isinstance(payload.get("body"), dict) else {}
-        data = body.get("userData") if isinstance(body.get("userData"), dict) else body
+        data = payload.get("userData") if isinstance(payload.get("userData"), dict) else None
+        if data is None and isinstance(body.get("userData"), dict):
+            data = body.get("userData")
+        if data is None:
+            data = body if body else payload
+        token = str(payload.get("token") or payload.get("csrf_token")
+                    or body.get("token") or body.get("csrf_token") or "").strip()
+        return body, data, token
+
+    def user_self(self, lang="zh"):
+        """当前登录用户摘要：``/ajax/user/self``（需登录 Cookie；未登录 userData=null）。
+
+        响应结构以真机抓包为准，这里同时兼容顶层与 ``body.userData`` 包裹两种形态；
+        CSRF token 不对外返回（由 :meth:`write_credentials` 内部使用）。
+        """
+        body, data, _token = self._self_fields(lang)
         image = str(data.get("image") or data.get("profileImageUrl")
                     or body.get("image") or "").replace("\\/", "/")
         return {
@@ -687,6 +713,25 @@ class PixivClient(object):
             "image": image,
             "premium": bool(data.get("premium") or data.get("isPremium")),
         }
+
+    def write_credentials(self, lang="zh"):
+        """读取登录写操作凭据（CSRF token 与用户 ID），仅保存在内存，不写日志/不外泄。"""
+        body, data, token = self._self_fields(lang)
+        uid = str(data.get("userId") or data.get("id") or body.get("userId") or "").strip()
+        if token and not self.csrf_token:
+            self.csrf_token = token
+        if uid and not self.user_id:
+            self.user_id = uid
+        return {"csrf_token": self.csrf_token, "user_id": self.user_id}
+
+    def _ensure_write_auth(self):
+        """写操作前置：已挂 Cookie 且具备 CSRF token / 用户 ID（缺失时经 ``user/self`` 自动获取）。"""
+        if not self.cookie_header:
+            raise ProviderError(KIND_AUTH, "需要登录 Pixiv")
+        if not self.csrf_token or not self.user_id:
+            self.write_credentials()
+        if not self.csrf_token or not self.user_id:
+            raise ProviderError(KIND_AUTH, "无法获取 Pixiv 写操作凭据，请重新登录后再试")
 
     # ------------------------------------------------------------------
     # 2.1 作品详情 / 原图列表 / 动图
@@ -1385,6 +1430,7 @@ class PixivClient(object):
                 "view_count": _int(body.get("viewCount")),
                 "comment_count": _int(body.get("commentCount")),
                 "bookmarked": bool(bookmark_data.get("isBookmarked")) if isinstance(bookmark_data, dict) else bool(bookmark_data),
+                "bookmark_id": str(bookmark_data.get("id") or "") if isinstance(bookmark_data, dict) else "",
                 "liked": bool(like_data),
                 "series_nav": body.get("seriesNavData"),
                 "user_novels": body.get("userNovels") if isinstance(body.get("userNovels"), dict) else {},
@@ -1822,3 +1868,226 @@ class PixivClient(object):
                           capped=False,
                           extra={"p": page, "tag": str(tag or ""), "mode": str(mode or ""),
                                  "category": category})
+
+    # ------------------------------------------------------------------
+    # 3.11 写操作（收藏/书签/点赞/关注/Collection；官方前端 JS 口径，响应结构待真机抓包校准）
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _body_dict(payload):
+        body = payload.get("body") if isinstance(payload, dict) else None
+        if isinstance(body, dict):
+            return body
+        return payload if isinstance(payload, dict) else {}
+
+    @staticmethod
+    def _bool_flag(raw, *keys):
+        if not isinstance(raw, dict):
+            return None
+        for key in keys:
+            if key in raw:
+                return bool(raw.get(key))
+        return None
+
+    def illust_bookmark_add(self, illust_id, restrict=0, comment="", tags=None):
+        """插画/漫画添加书签：``POST /ajax/illusts/bookmarks/add``（JSON 对象）。
+
+        ``restrict``：0 公开 / 1 私密；官方前端表达式 ``+!!r``。返回 ``{last_bookmark_id}``
+        （响应结构待真机校准，字段缺失时容错返回空串）。
+        """
+        wid = _require_id(illust_id, "作品 ID")
+        self._ensure_write_auth()
+        payload = self.post("/ajax/illusts/bookmarks/add", json_body={
+            "illust_id": wid,
+            "restrict": 1 if restrict else 0,
+            "comment": str(comment or ""),
+            "tags": [str(tag) for tag in (tags or []) if str(tag or "").strip()],
+        }, auth=True)
+        body = self._body_dict(payload)
+        bookmark_id = str(body.get("last_bookmark_id") or body.get("bookmark_id")
+                          or body.get("id") or payload.get("last_bookmark_id") or "")
+        return {"bookmarked": True, "bookmark_id": bookmark_id}
+
+    def illust_bookmark_delete(self, bookmark_id):
+        """插画/漫画删除书签：``POST /ajax/illusts/bookmarks/delete``（form ``bookmark_id=``）。"""
+        bid = str(bookmark_id or "").strip()
+        if not bid:
+            raise ValueError("书签 ID 为空")
+        self._ensure_write_auth()
+        self.post("/ajax/illusts/bookmarks/delete", data={"bookmark_id": bid}, auth=True)
+        return {"bookmarked": False, "bookmark_id": bid}
+
+    def illust_like(self, illust_id):
+        """插画/漫画点赞：``POST /ajax/illusts/like``（JSON ``{illust_id}``；官方前端单向不可取消）。"""
+        wid = _require_id(illust_id, "作品 ID")
+        self._ensure_write_auth()
+        payload = self.post("/ajax/illusts/like", json_body={"illust_id": wid}, auth=True)
+        body = self._body_dict(payload)
+        flag = self._bool_flag(body, "is_liked", "liked", "isLiked")
+        raw_count = body.get("like_count") if body.get("like_count") is not None else body.get("likeCount")
+        return {"liked": True if flag is None else flag, "like_count": _int(raw_count)}
+
+    def novel_bookmark_add(self, novel_id, restrict=0, comment="", tags=None):
+        """小说添加书签：``POST /ajax/novels/bookmarks/add``（JSON 对象）。"""
+        wid = _require_id(novel_id, "小说 ID")
+        self._ensure_write_auth()
+        payload = self.post("/ajax/novels/bookmarks/add", json_body={
+            "novel_id": wid,
+            "restrict": 1 if restrict else 0,
+            "comment": str(comment or ""),
+            "tags": [str(tag) for tag in (tags or []) if str(tag or "").strip()],
+        }, auth=True)
+        body = self._body_dict(payload)
+        bookmark_id = str(body.get("last_bookmark_id") or body.get("bookmark_id")
+                          or body.get("book_id") or body.get("id") or "")
+        return {"bookmarked": True, "bookmark_id": bookmark_id}
+
+    def novel_bookmark_delete(self, bookmark_id):
+        """小说删除书签：``POST /ajax/novels/bookmarks/delete``（form ``del=1&book_id=``）。"""
+        bid = str(bookmark_id or "").strip()
+        if not bid:
+            raise ValueError("书签 ID 为空")
+        self._ensure_write_auth()
+        self.post("/ajax/novels/bookmarks/delete", data={"del": "1", "book_id": bid}, auth=True)
+        return {"bookmarked": False, "bookmark_id": bid}
+
+    def novel_like(self, novel_id):
+        """小说点赞：``POST /ajax/novels/like``（JSON ``{novel_id}``；官方前端单向不可取消）。"""
+        wid = _require_id(novel_id, "小说 ID")
+        self._ensure_write_auth()
+        payload = self.post("/ajax/novels/like", json_body={"novel_id": wid}, auth=True)
+        body = self._body_dict(payload)
+        flag = self._bool_flag(body, "is_liked", "liked", "isLiked")
+        raw_count = body.get("like_count") if body.get("like_count") is not None else body.get("likeCount")
+        return {"liked": True if flag is None else flag, "like_count": _int(raw_count)}
+
+    def collection_bookmark_add(self, collection_id, restrict=0):
+        """Collection 收藏：``POST /ajax/collections/bookmarks/add``（``{collectionId, restrict}``）。"""
+        cid = str(collection_id or "").strip()
+        if not cid:
+            raise ValueError("收藏夹 ID 为空")
+        self._ensure_write_auth()
+        payload = self.post("/ajax/collections/bookmarks/add", json_body={
+            "collectionId": cid, "restrict": 1 if restrict else 0,
+        }, auth=True)
+        body = self._body_dict(payload)
+        bookmark_id = str(body.get("last_bookmark_id") or body.get("bookmark_id")
+                          or body.get("id") or "")
+        return {"bookmarked": True, "bookmark_id": bookmark_id, "collection_id": cid}
+
+    def collection_bookmark_remove(self, bookmark_ids):
+        """Collection 取消收藏：``POST /ajax/collections/bookmarks/remove``（``{bookmarkIds:[id]}``）。"""
+        if isinstance(bookmark_ids, str):
+            ids = [bookmark_ids.strip()] if bookmark_ids.strip() else []
+        else:
+            ids = [str(x).strip() for x in (bookmark_ids or []) if str(x or "").strip()]
+        if not ids:
+            raise ValueError("收藏记录 ID 为空")
+        self._ensure_write_auth()
+        self.post("/ajax/collections/bookmarks/remove", json_body={"bookmarkIds": ids}, auth=True)
+        return {"removed": ids}
+
+    def bookmark_rename_tag(self, kind, old_tag, new_tag):
+        """重命名书签标签（Task 3.11，需登录）：``POST /ajax/illusts|novels/bookmarks/rename_tag``。"""
+        category = self._bookmark_category(kind)
+        old_name = str(old_tag or "").strip()
+        new_name = str(new_tag or "").strip()
+        if not old_name:
+            raise ValueError("原标签名为空")
+        if not new_name:
+            raise ValueError("新标签名为空")
+        self._ensure_write_auth()
+        self.post("/ajax/%s/bookmarks/rename_tag" % category, json_body={
+            "oldTagName": old_name, "newTagName": new_name,
+        }, auth=True)
+        return {"renamed": True, "old_tag": old_name, "new_tag": new_name}
+
+    def bookmark_remove_tags(self, kind, tags, bookmark_ids):
+        """从书签批量移除标签（Task 3.11，需登录）：``POST /ajax/illusts|novels/bookmarks/remove_tags``。"""
+        category = self._bookmark_category(kind)
+        tag_list = [str(t).strip() for t in (tags if isinstance(tags, (list, tuple)) else [tags])
+                    if str(t or "").strip()]
+        ids = [str(x).strip() for x in (bookmark_ids or []) if str(x or "").strip()]
+        if not tag_list:
+            raise ValueError("标签为空")
+        if not ids:
+            raise ValueError("书签 ID 为空")
+        self._ensure_write_auth()
+        self.post("/ajax/%s/bookmarks/remove_tags" % category, json_body={
+            "removeTags": tag_list, "bookmarkIds": ids,
+        }, auth=True)
+        return {"removed_tags": tag_list, "count": len(ids)}
+
+    def bookmark_tag_bookmark_ids(self, uid, kind, tag, max_pages=50, limit=50):
+        """按标签翻页收集书签记录 ID（Task 3.11 删除标签前用；字段口径待真机校准）。
+
+        只从每行的 ``bookmarkData.id`` / ``bookmarkId`` / ``bookmark_id`` 取书签记录 ID；
+        不做作品 id 兜底（避免把作品 id 误当书签记录 id 提交给 remove_tags）。
+        """
+        user_id = _require_id(uid, "用户 ID")
+        category = self._bookmark_category(kind)
+        label = str(tag or "").strip()
+        ids = []
+        seen = set()
+        offset = 0
+        page_size = max(1, int(limit))
+        for _ in range(max(1, int(max_pages))):
+            payload = self.get("/ajax/user/%s/%s/bookmarks" % (user_id, category), params={
+                "tag": label, "offset": offset, "limit": page_size,
+                "rest": "show", "work_tag": "", "order": "", "lang": "zh",
+            }, auth=True)
+            body = payload.get("body") if isinstance(payload.get("body"), dict) else {}
+            raw = body.get(category)
+            if raw is None:
+                raw = body.get("works") if body.get("works") is not None else body.get("data")
+            rows = [row for row in _iter_works(raw) if isinstance(row, dict)]
+            if not rows:
+                break
+            for row in rows:
+                bookmark_data = row.get("bookmarkData")
+                bid = ""
+                if isinstance(bookmark_data, dict):
+                    bid = str(bookmark_data.get("id") or "")
+                if not bid:
+                    bid = str(row.get("bookmarkId") or row.get("bookmark_id") or "")
+                if bid and bid not in seen:
+                    seen.add(bid)
+                    ids.append(bid)
+            total = _int(body.get("total"))
+            offset += len(rows)
+            if len(rows) < page_size or (total > 0 and offset >= total):
+                break
+        return ids
+
+    def follow_user(self, user_id, restrict=0):
+        """关注用户：``POST /bookmark_add.php``（form；官方前端返回 JSON 数组，空数组=成功）。"""
+        uid = _require_id(user_id, "用户 ID")
+        self._ensure_write_auth()
+        payload = self.post("/bookmark_add.php", data={
+            "mode": "add", "type": "user", "user_id": uid, "tag": "",
+            "restrict": 1 if restrict else 0, "format": "json",
+        }, auth=True, allow_list=True)
+        if isinstance(payload, list):
+            ok = len(payload) == 0
+            detail = "" if ok else str(payload[0])[:200]
+        else:
+            ok = payload.get("error") is not True
+            detail = str(payload.get("message") or "")
+        if not ok:
+            raise ProviderError(KIND_NETWORK,
+                                "Pixiv：关注失败%s" % ("（%s）" % detail if detail else ""))
+        return {"followed": True, "user_id": uid}
+
+    def unfollow_user(self, user_id):
+        """取消关注用户：``POST /rpc_group_setting.php``（form ``mode=del&type=bookuser&id=``）。"""
+        uid = _require_id(user_id, "用户 ID")
+        self._ensure_write_auth()
+        payload = self.post("/rpc_group_setting.php", data={
+            "mode": "del", "type": "bookuser", "id": uid,
+        }, auth=True, allow_list=True)
+        body = self._body_dict(payload)
+        ok = str(body.get("user_id") or "") == uid
+        if not ok and isinstance(payload, dict):
+            ok = str(payload.get("user_id") or "") == uid
+        if not ok:
+            raise ProviderError(KIND_NETWORK, "Pixiv：取消关注失败")
+        return {"followed": False, "user_id": uid}

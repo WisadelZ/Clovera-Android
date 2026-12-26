@@ -176,6 +176,32 @@ def fetch_self_user(client, lang="zh"):
     }
 
 
+def fetch_write_credentials(client, lang="zh"):
+    """读取登录写操作凭据（``/ajax/user/self`` 的 CSRF token / 用户 ID）；失败返回空字段。
+
+    只落加密账号记录并交给 Provider 挂到客户端内存，不回传界面、不写日志。
+    """
+    try:
+        if hasattr(client, "write_credentials"):
+            creds = client.write_credentials(lang=lang)
+        else:
+            payload = client.get("/ajax/user/self", params={"lang": lang}, auth=True)
+            body = payload.get("body") if isinstance(payload.get("body"), dict) else payload
+            user_data = body.get("userData") if isinstance(body.get("userData"), dict) else {}
+            creds = {
+                "csrf_token": str(payload.get("token") or body.get("token") or ""),
+                "user_id": str(user_data.get("userId") or body.get("userId") or ""),
+            }
+    except Exception:
+        return {"csrf_token": "", "user_id": ""}
+    if not isinstance(creds, dict):
+        return {"csrf_token": "", "user_id": ""}
+    return {
+        "csrf_token": str(creds.get("csrf_token") or ""),
+        "user_id": str(creds.get("user_id") or ""),
+    }
+
+
 def _make_client(conf, header, client_factory=None):
     maker = client_factory or PixivClient
     return maker(conf, header)
@@ -211,14 +237,16 @@ def login_commit(cookie_header, conf=None, client_factory=None, illust_id=PROBE_
         if not probe_login(client, illust_id=illust_id):
             raise ProviderError(KIND_AUTH, "Cookie 无效或已过期，请重新登录后再试")
         user = fetch_self_user(client)
+        creds = fetch_write_credentials(client)
     finally:
         _close_quietly(client)
     now = int(time.time())
     record = {
-        "user_id": user.get("user_id") or "",
+        "user_id": user.get("user_id") or creds.get("user_id") or "",
         "nickname": user.get("nickname") or "",
         "cookies": cookies,
         "cookie_header": header,
+        "csrf_token": creds.get("csrf_token") or "",
         "saved_at": now,
         "last_ok_at": now,
     }
@@ -266,15 +294,18 @@ def login_state(conf=None, verify=True, client_factory=None, illust_id=PROBE_ILL
             state["expired"] = True
             return state
         user = fetch_self_user(client)
+        creds = fetch_write_credentials(client)
     finally:
         _close_quietly(client)
     now = int(time.time())
     updated = dict(record or {})
     updated["cookie_header"] = header
-    if user.get("user_id"):
-        updated["user_id"] = user["user_id"]
+    if user.get("user_id") or creds.get("user_id"):
+        updated["user_id"] = user.get("user_id") or creds.get("user_id")
     if user.get("nickname"):
         updated["nickname"] = user["nickname"]
+    if creds.get("csrf_token"):
+        updated["csrf_token"] = creds["csrf_token"]
     updated["last_ok_at"] = now
     try:
         saved = account_mod.save_provider_record(PROVIDER, updated) or updated

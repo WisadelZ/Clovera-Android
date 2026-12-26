@@ -180,6 +180,10 @@ fun AppShell(onRecreate: () -> Unit) {
     // 系列页（Task 5.3）：当前系列类型（illust/novel）与 ID
     var seriesKind by remember { mutableStateOf("illust") }
     var seriesId by remember { mutableStateOf("") }
+    // Task 3.11.2：书签标签管理页的当前分段类型（插画/小说）
+    var bookmarkTagKind by remember { mutableStateOf(MediaKind.ILLUST) }
+    // Task 3.11.3：批量书签进行中（防重复点击）
+    var batchBookmarkBusy by remember { mutableStateOf(false) }
     var exploreSource by remember { mutableStateOf("jm") }
     var providers by remember { mutableStateOf<List<ProviderState>>(emptyList()) }
     val current = stack.last()
@@ -660,6 +664,71 @@ fun AppShell(onRecreate: () -> Unit) {
         }
     }
 
+    /** 批量书签（Task 3.11.3 裁决）：对选中插画/漫画添加公开无标签书签；已书签跳过；未登录走统一登录弹窗后重试。 */
+    fun requestBatchBookmark() {
+        val items = batch.items()
+        if (items.isEmpty() || batchBookmarkBusy) return
+        val bookmarkedKeys = workStates.data.bookmarked
+        val sfwOn = sfw.enabled
+        val targets = items.filterNot { sfwOn && it.source == "pixiv" && it.r18 }
+        val skippedSfw = items.size - targets.size
+        val toAdd = targets.filterNot { "pixiv|${it.id}" in bookmarkedKeys }
+        val skipped = skippedSfw + (targets.size - toAdd.size)
+        fun showDone(added: Int, skippedCount: Int) {
+            Toast.makeText(
+                context,
+                context.getString(R.string.pixiv_batch_bookmark_done, added, skippedCount),
+                Toast.LENGTH_SHORT,
+            ).show()
+        }
+        if (toAdd.isEmpty()) {
+            showDone(0, skipped)
+            batch.clear()
+            return
+        }
+        batchBookmarkBusy = true
+        scope.launch {
+            var added = 0
+            var lastError: ApiResult.Err? = null
+            for (item in toAdd) {
+                val kind = if (item.kind == MediaKind.MANGA) "manga" else "illust"
+                when (val result = ApiBridge.pixivBookmarkAdd(kind, item.id)) {
+                    is ApiResult.Ok -> added += 1
+                    is ApiResult.Err -> {
+                        lastError = result
+                        break
+                    }
+                }
+            }
+            batchBookmarkBusy = false
+            val err = lastError
+            if (err != null) {
+                scope.launch { workStates.refresh() }
+                if (isPixivDialogError(err)) {
+                    reportPixivError(err) {
+                        scope.launch {
+                            workStates.refresh()
+                            requestBatchBookmark()
+                        }
+                    }
+                } else {
+                    Toast.makeText(
+                        context,
+                        context.getString(
+                            R.string.pixiv_batch_bookmark_failed,
+                            err.message.ifBlank { err.code },
+                        ),
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
+            } else {
+                showDone(added, skipped + (toAdd.size - added))
+                batch.clear()
+                scope.launch { workStates.refresh() }
+            }
+        }
+    }
+
     BackHandler(enabled = stack.size > 1) { popPage() }
 
     CompositionLocalProvider(LocalSfw provides sfw, LocalPixivBatch provides batch) {
@@ -797,6 +866,7 @@ fun AppShell(onRecreate: () -> Unit) {
                     current != AppRoute.JmAccount &&
                     current != AppRoute.PixivUserHome &&
                     current != AppRoute.PixivBookmarks &&
+                    current != AppRoute.PixivBookmarkTags &&
                     current != AppRoute.PixivCollection &&
                     current != AppRoute.PixivFollowing &&
                     current != AppRoute.PixivFollowers &&
@@ -809,6 +879,8 @@ fun AppShell(onRecreate: () -> Unit) {
                                 selectedCount = batch.selected.size,
                                 onEnqueue = { requestBatchEnqueue() },
                                 onCancel = { batch.clear() },
+                                onBookmark = { requestBatchBookmark() },
+                                bookmarking = batchBookmarkBusy,
                             )
                         }
                         NavigationBar {
@@ -907,6 +979,7 @@ fun AppShell(onRecreate: () -> Unit) {
                         hideDownloaded = hideDownloaded,
                         onSfwBlockedCancel = { popPage() },
                         onPixivError = reportPixivError,
+                        onLocalStatesChanged = { scope.launch { workStates.refresh() } },
                     )
 
                     AppRoute.Artist -> ArtistScreen(
@@ -958,6 +1031,7 @@ fun AppShell(onRecreate: () -> Unit) {
                         hideDownloaded = hideDownloaded,
                         onSfwBlockedCancel = { popPage() },
                         onPixivError = reportPixivError,
+                        onLocalStatesChanged = { scope.launch { workStates.refresh() } },
                     )
 
                     AppRoute.NovelReader -> NovelReaderScreen(
@@ -1098,6 +1172,21 @@ fun AppShell(onRecreate: () -> Unit) {
                         workStates = workStates.data,
                         // 首屏加载后会写入服务端已书签缓存，这里再刷一次本地状态让「已收藏」角标生效
                         onBookmarksLoaded = { scope.launch { workStates.refresh() } },
+                        onPixivError = reportPixivError,
+                        onOpenTagManage = {
+                            bookmarkTagKind = pixivBookmarks.kind
+                            stack = stack + AppRoute.PixivBookmarkTags
+                        },
+                    )
+
+                    // Task 3.11.2：书签标签管理页（书签页「管理 ›」入口）
+                    AppRoute.PixivBookmarkTags -> PixivBookmarkTagManageScreen(
+                        kind = bookmarkTagKind,
+                        modifier = Modifier.fillMaxSize(),
+                        onChanged = {
+                            pixivBookmarks.reset()
+                            scope.launch { workStates.refresh() }
+                        },
                         onPixivError = reportPixivError,
                     )
 
@@ -1580,8 +1669,9 @@ private fun showsSourceButton(
     if (route == AppRoute.PixivSearch || route == AppRoute.PixivSearchResults) return false
     if (route == AppRoute.Artist || route == AppRoute.ArtistWorks) return false
     if (route == AppRoute.NovelDetail || route == AppRoute.NovelReader) return false
-    // Pixiv 个人首页 / 书签页 / 收藏页 / 关注粉丝页 / 新作页 / 登录与验证页不是 JM 上下文：隐藏加载源按钮
+    // Pixiv 个人首页 / 书签页 / 标签管理页 / 收藏页 / 关注粉丝页 / 新作页 / 登录与验证页不是 JM 上下文：隐藏加载源按钮
     if (route == AppRoute.PixivUserHome || route == AppRoute.PixivBookmarks ||
+        route == AppRoute.PixivBookmarkTags ||
         route == AppRoute.PixivCollection || route == AppRoute.PixivFollowing ||
         route == AppRoute.PixivFollowers || route == AppRoute.PixivNewWorks ||
         route == AppRoute.WebLogin || route == AppRoute.WebVerify

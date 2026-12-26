@@ -184,20 +184,27 @@ class PixivProvider(Provider):
         self._client = None
         self._key = None
         self._cookie_header = ""   # 登录态 Cookie 头串（Batch 3 由 auth 从账号记录/登录提交挂载）
+        self._csrf_token = ""      # 登录写操作 CSRF token（Task 3.11，仅内存）
+        self._user_id = ""         # 当前登录用户 ID（Task 3.11，写操作 x-user-id）
         self._auth_loaded = False
 
-    # ---- 登录态挂载（Task 3.2） ----
+    # ---- 登录态挂载（Task 3.2 / 3.11） ----
     def _ensure_auth(self):
-        """首次取客户端时从 ``account.dat`` 的 Pixiv 记录载入 Cookie（只读一次，失败按匿名）。"""
+        """首次取客户端时从 ``account.dat`` 的 Pixiv 记录载入 Cookie/写凭据（只读一次，失败按匿名）。"""
         with self._lock:
             if self._auth_loaded:
                 return
         header = ""
+        csrf_token = ""
+        user_id = ""
         try:
             from core import account as account_mod
             from . import auth as auth_mod
             record = account_mod.load_provider_record("pixiv")
-            header = auth_mod.cookie_header_from_record(record) if record else ""
+            if record:
+                header = auth_mod.cookie_header_from_record(record)
+                csrf_token = str(record.get("csrf_token") or "")
+                user_id = str(record.get("user_id") or "")
         except Exception:
             header = ""
         with self._lock:
@@ -206,6 +213,9 @@ class PixivProvider(Provider):
                 if header and header != self._cookie_header:
                     self._cookie_header = header
                     self._key = None
+                if header:
+                    self._csrf_token = csrf_token
+                    self._user_id = user_id
 
     def set_cookie(self, cookie_header):
         """设置/清除当前 Pixiv 登录 Cookie 头串（空串=退出登录）；下次取客户端时重建会话。"""
@@ -214,9 +224,11 @@ class PixivProvider(Provider):
             self._auth_loaded = True
             if header != self._cookie_header:
                 self._cookie_header = header
+                self._csrf_token = ""
+                self._user_id = ""
                 self._key = None
 
-    # ---- 客户端（按代理配置 / Cookie 变化重建） ----
+    # ---- 客户端（按代理配置 / Cookie / 写凭据变化重建） ----
     def client(self, conf=None):
         self._ensure_auth()
         conf = conf if conf is not None else config_mod.load_conf()
@@ -224,10 +236,15 @@ class PixivProvider(Provider):
             proxy = net.proxy_url(conf) or ""
         except ValueError:
             proxy = ""
-        key = (proxy, self._cookie_header)
+        key = (proxy, self._cookie_header, self._csrf_token, self._user_id)
         with self._lock:
             if self._client is None or self._key != key:
-                self._client = PixivClient(conf, cookie_header=self._cookie_header)
+                self._client = PixivClient(
+                    conf,
+                    cookie_header=self._cookie_header,
+                    csrf_token=self._csrf_token,
+                    user_id=self._user_id,
+                )
                 self._key = key
             return self._client
 
@@ -255,9 +272,9 @@ class PixivProvider(Provider):
             preview=True,
             artist_page=True,
             media_kinds=[KIND_ILLUST, KIND_MANGA, KIND_NOVEL],
-            favorite=False,
-            like=False,
-            comments=False,
+            favorite=True,
+            like=True,
+            comments=True,
             checkin=False,
             ugoira="play_on_tap",
             requires_auth_for=["r18", "bookmark", "follow", "artist_works_all"],
@@ -361,10 +378,10 @@ class PixivProvider(Provider):
             favorited=bookmarked,
             liked=bool(liked),
             capabilities={
-                "favorite": False,
-                "bookmark": False,
-                "like": False,
-                "comments": False,
+                "favorite": True,
+                "bookmark": True,
+                "like": True,
+                "comments": True,
                 "download": True,
                 "preview": True,
                 "official_url": True,
@@ -376,6 +393,7 @@ class PixivProvider(Provider):
                 "media_type": "images",
                 "urls": dict(urls),
                 "series_nav": body.get("seriesNavData"),
+                "bookmark_id": str(bookmark_data.get("id") or "") if isinstance(bookmark_data, dict) else "",
                 "ai_type": body.get("aiType"),
                 "is_original": bool(body.get("isOriginal")),
                 "is_login_only": bool(body.get("isLoginOnly")),
@@ -417,10 +435,10 @@ class PixivProvider(Provider):
             favorited=bool(extra.get("bookmarked")),
             liked=bool(extra.get("liked")),
             capabilities={
-                "favorite": False,
-                "bookmark": False,
-                "like": False,
-                "comments": False,
+                "favorite": True,
+                "bookmark": True,
+                "like": True,
+                "comments": True,
                 "download": False,
                 "preview": False,
                 "official_url": True,
@@ -431,6 +449,7 @@ class PixivProvider(Provider):
             extra={
                 "media_type": "text",
                 "is_login_only": bool(nd.is_login_only),
+                "bookmark_id": str(extra.get("bookmark_id") or ""),
                 "genre": str(extra.get("genre") or ""),
                 "language": str(extra.get("language") or ""),
                 "is_bungei": bool(extra.get("is_bungei")),
