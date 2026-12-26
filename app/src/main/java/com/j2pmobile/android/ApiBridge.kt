@@ -914,6 +914,47 @@ data class PixivFollowResult(
     val followed: Boolean = false,
 )
 
+/** Pixiv 评论一条（Task 3.14；只读，字段口径以 2026-12-27 官方 JS + 匿名实测为准，待真机校准）。 */
+data class PixivCommentItem(
+    val id: String = "",
+    val userId: String = "",
+    val userName: String = "",
+    val pixivId: String = "",
+    val isDeletedUser: Boolean = false,
+    val image: String = "",
+    val comment: String = "",
+    val stampId: String = "",
+    val stampLink: String = "",
+    val commentDate: String = "",
+    val commentParentId: String = "",
+    val commentUserId: String = "",
+    val rootId: String = "",
+    val replyToUserId: String = "",
+    val replyToUserName: String = "",
+    val editable: Boolean = false,
+    val hasReplies: Boolean = false,
+    val sensitive: Boolean = false,
+)
+
+/** 根评论一页（Task 3.14；[offset] 为下一次请求用的 offset = 本次 offset + 原始条数）。 */
+data class PixivCommentsPageData(
+    val kind: String = "illust",
+    val id: String = "",
+    val items: List<PixivCommentItem> = emptyList(),
+    val hasNext: Boolean = false,
+    val offset: Int = 0,
+    val limit: Int = 5,
+)
+
+/** 评论回复一页（Task 3.14；[page] 从 1 起）。 */
+data class PixivCommentRepliesData(
+    val kind: String = "illust",
+    val commentId: String = "",
+    val items: List<PixivCommentItem> = emptyList(),
+    val hasNext: Boolean = false,
+    val page: Int = 1,
+)
+
 data class NovelTextBlock(
     val type: String = "",
     val text: String = "",
@@ -2844,6 +2885,46 @@ object ApiBridge {
             ApiResult.Ok(result.optJSONArray("items").toAlbumItems())
         }
 
+    /** 作品根评论（Task 3.14，只读）：[kind] `illust`/`manga`（`/ajax/illusts/comments/roots`）或 `novel`（`/ajax/novels/comments/roots`）。 */
+    suspend fun pixivComments(
+        kind: String,
+        workId: String,
+        offset: Int = 0,
+        limit: Int = 5,
+    ): ApiResult<PixivCommentsPageData> = withContext(Dispatchers.IO) {
+        val result = PythonBridge.call("pixiv_comments", kind, workId, offset, limit)
+        if (!result.optBoolean("ok")) return@withContext result.toErr("pixiv")
+        ApiResult.Ok(
+            PixivCommentsPageData(
+                kind = result.optString("kind").ifEmpty { "illust" },
+                id = result.optString("id").ifEmpty { workId },
+                items = result.optJSONArray("items").toPixivCommentItems(),
+                hasNext = result.optBoolean("has_next"),
+                offset = result.optInt("offset", offset),
+                limit = result.optInt("limit", limit),
+            )
+        )
+    }
+
+    /** 评论回复（Task 3.14，只读；[page] 从 1 起）。 */
+    suspend fun pixivCommentReplies(
+        kind: String,
+        commentId: String,
+        page: Int = 1,
+    ): ApiResult<PixivCommentRepliesData> = withContext(Dispatchers.IO) {
+        val result = PythonBridge.call("pixiv_comment_replies", kind, commentId, page)
+        if (!result.optBoolean("ok")) return@withContext result.toErr("pixiv")
+        ApiResult.Ok(
+            PixivCommentRepliesData(
+                kind = result.optString("kind").ifEmpty { "illust" },
+                commentId = result.optString("comment_id").ifEmpty { commentId },
+                items = result.optJSONArray("items").toPixivCommentItems(),
+                hasNext = result.optBoolean("has_next"),
+                page = result.optInt("page", page),
+            )
+        )
+    }
+
     /** 小说详情与正文（含解析后的渲染块与内嵌图）。 */
     suspend fun novelDetail(
         albumId: String,
@@ -3503,6 +3584,37 @@ private fun JSONObject.toPixivHomeIllustData(): PixivHomeIllustData {
         recommendTags = tags?.optJSONArray("recommend").toStringList(),
     )
 }
+
+private fun JSONArray?.toPixivCommentItems(): List<PixivCommentItem> {
+    if (this == null) return emptyList()
+    val out = ArrayList<PixivCommentItem>(length())
+    for (index in 0 until length()) {
+        val row = optJSONObject(index) ?: continue
+        out.add(row.toPixivCommentItem())
+    }
+    return out
+}
+
+private fun JSONObject.toPixivCommentItem(): PixivCommentItem = PixivCommentItem(
+    id = optString("id"),
+    userId = optString("user_id"),
+    userName = optString("user_name"),
+    pixivId = optString("pixiv_id"),
+    isDeletedUser = optBoolean("is_deleted_user"),
+    image = optString("img"),
+    comment = optString("comment"),
+    stampId = optString("stamp_id"),
+    stampLink = optString("stamp_link"),
+    commentDate = optString("comment_date"),
+    commentParentId = optString("comment_parent_id"),
+    commentUserId = optString("comment_user_id"),
+    rootId = optString("root_id"),
+    replyToUserId = optString("reply_to_user_id"),
+    replyToUserName = optString("reply_to_user_name"),
+    editable = optBoolean("editable"),
+    hasReplies = optBoolean("has_replies"),
+    sensitive = optBoolean("sensitive"),
+)
 
 private fun JSONObject?.toAlbumItemOrNull(): AlbumItem? {
     if (this == null || length() == 0) return null

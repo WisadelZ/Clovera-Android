@@ -812,6 +812,12 @@
     <string name="pixiv_detail_expand">展开详情</string>
     <string name="pixiv_detail_collapse">收起详情</string>
     <string name="pixiv_detail_comments_pending">评论区将在后续版本接入</string>
+    <!-- Pixiv 评论（Task 3.14：只读评论区与独立评论页） -->
+    <string name="pixiv_comment_view_replies">查看回复</string>
+    <string name="pixiv_comment_hide_replies">收起回复</string>
+    <string name="pixiv_comment_replies_failed">回复加载失败：%1$s</string>
+    <string name="pixiv_comment_stamp">[贴图 #%1$s]</string>
+    <string name="pixiv_comment_deleted_user">已注销用户</string>
     <!-- Pixiv 动图（ugoira） -->
     <string name="ugoira_badge">动图</string>
     <string name="ugoira_play">播放动图</string>

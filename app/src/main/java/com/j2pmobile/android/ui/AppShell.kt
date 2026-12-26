@@ -182,6 +182,9 @@ fun AppShell(onRecreate: () -> Unit) {
     var seriesId by remember { mutableStateOf("") }
     // Task 3.11.2：书签标签管理页的当前分段类型（插画/小说）
     var bookmarkTagKind by remember { mutableStateOf(MediaKind.ILLUST) }
+    // Task 3.14：作品独立评论页的当前类型（illust/novel）与作品 ID
+    var pixivCommentsKind by remember { mutableStateOf("illust") }
+    var pixivCommentsWorkId by remember { mutableStateOf("") }
     // Task 3.11.3：批量书签进行中（防重复点击）
     var batchBookmarkBusy by remember { mutableStateOf(false) }
     var exploreSource by remember { mutableStateOf("jm") }
@@ -317,6 +320,15 @@ fun AppShell(onRecreate: () -> Unit) {
         seriesKind = if (kind == "novel") "novel" else "illust"
         seriesId = sid
         stack = stack + AppRoute.Series
+    }
+
+    /** 打开作品独立评论页（Task 3.14）：kind=illust（插画/漫画）或 novel（小说）。 */
+    fun openPixivComments(kind: String, workId: String) {
+        val wid = workId.trim()
+        if (wid.isEmpty()) return
+        pixivCommentsKind = if (kind == "novel") "novel" else "illust"
+        pixivCommentsWorkId = wid
+        stack = stack + AppRoute.PixivComments
     }
 
     /** 阅读器里切上一话/下一话：只换当前小说，不新增栈层（返回回到新作品详情）。 */
@@ -980,6 +992,7 @@ fun AppShell(onRecreate: () -> Unit) {
                         onSfwBlockedCancel = { popPage() },
                         onPixivError = reportPixivError,
                         onLocalStatesChanged = { scope.launch { workStates.refresh() } },
+                        onOpenComments = { kind, id -> openPixivComments(kind, id) },
                     )
 
                     AppRoute.Artist -> ArtistScreen(
@@ -1032,6 +1045,7 @@ fun AppShell(onRecreate: () -> Unit) {
                         onSfwBlockedCancel = { popPage() },
                         onPixivError = reportPixivError,
                         onLocalStatesChanged = { scope.launch { workStates.refresh() } },
+                        onOpenComments = { kind, id -> openPixivComments(kind, id) },
                     )
 
                     AppRoute.NovelReader -> NovelReaderScreen(
@@ -1187,6 +1201,14 @@ fun AppShell(onRecreate: () -> Unit) {
                             pixivBookmarks.reset()
                             scope.launch { workStates.refresh() }
                         },
+                        onPixivError = reportPixivError,
+                    )
+
+                    // Task 3.14：作品独立评论页（插画/漫画/小说详情「查看更多」入口）
+                    AppRoute.PixivComments -> PixivCommentsScreen(
+                        kind = pixivCommentsKind,
+                        workId = pixivCommentsWorkId,
+                        modifier = Modifier.fillMaxSize(),
                         onPixivError = reportPixivError,
                     )
 
@@ -1671,7 +1693,7 @@ private fun showsSourceButton(
     if (route == AppRoute.NovelDetail || route == AppRoute.NovelReader) return false
     // Pixiv 个人首页 / 书签页 / 标签管理页 / 收藏页 / 关注粉丝页 / 新作页 / 登录与验证页不是 JM 上下文：隐藏加载源按钮
     if (route == AppRoute.PixivUserHome || route == AppRoute.PixivBookmarks ||
-        route == AppRoute.PixivBookmarkTags ||
+        route == AppRoute.PixivBookmarkTags || route == AppRoute.PixivComments ||
         route == AppRoute.PixivCollection || route == AppRoute.PixivFollowing ||
         route == AppRoute.PixivFollowers || route == AppRoute.PixivNewWorks ||
         route == AppRoute.WebLogin || route == AppRoute.WebVerify

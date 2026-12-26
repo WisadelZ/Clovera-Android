@@ -67,6 +67,7 @@ SEARCH_MAX_PAGES = 10          # 单关键词最多翻 10 页（插画/漫画 60
 USER_WORKS_PAGE_SIZE = 48      # 画师作品分页（illustmanga/tag 等）
 BOOKMARK_PAGE_SIZE = 24        # 服务端书签分页（Task 3.7；官方 Web 同量级，待登录校准）
 USER_FOLLOW_PAGE_SIZE = 24     # 关注 / 粉丝列表分页（Task 3.9；结构待登录校准）
+COMMENT_PAGE_SIZE = 5          # 评论区根评论每页条数（官方前端默认 limit=5，Task 3.14）
 
 # 图片请求不共用 AJAX 的串行限流桶（阅读器预取是并发的，由配置的图片并发数约束）
 _IMAGE_LIMITER = net.RateLimiter(0)
@@ -577,6 +578,43 @@ def fetch_image_bytes(conf, url, timeout=net.DEFAULT_TIMEOUT):
             pass
 
 
+def _sensitive_flag(row):
+    """评论敏感标记（接口目前未提供该字段；兼容常见布尔键名，缺省 False，Task 3.14）。"""
+    for key in ("sensitive", "isSensitive", "nsfw", "isNsfw", "r18", "isR18"):
+        value = row.get(key)
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)) and value == 1:
+            return True
+    return False
+
+
+def _comment_item(row):
+    """评论行 → 统一字典（Task 3.14；字段以 2026-12-27 官方 JS + 匿名实测为准，待真机校准）。"""
+    if not isinstance(row, dict):
+        return None
+    return {
+        "id": str(row.get("id") or ""),
+        "user_id": str(row.get("userId") or ""),
+        "user_name": str(row.get("userName") or ""),
+        "pixiv_id": str(row.get("pixivId") or ""),
+        "is_deleted_user": bool(row.get("isDeletedUser")),
+        "img": str(row.get("img") or "").replace("\\/", "/"),
+        "comment": str(row.get("comment") or ""),
+        "stamp_id": str(row.get("stampId") or ""),
+        "stamp_link": str(row.get("stampLink") or ""),
+        "comment_date": str(row.get("commentDate") or ""),
+        "comment_parent_id": str(row.get("commentParentId") or ""),
+        "comment_user_id": str(row.get("commentUserId") or ""),
+        "root_id": str(row.get("commentRootId") or ""),
+        "reply_to_user_id": str(row.get("replyToUserId") or ""),
+        "reply_to_user_name": str(row.get("replyToUserName") or ""),
+        "editable": bool(row.get("editable")),
+        "has_replies": bool(row.get("hasReplies")),
+        "sensitive": _sensitive_flag(row),
+    }
+
+
 class PixivClient(object):
     """Pixiv 网页端 AJAX 客户端（默认匿名；Cookie/CSRF 为登录态扩展点）。"""
 
@@ -632,7 +670,7 @@ class PixivClient(object):
         return BASE_URL + (text if text.startswith("/") else "/" + text)
 
     def _request_json(self, method, path, params=None, data=None, json_body=None,
-                      auth=False, error_kind=None, allow_list=False):
+                      auth=False, error_kind=None, allow_list=False, empty_list_body=False):
         method_up = str(method or "GET").upper()
         url = self._url(path)
         # 登录 Cookie / CSRF 头仅随 .pixiv.net 请求发出（Task 3.2/3.11）；图片域走独立 fetch_image_bytes
@@ -658,6 +696,9 @@ class PixivClient(object):
         if not isinstance(payload, dict):
             raise ProviderError(KIND_NETWORK, "Pixiv 返回结构异常", status=resp.status_code)
         if payload.get("error") is True:
+            # 评论 roots / replies 无内容时返回 `error:true + body:[]`（200）→ 按空结果处理（Task 3.14）
+            if empty_list_body and isinstance(payload.get("body"), list):
+                return {"error": False, "body": payload.get("body")}
             message = str(payload.get("message") or "").strip()
             lower = message.lower()
             kind = error_kind
@@ -671,9 +712,10 @@ class PixivClient(object):
             raise ProviderError(kind, "Pixiv：%s" % (message or "请求失败"), status=resp.status_code)
         return payload
 
-    def get(self, path, params=None, auth=False, error_kind=None):
+    def get(self, path, params=None, auth=False, error_kind=None, empty_list_body=False):
         """GET 统一出口（自动限流/重试/错误分类/JSON 外壳校验）。"""
-        return self._request_json("GET", path, params=params, auth=auth, error_kind=error_kind)
+        return self._request_json("GET", path, params=params, auth=auth, error_kind=error_kind,
+                                  empty_list_body=empty_list_body)
 
     def post(self, path, data=None, json_body=None, params=None, auth=True, error_kind=None,
              allow_list=False):
@@ -1868,6 +1910,61 @@ class PixivClient(object):
                           capped=False,
                           extra={"p": page, "tag": str(tag or ""), "mode": str(mode or ""),
                                  "category": category})
+
+    # ------------------------------------------------------------------
+    # 3.14 评论区（只读；匿名可读，2026-12-27 官方 JS + 匿名实测，字段待真机校准）
+    # ------------------------------------------------------------------
+    def comments_roots(self, kind, work_id, offset=0, limit=COMMENT_PAGE_SIZE, lang="zh"):
+        """根评论列表：插画 ``/ajax/illusts/comments/roots``，小说 ``/ajax/novels/comments/roots``。
+
+        响应 ``body={comments[], hasNext}``；无评论时兼容 ``error:true + body:[]`` 按空处理。
+        返回 ``{items, has_next, raw_count}``（``raw_count`` 为过滤前原始条数，用于翻页 offset）。
+        """
+        wid = _require_id(work_id, "作品 ID")
+        is_novel = str(kind or "").strip().lower() in ("novel", "novels")
+        params = {
+            ("novel_id" if is_novel else "illust_id"): wid,
+            "offset": max(0, int(offset or 0)),
+            "limit": max(1, int(limit or COMMENT_PAGE_SIZE)),
+            "lang": lang,
+        }
+        payload = self.get(
+            "/ajax/%s/comments/roots" % ("novels" if is_novel else "illusts"),
+            params=params, empty_list_body=True,
+        )
+        body = payload.get("body")
+        if isinstance(body, list):
+            rows, has_next = body, False
+        elif isinstance(body, dict):
+            rows = body.get("comments") if isinstance(body.get("comments"), list) else []
+            has_next = bool(body.get("hasNext"))
+        else:
+            rows, has_next = [], False
+        items = [item for item in (_comment_item(row) for row in rows) if item is not None]
+        return {"items": items, "has_next": has_next, "raw_count": len(rows)}
+
+    def comments_replies(self, kind, comment_id, page=1, lang="zh"):
+        """回复列表：插画 ``/ajax/illusts/comments/replies``，小说 ``/ajax/novels/comments/replies``。
+
+        ``page`` 从 1 起；响应 ``body={comments[], hasNext}``；无回复时 ``error:true + body:[]`` 按空处理。
+        """
+        cid = _require_id(comment_id, "评论 ID")
+        is_novel = str(kind or "").strip().lower() in ("novel", "novels")
+        payload = self.get(
+            "/ajax/%s/comments/replies" % ("novels" if is_novel else "illusts"),
+            params={"comment_id": cid, "page": max(1, int(page or 1)), "lang": lang},
+            empty_list_body=True,
+        )
+        body = payload.get("body")
+        if isinstance(body, list):
+            rows, has_next = body, False
+        elif isinstance(body, dict):
+            rows = body.get("comments") if isinstance(body.get("comments"), list) else []
+            has_next = bool(body.get("hasNext"))
+        else:
+            rows, has_next = [], False
+        items = [item for item in (_comment_item(row) for row in rows) if item is not None]
+        return {"items": items, "has_next": has_next, "raw_count": len(rows)}
 
     # ------------------------------------------------------------------
     # 3.11 写操作（收藏/书签/点赞/关注/Collection；官方前端 JS 口径，响应结构待真机抓包校准）

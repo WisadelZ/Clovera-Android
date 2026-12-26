@@ -174,6 +174,8 @@ fun PixivAlbumScreen(
     onPixivError: PixivErrorReporter? = null,
     /** 书签/点赞/关注写操作成功后刷新本地状态角标（Task 3.11）。 */
     onLocalStatesChanged: () -> Unit = {},
+    /** 「查看更多」进独立评论页（Task 3.14）：参数为评论类型（illust/novel）与作品 ID。 */
+    onOpenComments: (String, String) -> Unit = { _, _ -> },
 ) {
     val scope = rememberCoroutineScope()
     val sfw = LocalSfw.current
@@ -200,6 +202,8 @@ fun PixivAlbumScreen(
     var authorWorks by remember(cacheKey) {
         mutableStateOf(PixivHomeLoad<List<AlbumItem>>(loading = false))
     }
+    // Task 3.14：评论区（只读，前 3 条根评论 +「查看更多」进独立评论页）
+    var comments by remember(cacheKey) { mutableStateOf(PixivCommentsState()) }
 
     var statusRes by remember(cacheKey) { mutableStateOf(R.string.status_ready) }
     var statusArg by remember(cacheKey) { mutableStateOf<String?>(null) }
@@ -541,6 +545,49 @@ fun PixivAlbumScreen(
         }
     }
 
+    /** 评论区（Task 3.14）：首屏前 3 条根评论；SFW 开启且过滤后不足时自动续拉补位。 */
+    fun loadComments(autoDepth: Int = 0) {
+        scope.launch {
+            val append = autoDepth > 0
+            comments = if (append) {
+                comments.copy(loadingMore = true, error = null)
+            } else {
+                comments.copy(loading = comments.items.isEmpty(), error = null)
+            }
+            val offset = if (append) comments.nextOffset else 0
+            when (
+                val result = ApiBridge.pixivComments(
+                    "illust", albumId, offset, PIXIV_COMMENT_DETAIL_LIMIT
+                )
+            ) {
+                is ApiResult.Ok -> {
+                    val page = result.value
+                    val merged = if (append) comments.items + page.items else page.items
+                    comments = comments.copy(
+                        items = merged,
+                        hasNext = page.hasNext,
+                        nextOffset = page.offset,
+                        loading = false,
+                        loadingMore = false,
+                        loaded = true,
+                        error = null,
+                    )
+                    val visibleNow = filterPixivComments(merged, sfw.enabled)
+                    if (sfw.enabled && visibleNow.size < PIXIV_COMMENT_DETAIL_LIMIT && page.hasNext &&
+                        page.items.isNotEmpty() && autoDepth < 5
+                    ) {
+                        loadComments(autoDepth + 1)
+                    }
+                }
+
+                is ApiResult.Err -> {
+                    comments = comments.copy(loading = false, loadingMore = false, error = result.message)
+                    onPixivError?.invoke(result) { loadComments() }
+                }
+            }
+        }
+    }
+
     fun downloadNow() {
         val mode = if (mergeMode()) DownloadMode.MERGE else DownloadMode.SEPARATE
         val proceed = {
@@ -623,6 +670,10 @@ fun PixivAlbumScreen(
         loadRelated()
     }
 
+    LaunchedEffect(cacheKey) {
+        loadComments()
+    }
+
     LaunchedEffect(cacheKey, detail?.authorId, detail?.kind) {
         val uid = detail?.authorId.orEmpty()
         if (uid.isBlank()) {
@@ -703,6 +754,9 @@ fun PixivAlbumScreen(
             onToggleLater = { toggleLater() },
             onTagLongClick = { collectTag = it },
             onPixivError = onPixivError,
+            comments = comments,
+            onRetryComments = { loadComments() },
+            onOpenComments = { onOpenComments("illust", albumId) },
         )
     }
     collectTag?.let { tag ->
@@ -775,6 +829,10 @@ internal fun PixivAlbumDetailContent(
     onTagLongClick: (String) -> Unit = {},
     /** 统一错误回退弹窗上报（Task 3.4）：透传给动图预览加载。 */
     onPixivError: PixivErrorReporter? = null,
+    /** Task 3.14：评论区状态与入口（详情页与抽屉共用）。 */
+    comments: PixivCommentsState = PixivCommentsState(),
+    onRetryComments: () -> Unit = {},
+    onOpenComments: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val scrollState = rememberScrollState()
@@ -877,6 +935,9 @@ internal fun PixivAlbumDetailContent(
                     inLater = inLater,
                     onToggleLater = onToggleLater,
                     onTagLongClick = onTagLongClick,
+                    comments = comments,
+                    onRetryComments = onRetryComments,
+                    onOpenComments = onOpenComments,
                 )
             }
 
@@ -926,6 +987,9 @@ internal fun PixivAlbumDetailContent(
                     inLater = inLater,
                     onToggleLater = onToggleLater,
                     onTagLongClick = onTagLongClick,
+                    comments = comments,
+                    onRetryComments = onRetryComments,
+                    onOpenComments = onOpenComments,
                 )
             }
 
@@ -1436,6 +1500,9 @@ private fun PixivDetailSheet(
     inLater: Boolean = false,
     onToggleLater: () -> Unit = {},
     onTagLongClick: (String) -> Unit = {},
+    comments: PixivCommentsState = PixivCommentsState(),
+    onRetryComments: () -> Unit = {},
+    onOpenComments: () -> Unit = {},
 ) {
     Surface(
         modifier = modifier.fillMaxWidth(),
@@ -1497,7 +1564,13 @@ private fun PixivDetailSheet(
                 color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
             )
             Spacer(Modifier.height(12.dp))
-            PixivCommentsSection(modifier = Modifier.padding(horizontal = 14.dp))
+            PixivCommentsSection(
+                state = comments,
+                kind = "illust",
+                onRetry = onRetryComments,
+                onOpenAll = onOpenComments,
+                modifier = Modifier.padding(horizontal = 14.dp),
+            )
             Spacer(Modifier.height(14.dp))
             HorizontalDivider(
                 modifier = Modifier.padding(horizontal = 14.dp),
@@ -1542,6 +1615,9 @@ private fun PixivDetailDrawer(
     inLater: Boolean = false,
     onToggleLater: () -> Unit = {},
     onTagLongClick: (String) -> Unit = {},
+    comments: PixivCommentsState = PixivCommentsState(),
+    onRetryComments: () -> Unit = {},
+    onOpenComments: () -> Unit = {},
 ) {
     Surface(
         modifier = modifier.fillMaxWidth(),
@@ -1643,27 +1719,14 @@ private fun PixivDetailDrawer(
                 color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
             )
             Spacer(Modifier.height(12.dp))
-            PixivCommentsSection(modifier = Modifier.padding(horizontal = 14.dp))
+            PixivCommentsSection(
+                state = comments,
+                kind = "illust",
+                onRetry = onRetryComments,
+                onOpenAll = onOpenComments,
+                modifier = Modifier.padding(horizontal = 14.dp),
+            )
         }
-    }
-}
-
-/** 评论区占位：当前 Pixiv 评论后端尚未接入，仅保留区块标题与真实说明，不渲染假输入框/假按钮。 */
-@Composable
-private fun PixivCommentsSection(modifier: Modifier = Modifier) {
-    Column(modifier = modifier.fillMaxWidth()) {
-        Text(
-            text = stringResource(R.string.pixiv_detail_comments_label),
-            style = MaterialTheme.typography.titleSmall,
-            fontWeight = FontWeight.SemiBold,
-            color = MaterialTheme.colorScheme.onSurface,
-        )
-        Spacer(Modifier.height(8.dp))
-        Text(
-            text = stringResource(R.string.pixiv_detail_comments_pending),
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
     }
 }
 

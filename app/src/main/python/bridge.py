@@ -1494,6 +1494,61 @@ def pixiv_recommend_batch(kind, ids):
         return _ok(items=[_work_json(item) for item in items], kind=k, source="pixiv")
     except Exception as exc:
         return _fail(exc)
+
+
+# ---------------------------------------------------------------------------
+# 评论区（Task 3.14，只读；匿名可读，2026-12-27 官方 JS + 匿名实测，真实响应待真机校准）
+# ---------------------------------------------------------------------------
+
+def pixiv_comments(kind="illust", work_id="", offset=0, limit=5):
+    """作品根评论：插画/漫画 ``/ajax/illusts/comments/roots``，小说 ``/ajax/novels/comments/roots``。
+
+    返回 ``items``、``has_next``、``offset``（下一次请求的 offset = 本次 offset + 原始条数）。
+    """
+    try:
+        client = _provider("pixiv").client(config.load_conf())
+        wid = str(work_id or "").strip()
+        if not wid:
+            raise ValueError("作品 ID 为空")
+        k = "novel" if str(kind or "").strip().lower() in ("novel", "novels") else "illust"
+        start = max(0, int(offset or 0))
+        size = max(1, int(limit or 5))
+        result = client.comments_roots(k, wid, offset=start, limit=size)
+        return _ok(
+            kind=k,
+            id=wid,
+            items=result["items"],
+            has_next=bool(result["has_next"]),
+            offset=start + int(result["raw_count"]),
+            limit=size,
+            source="pixiv",
+        )
+    except Exception as exc:
+        return _fail(exc)
+
+
+def pixiv_comment_replies(kind="illust", comment_id="", page=1):
+    """评论回复：``/ajax/illusts|novels/comments/replies``，``page`` 从 1 起。"""
+    try:
+        client = _provider("pixiv").client(config.load_conf())
+        cid = str(comment_id or "").strip()
+        if not cid:
+            raise ValueError("评论 ID 为空")
+        k = "novel" if str(kind or "").strip().lower() in ("novel", "novels") else "illust"
+        current = max(1, int(page or 1))
+        result = client.comments_replies(k, cid, page=current)
+        return _ok(
+            kind=k,
+            comment_id=cid,
+            items=result["items"],
+            has_next=bool(result["has_next"]),
+            page=current,
+            source="pixiv",
+        )
+    except Exception as exc:
+        return _fail(exc)
+
+
 # ---------------------------------------------------------------------------
 # 设置页：配置导入导出 / 清缓存 / 启动自动签到（第 4 步切片 4b）
 # ---------------------------------------------------------------------------

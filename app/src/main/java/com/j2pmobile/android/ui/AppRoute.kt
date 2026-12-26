@@ -36,6 +36,8 @@ enum class AppRoute(@StringRes val titleRes: Int) {
     PixivBookmarks(R.string.pixiv_user_bookmarks),
     // Task 3.11.2：书签页「管理 ›」→ 书签标签管理页
     PixivBookmarkTags(R.string.pixiv_bookmark_tag_manage_title),
+    // Task 3.14：作品独立评论页（插画/漫画/小说详情「查看更多」入口）
+    PixivComments(R.string.comments_title),
     PixivCollection(R.string.pixiv_user_collection),
     PixivNewWorks(R.string.pixiv_user_new_works),
     PixivFollowing(R.string.pixiv_user_following),

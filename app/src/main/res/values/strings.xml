@@ -814,6 +814,12 @@
     <string name="pixiv_detail_expand">Expand details</string>
     <string name="pixiv_detail_collapse">Collapse details</string>
     <string name="pixiv_detail_comments_pending">Comments will be available in a later update</string>
+    <!-- Pixiv comments (Task 3.14: read-only comments section & standalone comments page) -->
+    <string name="pixiv_comment_view_replies">View replies</string>
+    <string name="pixiv_comment_hide_replies">Hide replies</string>
+    <string name="pixiv_comment_replies_failed">Failed to load replies: %1$s</string>
+    <string name="pixiv_comment_stamp">[Sticker #%1$s]</string>
+    <string name="pixiv_comment_deleted_user">Deleted user</string>
     <!-- Pixiv ugoira -->
     <string name="ugoira_badge">Animated</string>
     <string name="ugoira_play">Play animation</string>

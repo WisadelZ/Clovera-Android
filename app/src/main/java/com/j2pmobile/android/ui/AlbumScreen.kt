@@ -176,6 +176,8 @@ fun AlbumScreen(
     onPixivError: PixivErrorReporter? = null,
     /** 书签/点赞/关注写操作成功后刷新本地状态角标（Task 3.11）。 */
     onLocalStatesChanged: () -> Unit = {},
+    /** 「查看更多」进独立评论页（Task 3.14）：参数为评论类型（illust/novel）与作品 ID。 */
+    onOpenComments: (String, String) -> Unit = { _, _ -> },
 ) {
     if (source == "pixiv") {
         PixivAlbumScreen(
@@ -194,6 +196,7 @@ fun AlbumScreen(
             onSfwBlockedCancel = onSfwBlockedCancel,
             onPixivError = onPixivError,
             onLocalStatesChanged = onLocalStatesChanged,
+            onOpenComments = onOpenComments,
         )
     } else {
         JmAlbumScreen(
