@@ -99,6 +99,8 @@ fun SettingsScreen(
     /** Pixiv 安全模式（SFW）开关状态（由 AppShell 持有并持久化到 providers.pixiv.sfw）。 */
     sfwEnabled: Boolean = false,
     onSfwToggle: ((Boolean) -> Unit)? = null,
+    /** 预览用：false 时不联网（跳过配置 / 资源版本的组合期读取）。 */
+    autoLoad: Boolean = true,
 ) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
@@ -147,6 +149,7 @@ fun SettingsScreen(
     }
 
     LaunchedEffect(Unit) {
+        if (!autoLoad) return@LaunchedEffect
         val result = ApiBridge.loadConfig()
         if (!result.optBoolean("ok")) {
             setStatus(R.string.status_error_hint, StatusKind.ERR, result.optString("error"))
@@ -166,6 +169,7 @@ fun SettingsScreen(
 
     // 资源版本：运行时从 Python 读取（无补丁时为基线 1）
     LaunchedEffect(Unit) {
+        if (!autoLoad) return@LaunchedEffect
         when (val result = ApiBridge.hotfixResVersion()) {
             is ApiResult.Ok -> resVersion = result.value.toString()
             is ApiResult.Err -> resVersion = ""

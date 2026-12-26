@@ -79,11 +79,13 @@ fun SeriesScreen(
     modifier: Modifier = Modifier,
     /** 预览用：false 时不联网。 */
     autoLoad: Boolean = true,
+    /** 预览用：首帧直接展示的系列数据（非 null 时不联网）。 */
+    previewData: SeriesData? = null,
 ) {
     val scope = rememberCoroutineScope()
     val key = "$kind|$seriesId"
-    var data by remember(key) { mutableStateOf<SeriesData?>(null) }
-    var loading by remember(key) { mutableStateOf(autoLoad) }
+    var data by remember(key) { mutableStateOf<SeriesData?>(previewData) }
+    var loading by remember(key) { mutableStateOf(autoLoad && previewData == null) }
     var error by remember(key) { mutableStateOf<String?>(null) }
     var loadingMore by remember(key) { mutableStateOf(false) }
 
@@ -124,7 +126,7 @@ fun SeriesScreen(
     }
 
     LaunchedEffect(key) {
-        if (autoLoad) loadFirst()
+        if (autoLoad && previewData == null) loadFirst()
     }
 
     Box(modifier = modifier.fillMaxSize()) {

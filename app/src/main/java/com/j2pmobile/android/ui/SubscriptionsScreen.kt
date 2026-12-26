@@ -65,6 +65,7 @@ import com.j2pmobile.android.MediaKind
 import com.j2pmobile.android.QueueBridge
 import com.j2pmobile.android.R
 import com.j2pmobile.android.SubscriptionArtist
+import com.j2pmobile.android.SubscriptionsData
 import com.j2pmobile.android.ui.components.CoverImage
 import kotlinx.coroutines.launch
 
@@ -83,15 +84,19 @@ fun SubscriptionsScreen(
     mergeChapters: Boolean = false,
     /** 预览用：false 时不联网（由调用方控制首帧展示）。 */
     autoLoad: Boolean = true,
+    /** 预览用：给定则以该数据作为首帧列表（配合 autoLoad = false，不联网）；生产默认 null。 */
+    previewData: SubscriptionsData? = null,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val sfw = LocalSfw.current
 
-    var artists by remember { mutableStateOf<List<SubscriptionArtist>>(emptyList()) }
-    var loading by remember { mutableStateOf(autoLoad) }
-    var loaded by remember { mutableStateOf(false) }
+    var artists by remember {
+        mutableStateOf<List<SubscriptionArtist>>(previewData?.artists ?: emptyList())
+    }
+    var loading by remember { mutableStateOf(autoLoad && previewData == null) }
+    var loaded by remember { mutableStateOf(previewData != null) }
     var error by remember { mutableStateOf<String?>(null) }
     var statusRes by remember { mutableStateOf<Int?>(null) }
     var statusArg by remember { mutableStateOf<String?>(null) }

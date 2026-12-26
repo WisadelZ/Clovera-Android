@@ -101,6 +101,23 @@ class RankingPreviewTest {
         composeRule.onRoot().captureRoboImage("preview_ranking_pixiv_auth.png")
     }
 
+    @Test
+    fun ranking_pixiv_date_picked_light() {
+        val state = prefilled(MediaKind.ILLUST, "day", fakeIllustWorks())
+        state.pickedDate = "20261220"
+        render(state) { RankingScreen(state = state, onOpenAlbum = { _, _ -> }, providers = fakeProviders()) }
+        composeRule.onRoot().captureRoboImage("preview_ranking_pixiv_date_picked.png")
+    }
+
+    @Test
+    fun ranking_pixiv_date_pick_empty_light() {
+        val state = prefilled(MediaKind.ILLUST, "day", fakeIllustWorks())
+        state.date = ""
+        state.dateRangeText = ""
+        render(state) { RankingScreen(state = state, onOpenAlbum = { _, _ -> }, providers = fakeProviders()) }
+        composeRule.onRoot().captureRoboImage("preview_ranking_pixiv_date_pick_empty.png")
+    }
+
     private fun render(state: RankingState, content: @androidx.compose.runtime.Composable () -> Unit) {
         composeRule.setContent {
             Jm2pdfTheme(mode = ThemeMode.LIGHT) {

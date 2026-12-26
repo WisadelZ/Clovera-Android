@@ -163,6 +163,42 @@ class PixivDetailPreviewTest {
     }
 
     @Test
+    @Config(qualifiers = "zh-rCN-w411dp-h2600dp-xxxhdpi")
+    fun detail_pixiv_series_light() {
+        val pages = previewPages()
+        render(ThemeMode.LIGHT, "preview_detail_pixiv_series_light.png") {
+            PixivAlbumDetailContent(
+                albumId = "153634872",
+                detail = fakeDetail().copy(
+                    seriesNav = mapOf(
+                        "seriesType" to "illust",
+                        "seriesId" to "277399",
+                        "title" to "示例系列名：短篇合集",
+                    ),
+                ),
+                previewMetas = pages.first,
+                previewBitmaps = pages.second,
+                previewBytes = emptyList(),
+                previewLoading = false,
+                previewError = null,
+                onRetryPreview = {},
+                related = PixivHomeLoad(data = fakeRelated()),
+                authorWorks = PixivHomeLoad(data = fakeAuthorWorks()),
+                onRetryRelated = {},
+                onRetryAuthorWorks = {},
+                onOpenRelatedAlbum = {},
+                onOpenPixivTag = { _, _ -> },
+                onDownload = {},
+                statusRes = com.j2pmobile.android.R.string.status_ready,
+                statusArg = null,
+                statusKind = StatusKind.IDLE,
+                modifier = Modifier.fillMaxSize(),
+                onOpenSeries = {},
+            )
+        }
+    }
+
+    @Test
     @Config(qualifiers = "zh-rCN-w411dp-h1400dp-xxxhdpi")
     fun detail_pixiv_drawer_dark() {
         val pages = previewPages()
