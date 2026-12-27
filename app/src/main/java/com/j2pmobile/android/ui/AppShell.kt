@@ -922,6 +922,7 @@ fun AppShell(onRecreate: () -> Unit) {
                                         selected = current == tab,
                                         onClick = {
                                             sfw.allowedKey = null
+                                            if (tab == AppRoute.Explorer) explorer.loaded = false
                                             stack = listOf(tab)
                                         },
                                         icon = {

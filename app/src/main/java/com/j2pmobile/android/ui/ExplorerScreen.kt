@@ -307,9 +307,9 @@ fun ExplorerScreen(
         }
     }
 
-    // 每次进入资源管理器都重新扫描（含从后台/其它页切回），避免新下载的产物看不见
+    // 首次进入扫一次（切回/下载完成时由 AppShell 置 loaded=false 或向 workRevision 发信号触发重扫）
     LaunchedEffect(Unit) {
-        reload()
+        if (!state.loaded && !state.loading) reload()
     }
     // 下载任务进入终态时自动重扫当前资源管理器
     LaunchedEffect(Unit) {
