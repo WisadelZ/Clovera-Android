@@ -107,6 +107,7 @@ import com.j2pmobile.android.R
 import com.j2pmobile.android.ReaderSource
 import com.j2pmobile.android.ui.components.blurredBitmap
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -311,9 +312,9 @@ fun ExplorerScreen(
     LaunchedEffect(Unit) {
         if (!state.loaded && !state.loading) reload()
     }
-    // 下载任务进入终态时自动重扫当前资源管理器
+    // 下载任务进入终态时自动重扫当前资源管理器；StateFlow 会立即重放当前值，跳过首次避免进入页面就误重扫
     LaunchedEffect(Unit) {
-        QueueBridge.workRevision.collect { reload() }
+        QueueBridge.workRevision.drop(1).collect { reload() }
     }
 
     /** 进入「总文件夹」看里面的章节产物（清掉搜索词与勾选，避免带着旧条件看新目录）。 */

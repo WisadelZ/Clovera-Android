@@ -1339,76 +1339,60 @@ def pixiv_search_tags(tag):
 def pixiv_home_illust():
     """探索页插画主页数据：日榜（前 50）+ 推荐 10 条 + 热门/推荐标签。
 
-    登录态（Task 5.1）：优先官方个性化流——``discovery/artworks`` 替换「为你推荐」，
-    ``top/illust`` 可用则替换主页顶部流；任一失败静默回退匿名拼装、不阻塞其它区块。
-    响应带 ``personalized`` 与 ``identity``（未登录空串 / 登录用户 ID），供界面区分匿名与用户
-    并在身份变化（登录/退出/切号）时作废缓存；接口结构待真机校准。
+    登录态（2026-12-27 登录态实测）：``discovery/artworks`` 替换「为你推荐」（数据在
+    ``body.thumbnails.illust``，10 条约 0.8s）；``top/illust`` 虽可用但一次返回约 600+ 条、
+    1.7MB、约 7s，移动端首页不拉取，顶部流仍用日榜。榜单 / 个性化推荐 / 搜索建议三路并行，
+    任一失败静默回退匿名拼装；响应带 ``personalized`` 与 ``identity`` 供界面区分身份与作废缓存。
     """
     try:
         from concurrent.futures import ThreadPoolExecutor
         client = _provider("pixiv").client(config.load_conf())
         identity = ""
-        personalized = False
-        top_items = None
-        recommend = None
         if getattr(client, "cookie_header", ""):
             try:
                 identity = _pixiv_uid(client)
             except Exception:
                 identity = ""
-        if identity:
-            def _discover():
-                try:
-                    rows = client.discovery_artworks(mode="all", limit=10)
-                    return rows or None
-                except Exception:
-                    return None
 
-            def _top():
-                try:
-                    return client.top_illust(mode="all") or None
-                except Exception:
-                    return None
-
-            with ThreadPoolExecutor(max_workers=2, thread_name_prefix="pixiv-home") as pool:
-                f_discover = pool.submit(_discover)
-                f_top = pool.submit(_top)
-                recommend = f_discover.result()
-                top_items = f_top.result()
-            personalized = recommend is not None
-        if top_items:
-            ranking_block = {
-                "date": "",
-                "date_range_text": "",
-                "items": [_work_json(item) for item in top_items],
-                "total": len(top_items),
-            }
-            ranking = None
-        else:
-            ranking = client.ranking(content="illust", mode="daily", p=1)
-            ranking_block = {
-                "date": str((ranking.extra or {}).get("date") or ""),
-                "date_range_text": str((ranking.extra or {}).get("date_range_text") or ""),
-                "items": [_work_json(item) for item in ranking.items],
-                "total": int(ranking.total or 0),
-            }
-
-        def _fallback_recommend():
-            if recommend is not None:
-                return recommend
+        def _ranking():
             try:
-                return client.illust_discovery(mode="all", limit=10)
+                return client.ranking(content="illust", mode="daily", p=1)
             except Exception:
-                return []
+                return None
 
-        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="pixiv-home2") as pool:
-            f_recommend = pool.submit(_fallback_recommend)
-            f_suggest = pool.submit(client.search_suggestion, "")
-            recommend = f_recommend.result()
+        def _discover():
+            if not identity:
+                return None
             try:
-                suggestion = f_suggest.result() or {}
+                return client.discovery_artworks(mode="all", limit=10) or None
             except Exception:
-                suggestion = {}
+                return None
+
+        def _suggest():
+            try:
+                return client.search_suggestion("") or {}
+            except Exception:
+                return {}
+
+        with ThreadPoolExecutor(max_workers=3, thread_name_prefix="pixiv-home") as pool:
+            f_ranking = pool.submit(_ranking)
+            f_discover = pool.submit(_discover)
+            f_suggest = pool.submit(_suggest)
+            ranking = f_ranking.result()
+            recommend = f_discover.result()
+            suggestion = f_suggest.result()
+        personalized = recommend is not None
+        if recommend is None:
+            try:
+                recommend = client.illust_discovery(mode="all", limit=10)
+            except Exception:
+                recommend = []
+        ranking_block = {
+            "date": str(((ranking.extra if ranking else None) or {}).get("date") or ""),
+            "date_range_text": str(((ranking.extra if ranking else None) or {}).get("date_range_text") or ""),
+            "items": [_work_json(item) for item in (ranking.items if ranking else [])],
+            "total": int((ranking.total if ranking else 0) or 0),
+        }
         popular_tags = [row["tag"] for row in (suggestion.get("popular_tags", {}).get("illust") or []) if row.get("tag")]
         recommend_tags = [row["tag"] for row in (suggestion.get("recommend_tags", {}).get("illust") or []) if row.get("tag")]
         return _ok(

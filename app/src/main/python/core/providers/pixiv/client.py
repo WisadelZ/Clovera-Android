@@ -631,8 +631,24 @@ def _comment_item(row):
     }
 
 
+def _thumbnail_rows(body, kind="illust"):
+    """取 ``thumbnails.<kind>`` 作品行（2026-12-27 登录态实测：top/illust、discovery/artworks、
+    follow_latest 的真实数据都在这里；``discovery/artworks`` 的 ``recommendedIllusts`` 只有 id）。"""
+    if not isinstance(body, dict):
+        return []
+    thumbs = body.get("thumbnails")
+    if not isinstance(thumbs, dict):
+        return []
+    rows = thumbs.get(kind)
+    return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+
+
 def _extract_illust_rows(body):
-    """从 ``top/illust``、``discovery/artworks`` 的 body 中容错取作品行（结构待真机校准，Task 5.1）。"""
+    """从 ``top/illust``、``discovery/artworks`` 的 body 中取插画作品行（优先 ``thumbnails.illust``）。"""
+    if isinstance(body, dict):
+        thumbs = _thumbnail_rows(body, "illust")
+        if thumbs:
+            return thumbs
     raw = None
     if isinstance(body, list):
         raw = body
@@ -1493,16 +1509,20 @@ class PixivClient(object):
         return [_illust_item(row) for row in rows if isinstance(row, dict)]
 
     def top_illust(self, mode="all", lang="zh"):
-        """登录后插画主页顶部流：``GET /ajax/top/illust``（匿名 400；结构待真机校准，Task 5.1）。
+        """登录后插画主页顶部流：``GET /ajax/top/illust``（匿名 400）。
 
-        响应结构未知，按 ``_extract_illust_rows`` 容错取作品行（``illusts/works/items/...``）。
+        2026-12-27 登录态实测：数据在 ``body.thumbnails.illust``，但一次返回约 600+ 条、
+        1.7MB 且耗时约 7 秒，移动端首页不直接拉取（见 ``bridge.pixiv_home_illust``）。
         """
         payload = self.get("/ajax/top/illust", params={"mode": mode, "lang": lang})
         rows = _extract_illust_rows(payload.get("body"))
         return [_illust_item(row) for row in rows]
 
     def discovery_artworks(self, mode="all", limit=10, lang="zh"):
-        """登录后个性化推荐：``GET /ajax/discovery/artworks``（匿名 401；结构待真机校准，Task 5.1）。"""
+        """登录后个性化推荐：``GET /ajax/discovery/artworks``（匿名 401）。
+
+        2026-12-27 登录态实测：数据在 ``body.thumbnails.illust``（条数 = ``limit``）。
+        """
         payload = self.get("/ajax/discovery/artworks",
                            params={"mode": mode, "limit": max(1, int(limit)), "lang": lang})
         rows = _extract_illust_rows(payload.get("body"))
@@ -1985,23 +2005,31 @@ class PixivClient(object):
     def follow_latest(self, kind="illust", page=1, tag="", mode="", lang="zh"):
         """新作关注流（需登录）：``/ajax/follow_latest/illust|novel``。
 
-        ``p`` 为页码（拟议 1 起），``tag``/``mode`` 透传（``关注`` 筛选拟议传 ``tag=follow``，
-        枚举待登录态抓包校准）。响应容错 ``illusts/novels/works/items/data``。
+        2026-12-27 登录态实测：``p`` 从 1 起，每页 60 条、无 ``total``；数据在
+        ``body.thumbnails.illust|novel``；``tag``/``mode`` 为空串时**必须省略参数**（带空值会 400），
+        ``mode=r18`` 可用。
         """
         k = str(kind or "illust").strip().lower()
         category = "novels" if k in ("novel", "novels") else "illusts"
         page = max(1, int(page or 1))
-        params = {"p": page, "tag": str(tag or ""), "mode": str(mode or ""), "lang": lang}
+        params = {"p": page, "lang": lang}
+        if str(tag or "").strip():
+            params["tag"] = str(tag).strip()
+        if str(mode or "").strip():
+            params["mode"] = str(mode).strip()
         endpoint = "novel" if category == "novels" else "illust"
         payload = self.get("/ajax/follow_latest/%s" % endpoint, params=params, auth=True)
         body = payload.get("body") if isinstance(payload.get("body"), dict) else {}
-        raw = body.get(category)
-        if raw is None:
-            for key in ("works", "items", "data"):
-                if body.get(key) is not None:
-                    raw = body.get(key)
-                    break
-        rows = _iter_works(raw)
+        # 2026-12-27 登录态实测：数据在 body.thumbnails.illust|novel（每页约 60 条，无 total）
+        rows = _thumbnail_rows(body, "novel" if category == "novels" else "illust")
+        if not rows:
+            raw = body.get(category)
+            if raw is None:
+                for key in ("works", "items", "data"):
+                    if body.get(key) is not None:
+                        raw = body.get(key)
+                        break
+            rows = _iter_works(raw)
         item_fn = _novel_item if category == "novels" else _illust_item
         items = [item_fn(row) for row in rows if str(row.get("id") or "").strip()]
         total = _int(body.get("total"))
