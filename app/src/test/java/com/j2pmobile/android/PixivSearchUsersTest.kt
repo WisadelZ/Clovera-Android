@@ -59,7 +59,7 @@ class PixivSearchUsersTest {
         state.users = listOf(PixivUserCard(userId = "1", name = "a"))
         state.usersPage = 3
         state.usersHasMore = true
-        state.open("初音", PIXIV_SEARCH_CATEGORY_USERS, fromTag = false)
+        state.open("初音", PIXIV_SEARCH_CATEGORY_USERS, fromTagValue = false)
         assertEquals(PIXIV_SEARCH_CATEGORY_USERS, state.category)
         assertTrue(state.users.isEmpty())
         assertEquals(1, state.usersPage)
