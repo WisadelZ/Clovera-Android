@@ -247,7 +247,7 @@
     <string name="account_pixiv_title">Pixiv Account</string>
     <string name="history_source_all">All</string>
     <string name="pixiv_user_guest_title">Sign in to Pixiv to view your home</string>
-    <string name="pixiv_user_guest_desc">Sign in to your Pixiv account to see your profile, collection, bookmarks and following</string>
+    <string name="pixiv_user_guest_desc">Sign in to your Pixiv account to see your profile, bookmarks, browsing history and following</string>
     <string name="pixiv_user_login_action">Sign in to Pixiv</string>
     <string name="pixiv_user_loading">Loading your Pixiv profile…</string>
     <string name="pixiv_user_load_failed">Failed to load profile: %1$s</string>
@@ -257,8 +257,8 @@
     <string name="pixiv_user_submit_hint">Please submit through official Pixiv</string>
     <string name="pixiv_user_your_works">Your works</string>
     <string name="pixiv_user_new_works">New works</string>
-    <string name="pixiv_user_collection">Collection</string>
-    <string name="pixiv_user_local_history">Browsing history (local)</string>
+    <string name="pixiv_user_collection">Bookmarks</string>
+    <string name="pixiv_user_local_history">Browsing history</string>
     <string name="pixiv_user_local_tag">Local</string>
     <string name="pixiv_user_bookmarks">Bookmarks</string>
     <string name="pixiv_explore_options">Explore options</string>

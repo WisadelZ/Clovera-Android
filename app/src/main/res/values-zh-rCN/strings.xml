@@ -245,7 +245,7 @@
     <string name="account_pixiv_title">Pixiv 账号</string>
     <string name="history_source_all">全部</string>
     <string name="pixiv_user_guest_title">登录 Pixiv 后查看个人首页</string>
-    <string name="pixiv_user_guest_desc">需要登录 Pixiv 账号才能查看资料、收藏、书签与关注</string>
+    <string name="pixiv_user_guest_desc">需要登录 Pixiv 账号才能查看资料、收藏、浏览记录与关注</string>
     <string name="pixiv_user_login_action">登录 Pixiv</string>
     <string name="pixiv_user_loading">正在读取 Pixiv 个人资料…</string>
     <string name="pixiv_user_load_failed">个人资料加载失败：%1$s</string>
@@ -986,8 +986,8 @@
     <string name="pixiv_unfollow_action">取消关注</string>
     <string name="pixiv_follow_failed">关注操作失败：%1$s</string>
     <string name="pixiv_like_failed">点赞操作失败：%1$s</string>
-    <string name="pixiv_bookmark_failed">书签操作失败：%1$s</string>
-    <string name="pixiv_bookmark_id_missing">缺少书签 ID，请刷新详情后重试</string>
+    <string name="pixiv_bookmark_failed">收藏操作失败：%1$s</string>
+    <string name="pixiv_bookmark_id_missing">缺少收藏 ID，请刷新详情后重试</string>
     <string name="pixiv_bookmark_tag_manage">管理 ›</string>
     <string name="pixiv_bookmark_tag_manage_title">标签管理</string>
     <string name="pixiv_bookmark_tag_rename">重命名</string>
@@ -995,12 +995,12 @@
     <string name="pixiv_bookmark_tag_rename_title">重命名标签</string>
     <string name="pixiv_bookmark_tag_rename_hint">输入新的标签名</string>
     <string name="pixiv_bookmark_tag_delete_title">删除标签</string>
-    <string name="pixiv_bookmark_tag_delete_message">将从所有书签中移除「%1$s」，确定吗？</string>
-    <string name="pixiv_bookmark_tag_empty">暂无书签标签</string>
+    <string name="pixiv_bookmark_tag_delete_message">将从所有收藏中移除「%1$s」，确定吗？</string>
+    <string name="pixiv_bookmark_tag_empty">暂无收藏标签</string>
     <string name="pixiv_bookmark_tag_failed">操作失败：%1$s</string>
     <string name="pixiv_bookmark_tag_renamed">已重命名标签</string>
     <string name="pixiv_bookmark_tag_deleted">已删除标签</string>
-    <string name="pixiv_batch_bookmark">书签</string>
-    <string name="pixiv_batch_bookmark_done">已添加 %1$d 个书签，跳过 %2$d 个</string>
-    <string name="pixiv_batch_bookmark_failed">批量书签失败：%1$s</string>
+    <string name="pixiv_batch_bookmark">收藏</string>
+    <string name="pixiv_batch_bookmark_done">已收藏 %1$d 个，跳过 %2$d 个</string>
+    <string name="pixiv_batch_bookmark_failed">批量收藏失败：%1$s</string>
 </resources>

@@ -166,6 +166,9 @@ class ExplorerState {
     var loading by mutableStateOf(false)
     var loaded by mutableStateOf(false)
 
+    /** 上次扫描时已处理的下载终态版本号；从二级页返回重新挂载时据此补扫。 */
+    var workRevisionSeen by mutableStateOf(0L)
+
     /** 本次结果是否读过 PDF 元数据（用于提示「正在读取元数据…」）。 */
     var readingMetadata by mutableStateOf(false)
 
@@ -308,13 +311,21 @@ fun ExplorerScreen(
         }
     }
 
-    // 首次进入扫一次（切回/下载完成时由 AppShell 置 loaded=false 或向 workRevision 发信号触发重扫）
+    // 首次进入扫一次；离开期间有过下载终态（版本号变化）则回来自动补扫
     LaunchedEffect(Unit) {
+        val rev = QueueBridge.workRevision.value
+        if (state.workRevisionSeen != rev) {
+            state.workRevisionSeen = rev
+            state.loaded = false
+        }
         if (!state.loaded && !state.loading) reload()
     }
     // 下载任务进入终态时自动重扫当前资源管理器；StateFlow 会立即重放当前值，跳过首次避免进入页面就误重扫
     LaunchedEffect(Unit) {
-        QueueBridge.workRevision.drop(1).collect { reload() }
+        QueueBridge.workRevision.drop(1).collect { rev ->
+            state.workRevisionSeen = rev
+            reload()
+        }
     }
 
     /** 进入「总文件夹」看里面的章节产物（清掉搜索词与勾选，避免带着旧条件看新目录）。 */
