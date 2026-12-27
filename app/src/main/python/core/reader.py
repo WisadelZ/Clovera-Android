@@ -297,16 +297,44 @@ class Reader:
         return size
 
     def render(self, index):
-        """该页的图片字节（JPEG 或 PNG），可直接交给界面显示。"""
+        """该页的图片字节（JPEG 或 PNG），可直接交给界面显示。
+
+        PDF 页走内容磁盘缓存（7 天、读取续期、上限 1GB）：同一页重复打开不再重新解压 /
+        重编码；文件变更（mtime/大小变化）时 key 变化自然失效。R18 落私有 r18 子目录。
+        """
         if self.kind == "images":
             with open(self._files[index], "rb") as file:
                 return file.read()
+        cache = None
+        cache_key = None
+        try:
+            from core import disk_cache
+            cache = disk_cache.content_cache()
+            try:
+                stat = os.stat(self.path)
+                stamp = "%d:%d" % (int(stat.st_mtime), int(stat.st_size))
+            except OSError:
+                stamp = "0"
+            cache_key = "pdf|%s|%s|%d" % (os.path.abspath(self.path), stamp, int(index))
+            hit = cache.get(cache_key, r18=bool(self.r18))
+            if hit:
+                return hit
+        except Exception:
+            cache = None
+            cache_key = None
         with self._lock:
             obj = self._page_image(index)
             if str(obj.get("/Filter")) == "/DCTDecode":
                 # 内嵌的 JPEG 原图：直接取原始流，不必重新编码，画质与体积都不变
-                return _raw_stream(obj)
-            return _encode_png(obj)
+                data = _raw_stream(obj)
+            else:
+                data = _encode_png(obj)
+        if cache is not None and cache_key:
+            try:
+                cache.put(cache_key, data, r18=bool(self.r18))
+            except Exception:
+                pass
+        return data
 
     def _page_image(self, index):
         """取出该页里的图片对象（本工具生成的 PDF 每页就是一张整页图）。"""

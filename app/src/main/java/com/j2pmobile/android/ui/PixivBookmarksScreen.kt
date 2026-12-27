@@ -143,6 +143,17 @@ class PixivBookmarksState {
         openSeq += 1
     }
 
+    /**
+     * 进入页面（2026-12-27 #23 跨页复用）：同一入口且已有加载结果时直接复用，不重置也不重载；
+     * 入口切换 / 上次失败 / 未加载 / 未登录时再走 [reset] 重新加载。
+     */
+    fun open(kind: String = MediaKind.ILLUST) {
+        val reusable = this.kind == kind && loadedSeq == openSeq && error == null &&
+            loadMoreError == null && !loggedOut && !loading && !loadingMore
+        if (reusable) return
+        reset(kind)
+    }
+
     internal fun nextEpoch(): Int {
         loadEpoch += 1
         return loadEpoch
@@ -410,6 +421,39 @@ fun PixivBookmarksScreen(
             }
         }
     }
+
+    // 空闲预取：屏幕静止后往后预取最多 3 页（按 offset 推算页号；只预热缓存不改界面状态）
+    val loadedPages = (state.offset / BOOKMARK_PAGE_SIZE).coerceAtLeast(1)
+    IdleListPrefetch(
+        currentPage = loadedPages,
+        totalPages = if (state.hasMore) loadedPages + 3 else loadedPages,
+        ready = !state.loading && !state.loadingMore && state.loadMoreError == null &&
+            !state.loggedOut && state.items.isNotEmpty(),
+        fetchPage = { page ->
+            val delta = page - loadedPages
+            if (delta <= 0) {
+                null
+            } else {
+                val nextOffset = state.offset + (delta - 1) * BOOKMARK_PAGE_SIZE
+                when (
+                    val result = ApiBridge.pixivBookmarks(
+                        kind = state.kind,
+                        tag = state.tag,
+                        offset = nextOffset,
+                        limit = BOOKMARK_PAGE_SIZE,
+                        workTag = state.workTag,
+                        order = state.order,
+                        period = state.period,
+                        startDate = state.startDate,
+                        endDate = state.endDate,
+                    )
+                ) {
+                    is ApiResult.Ok -> result.value.items
+                    is ApiResult.Err -> null
+                }
+            }
+        },
+    )
 
     PixivBookmarksContent(
         ui = PixivBookmarksUiState(

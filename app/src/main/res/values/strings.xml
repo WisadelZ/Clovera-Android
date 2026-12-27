@@ -383,7 +383,7 @@
     <string name="desc_account_settings">At startup the saved account is used to claim the daily check-in reward: nothing happens when signed out, and only a successful claim is written to the log.</string>
     <string name="switch_auto_login">Auto sign-in and daily check-in</string>
     <string name="section_cache">Cache</string>
-    <string name="desc_cache">Clear the in-memory cache produced while the app is running (covers, search results, favorite previews, avatars). It does not sign you out and leaves saved configuration and download tasks untouched.</string>
+    <string name="desc_cache">Clear the runtime and on-disk cache (covers, search results, favorite previews, avatars, API JSON cache, content/page cache, etc.). It does not sign you out and leaves saved configuration and download tasks untouched.</string>
 
     <!-- 设置：浏览 -->
     <string name="section_browse">Browsing</string>
@@ -439,6 +439,10 @@
     <string name="update_notification_downloading">Downloading v%1$s...</string>
     <string name="btn_clear_cache">Clear Cache</string>
     <string name="status_cache_cleared">Cache cleared</string>
+    <string name="label_image_disk_cache">Image disk cache limit</string>
+    <string name="desc_image_disk_cache">Maximum space used by cached covers and avatars. When exceeded, least recently used files are removed first; avatars are kept for 30 days and covers for 14 days.</string>
+    <string name="cache_size_mb">%1$d MB</string>
+    <string name="status_image_disk_cache">Image disk cache limit set to %1$s MB</string>
     <string name="status_exported">Configuration exported to %1$s</string>
     <string name="status_export_canceled">Export canceled</string>
     <string name="status_export_failed">Failed to export configuration: %1$s</string>

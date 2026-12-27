@@ -381,7 +381,7 @@
     <string name="desc_account_settings">啟動時讀取已儲存的登入狀態：未登入不做任何事；已登入則自動嘗試簽到，只有簽到成功才寫入日誌，失敗或當天已簽到都不打擾。</string>
     <string name="switch_auto_login">自動登入並簽到</string>
     <string name="section_cache">快取管理</string>
-    <string name="desc_cache">清除軟體執行期間產生的記憶體快取（封面、搜尋結果、收藏預覽、頭像等）。不會登出，也不影響已儲存的設定與下載任務。</string>
+    <string name="desc_cache">清除執行期與磁碟快取（封面、搜尋結果、收藏預覽、頭像、API JSON 快取、內容/頁快取等）。不會登出，也不影響已儲存的設定與下載任務。</string>
 
     <!-- 設定：瀏覽 -->
     <string name="section_browse">瀏覽設定</string>
@@ -437,6 +437,10 @@
     <string name="update_notification_downloading">正在下載 v%1$s...</string>
     <string name="btn_clear_cache">清除快取</string>
     <string name="status_cache_cleared">快取已清除</string>
+    <string name="label_image_disk_cache">圖片磁碟快取上限</string>
+    <string name="desc_image_disk_cache">快取封面與頭像可占用的最大空間。超出後依最久未用優先清理；頭像保留 30 天，封面保留 14 天。</string>
+    <string name="cache_size_mb">%1$d MB</string>
+    <string name="status_image_disk_cache">圖片磁碟快取上限已設為 %1$s MB</string>
     <string name="status_exported">設定已匯出至 %1$s</string>
     <string name="status_export_canceled">已取消匯出</string>
     <string name="status_export_failed">設定匯出失敗：%1$s</string>

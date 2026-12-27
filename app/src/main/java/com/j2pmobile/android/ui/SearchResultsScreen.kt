@@ -345,6 +345,29 @@ fun SearchResultsScreen(
         }
     }
 
+    // 空闲预取：屏幕静止后往后预取最多 3 页（列表数据 + 封面）
+    IdleListPrefetch(
+        currentPage = state.uiPage,
+        totalPages = if (state.hasMore) state.uiPage + 3 else state.uiPage,
+        ready = !state.loading && !state.loadingMore && state.loadMoreError == null &&
+            state.items.isNotEmpty(),
+        fetchPage = { page ->
+            when (
+                val result = state.searchLoader(
+                    state.keyword,
+                    apiCategory(state.category),
+                    page,
+                    state.sort,
+                    state.time,
+                    state.mode,
+                )
+            ) {
+                is ApiResult.Ok -> result.value.items
+                is ApiResult.Err -> null
+            }
+        },
+    )
+
     Column(modifier = modifier.fillMaxSize()) {
         PixivSearchInputBar(
             value = state.keyword,

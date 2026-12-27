@@ -768,9 +768,25 @@ class TaskQueue:
         return added, duplicated
 
     def _desired_workers(self):
-        """当前配置期望的调度线程数（1~4，取 ``app.task_concurrency``）。"""
+        """当前配置期望的调度线程数（1~4）。
+
+        取 ``app.task_concurrency`` 与**非禁漫**来源 ``providers[source].concurrency.tasks`` 的最大值：
+        调度线程数若只按全局值分配，Pixiv 任务并发调到 3 也会被 2 个线程卡住；
+        禁漫不参与抬高线程数，保持「全局并发调小对 JM 仍生效」的既有语义。
+        实际同时运行的任务数仍由 :meth:`_source_task_limit` 分源约束。
+        """
         conf = self._conf_provider() or {}
         value = _as_int((conf.get("app") or {}).get("task_concurrency", 2)) or 2
+        providers = conf.get("providers") or {}
+        if isinstance(providers, dict):
+            for source, section in providers.items():
+                if str(source or "").strip().lower() == DEFAULT_SOURCE:
+                    continue
+                concurrency = section.get("concurrency") if isinstance(section, dict) else None
+                if isinstance(concurrency, dict):
+                    tasks = _as_int(concurrency.get("tasks"))
+                    if tasks > value:
+                        value = tasks
         return max(1, min(4, value))
 
     @staticmethod

@@ -85,6 +85,14 @@ class PixivCollectionState {
         openSeq += 1
     }
 
+    /** 进入页面（#23 跨页复用）：已有加载结果时直接复用，不重置也不重载。 */
+    fun open() {
+        val reusable = loadedSeq == openSeq && error == null &&
+            loadMoreError == null && !loggedOut && !loading && !loadingMore
+        if (reusable) return
+        reset()
+    }
+
     internal fun nextEpoch(): Int {
         loadEpoch += 1
         return loadEpoch
@@ -219,6 +227,27 @@ fun PixivCollectionScreen(
         if (state.loadedSeq == state.openSeq) return@LaunchedEffect
         loadFirst()
     }
+
+    // 空闲预取：屏幕静止后往后预取最多 3 页（按 offset 推算页号；只预热缓存不改界面状态）
+    val loadedPages = (state.offset / COLLECTION_PAGE_SIZE).coerceAtLeast(1)
+    IdleListPrefetch(
+        currentPage = loadedPages,
+        totalPages = if (state.hasMore) loadedPages + 3 else loadedPages,
+        ready = !state.loading && !state.loadingMore && state.loadMoreError == null &&
+            !state.loggedOut && state.items.isNotEmpty(),
+        fetchPage = { page ->
+            val delta = page - loadedPages
+            if (delta <= 0) {
+                null
+            } else {
+                val nextOffset = state.offset + (delta - 1) * COLLECTION_PAGE_SIZE
+                when (val result = ApiBridge.pixivCollectionBookmarks(state.kind, nextOffset, COLLECTION_PAGE_SIZE)) {
+                    is ApiResult.Ok -> result.value.items
+                    is ApiResult.Err -> null
+                }
+            }
+        },
+    )
 
     PixivCollectionContent(
         ui = PixivCollectionUiState(

@@ -34,7 +34,7 @@ CONFIG_DIRNAME = "config"
 # 配置文件**格式版本**（与软件版本 APP_VERSION 无关）：每当配置结构发生变化
 # （新增 / 改名 / 调整默认值）就 +1，并在这里补充升级逻辑（见 :func:`_migrate`）。
 # 启动时会自动把旧格式升级并写回，用户不必手动改配置。
-CONF_VERSION = 3
+CONF_VERSION = 4
 
 CONF_HEADER = """# Clovera 配置文件
 # 界面中的任何修改都会自动同步保存到本文件；也可手动编辑后重启程序生效。
@@ -78,13 +78,16 @@ providers:
       max_delay_ms: 20000
   pixiv:
     concurrency:
-      tasks: 1
-      images: 5
+      tasks: 3
+      images: 8
     rate_limit:
-      min_interval_ms: 400
-      max_retries: 4
-      base_delay_ms: 1000
-      max_delay_ms: 30000
+      min_interval_ms: 200
+      burst: 8
+      max_retries: 3
+      base_delay_ms: 800
+      max_delay_ms: 15000
+    cache:
+      image_disk_mb: 512
     reading:
       quality: regular
     sfw: false
@@ -209,13 +212,48 @@ def _migrate(data):
     - **→ 3**：多源接入（Pixiv 等）。新增 ``network.proxy``（应用内代理）与
       ``providers.{jm,pixiv}``（分源并发 / 限流 / 阅读画质）两段；仍由 :func:`load_conf`
       的深合并补齐默认值，旧配置既有字段零丢失。
+    - **→ 4**：第二轮真机反馈性能口径（2026-12-27 主人裁决：仅旧默认值迁移、自定义值保留）：
+      ``providers.pixiv.rate_limit`` 的旧默认 400ms→200ms、补 ``burst: 8``（旧内置默认 4）、
+      重试 4→3 次、退避 1000/30000→800/15000ms；``providers.pixiv.concurrency`` 旧默认
+      ``tasks 1→3``、``images 5→8``；新增 ``providers.pixiv.cache.image_disk_mb: 512``
+      （缺失时由深合并补齐）。
     """
     version = _int_or_zero(data.get("conf_version"))
     if version >= CONF_VERSION:
         return False
+    if version < 4:
+        _migrate_pixiv_perf_v4(data)
     # 未来的逐版本升级写在这里；当前只需登记格式版本
     data["conf_version"] = CONF_VERSION
     return True
+
+
+def _migrate_pixiv_perf_v4(data):
+    """→ 4：仅当 Pixiv 字段仍等于旧默认值时替换为新默认；用户自定义值保持不动。"""
+    providers = data.get("providers")
+    if not isinstance(providers, dict):
+        return
+    pixiv = providers.get("pixiv")
+    if not isinstance(pixiv, dict):
+        return
+    concurrency = pixiv.get("concurrency")
+    if isinstance(concurrency, dict):
+        if _int_or_zero(concurrency.get("tasks")) == 1:
+            concurrency["tasks"] = 3
+        if _int_or_zero(concurrency.get("images")) == 5:
+            concurrency["images"] = 8
+    rate = pixiv.get("rate_limit")
+    if isinstance(rate, dict):
+        if _int_or_zero(rate.get("min_interval_ms")) == 400:
+            rate["min_interval_ms"] = 200
+        if _int_or_zero(rate.get("max_retries")) == 4:
+            rate["max_retries"] = 3
+        if _int_or_zero(rate.get("base_delay_ms")) == 1000:
+            rate["base_delay_ms"] = 800
+        if _int_or_zero(rate.get("max_delay_ms")) == 30000:
+            rate["max_delay_ms"] = 15000
+        if "burst" not in rate or _int_or_zero(rate.get("burst")) == 4:
+            rate["burst"] = 8
 
 
 def _dump_conf(conf):

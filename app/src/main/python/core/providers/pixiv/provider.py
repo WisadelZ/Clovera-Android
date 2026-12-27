@@ -29,8 +29,10 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 
 from core import config as config_mod
+from core import disk_cache
+from core import executors
 from core import net
-from core.net import KIND_NOT_FOUND, KIND_UNSUPPORTED, ProviderError
+from core.net import KIND_NETWORK, KIND_NOT_FOUND, KIND_UNSUPPORTED, ProviderError
 from core.providers.base import (
     LOGIN_WEBVIEW_COOKIE,
     Capabilities,
@@ -54,8 +56,10 @@ from core.providers.pixiv.client import (
 )
 
 # 预览图并发数与上限（与禁漫一致：详情页先看前几页）
+# 详情预览：逐页流式（2026-12-27 第二轮真机反馈 #7）——先返回全部页元数据，
+# 首屏 1–2 页优先取、其余按页序后台预取，单页失败仅占位；后台预取并发 6（主人裁决）。
 PREVIEW_LIMIT = 5
-PREVIEW_WORKERS = 5
+PREVIEW_WORKERS = 6
 
 # 统一排序 / 匹配模式 / 时间筛选 → Pixiv 参数
 _SORT_MAP = {
@@ -544,6 +548,74 @@ class PixivProvider(Provider):
             raise ProviderError(KIND_NOT_FOUND, "没有可用的封面地址：%s" % work_id)
         return fetch_image_bytes(conf if conf is not None else config_mod.load_conf(), url)
 
+    def preview_metas(self, work_id, conf=None):
+        """详情预览元数据：全部页的宽高（不下载图）；``/pages`` 走 API 缓存（detail 30min）。"""
+        conf = conf if conf is not None else config_mod.load_conf()
+        client = self.client(conf)
+        try:
+            pages = client.illust_pages(work_id)
+        except ProviderError as exc:
+            # 真实 404（已删除/失效作品）给出明确提示，界面保留条目并允许用户手动移除
+            if exc.kind == KIND_NOT_FOUND:
+                raise ProviderError(KIND_NOT_FOUND, "作品已失效或已删除")
+            raise
+        if not pages:
+            raise ProviderError(KIND_NOT_FOUND, "作品没有可预览的页面：%s" % work_id)
+        return [
+            {"width": int(page.get("width") or 0), "height": int(page.get("height") or 0)}
+            for page in pages
+        ]
+
+    def preview_page_bytes(self, work_id, index, conf=None, r18=False):
+        """按需取某页预览原图（original 优先）：命中内容磁盘缓存直接返回，否则下载并落盘。
+
+        ``r18=True`` 时落 R18 独立子目录（退出登录 / 切号清空）；文件缓存保留 7 天、读取续期。
+        """
+        conf = conf if conf is not None else config_mod.load_conf()
+        client = self.client(conf)
+        try:
+            pages = client.illust_pages(work_id)
+        except ProviderError as exc:
+            if exc.kind == KIND_NOT_FOUND:
+                raise ProviderError(KIND_NOT_FOUND, "作品已失效或已删除")
+            raise
+        if not pages:
+            raise ProviderError(KIND_NOT_FOUND, "作品没有可预览的页面：%s" % work_id)
+        try:
+            page_no = int(index)
+        except (TypeError, ValueError):
+            raise ProviderError(KIND_NOT_FOUND, "预览页号不合法")
+        if not 0 <= page_no < len(pages):
+            raise ProviderError(KIND_NOT_FOUND, "预览页号超出范围")
+        page = pages[page_no]
+        urls = page.get("urls") if isinstance(page.get("urls"), dict) else {}
+        url = ""
+        for key in ("original", "regular", "small", "thumb_mini"):
+            url = str(urls.get(key) or "").strip()
+            if url:
+                break
+        if not url:
+            raise ProviderError(KIND_NOT_FOUND, "该页没有可用的图片地址")
+        cache = disk_cache.content_cache()
+        r18_flag = bool(r18)
+        if not r18_flag:
+            # 未显式指定时用详情（走 API 缓存，通常已由详情接口取回）判定是否 R18，
+            # 保证 R18 预览原图落私有 r18 子目录、退出/切号可清空
+            try:
+                detail = client.illust_detail(work_id)
+                r18_flag = int((detail or {}).get("xRestrict") or 0) > 0
+            except Exception:
+                r18_flag = False
+        cache_key = "preview|pixiv|%s|%d|%s" % (str(work_id).strip(), page_no, url)
+        cached = cache.get(cache_key, r18=r18_flag)
+        if cached:
+            return cached
+        data = fetch_image_bytes(conf, url)
+        if not data:
+            raise ProviderError(KIND_NETWORK, "图片响应为空")
+        cache.put(cache_key, data, r18=r18_flag)
+        return data
+
     def preview_pages(self, work_id, conf=None, limit=PREVIEW_LIMIT):
         """详情页预览：前几页图片（**original 原图优先** + UA/Referer/代理），失败的页跳过。"""
         conf = conf if conf is not None else config_mod.load_conf()
@@ -572,15 +644,15 @@ class PixivProvider(Provider):
             size = (int(page.get("width") or 0), int(page.get("height") or 0))
             return {"data": data, "size": size}
 
-        with ThreadPoolExecutor(max_workers=min(PREVIEW_WORKERS, len(pages))) as pool:
-            futures = [(i, pool.submit(_one, i)) for i in range(len(pages))]
-            results = [None] * len(pages)
-            errors = [None] * len(pages)
-            for i, future in futures:
-                try:
-                    results[i] = future.result()
-                except Exception as exc:
-                    errors[i] = exc
+        pool = executors.pool("pixiv-image")
+        futures = [(i, pool.submit(_one, i)) for i in range(len(pages))]
+        results = [None] * len(pages)
+        errors = [None] * len(pages)
+        for i, future in futures:
+            try:
+                results[i] = future.result()
+            except Exception as exc:
+                errors[i] = exc
         out = [row for row in results if row is not None]
         if not out:
             first_error = next((err for err in errors if err is not None), None)

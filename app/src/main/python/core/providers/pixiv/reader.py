@@ -34,6 +34,7 @@ import time
 import zipfile
 
 from core import config as config_mod
+from core import disk_cache
 from core.net import KIND_NETWORK, KIND_NOT_FOUND, KIND_UNSUPPORTED, ProviderError
 from core.providers.pixiv.client import (
     PixivClient,
@@ -65,14 +66,19 @@ class PixivAlbum(object):
 
     def __init__(self, conf, album_id):
         from core.online_reader import DEFAULT_PAGE_SIZE, OnlineAlbumError
+        from core import executors
         self._conf = conf if conf is not None else config_mod.load_conf()
         wid = str(album_id or "").strip()
         if not wid:
             raise ValueError("作品 ID 为空")
         self.album_id = wid
         client = PixivClient(self._conf)
-        detail = client.illust_detail(wid)
-        pages = client.illust_pages(wid)
+        # 详情与页面列表并行（均为独立 GET，可同时发出）
+        pool = executors.pool("pixiv-api")
+        f_detail = pool.submit(client.illust_detail, wid)
+        f_pages = pool.submit(client.illust_pages, wid)
+        detail = f_detail.result()
+        pages = f_pages.result()
         self.name = str(detail.get("illustTitle") or detail.get("title") or "")
         self.illust_type = int(detail.get("illustType") or 0)
         self.is_animated = self.illust_type == 2
@@ -152,9 +158,18 @@ class PixivAlbum(object):
                 break
         if not url:
             raise ProviderError(KIND_NOT_FOUND, "该页没有可用的图片地址")
-        data = fetch_image_bytes(self._conf, url)
-        if not data:
-            raise ProviderError(KIND_NETWORK, "图片响应为空")
+        # 在线页缓存：命中内容磁盘缓存（7 天、读取续期）直接返回；R18 落独立私有子目录
+        cache = disk_cache.content_cache()
+        cache_key = "online|pixiv|%s|%d|%s|%s" % (
+            self.album_id, idx, str(self._quality or "regular"), url)
+        cached = cache.get(cache_key, r18=bool(self.is_r18))
+        if cached:
+            data = cached
+        else:
+            data = fetch_image_bytes(self._conf, url)
+            if not data:
+                raise ProviderError(KIND_NETWORK, "图片响应为空")
+            cache.put(cache_key, data, r18=bool(self.is_r18))
         # ``/pages`` 缺尺寸时，用实际图片补齐（Pillow 在 Chaquopy 依赖内）
         if idx not in self._sizes:
             try:
@@ -183,14 +198,31 @@ def _need_id(value, label="动图 ID"):
 
 
 def ugoira_cache_root():
-    """动图缓存根目录（``<app_dir>/cache/ugoira``，应用数据目录下，不污染下载目录）。"""
+    """普通动图缓存根目录（``<app_dir>/cache/ugoira``，应用数据目录下，不污染下载目录）。"""
     root = os.path.join(config_mod.app_dir(), "cache", "ugoira")
     os.makedirs(root, exist_ok=True)
     return root
 
 
-def ugoira_dir(album_id):
-    return os.path.join(ugoira_cache_root(), _need_id(album_id))
+def ugoira_r18_cache_root():
+    """R18 动图缓存根目录：应用内部私有目录 ``filesDir/cache/r18/ugoira``，退出/切号清空。"""
+    root = os.path.join(disk_cache.private_cache_root(), "r18", "ugoira")
+    os.makedirs(root, exist_ok=True)
+    return root
+
+
+def ugoira_dir(album_id, r18=False):
+    root = ugoira_r18_cache_root() if r18 else ugoira_cache_root()
+    return os.path.join(root, _need_id(album_id))
+
+
+def _find_ugoira_dir(album_id):
+    """按 id 在普通与 R18 两个根目录里找已准备好的动图目录；找不到返回 ``None``。"""
+    for r18 in (False, True):
+        directory = ugoira_dir(album_id, r18)
+        if _read_prepared(directory, album_id) is not None:
+            return directory
+    return None
 
 
 def _check_frame_name(name):
@@ -244,11 +276,12 @@ def _read_prepared(directory, album_id):
     return meta
 
 
-def _evict(keep_id, max_items=None):
+def _evict(keep_id, max_items=None, root=None):
     """按最近使用（目录 mtime）淘汰超过上限的动图缓存目录。"""
     if max_items is None:
         max_items = UGOIRA_CACHE_MAX
-    root = ugoira_cache_root()
+    if root is None:
+        root = ugoira_cache_root()
     keep = None
     entries = []
     try:
@@ -283,25 +316,27 @@ def _evict(keep_id, max_items=None):
 
 
 def ugoira_clear_cache(album_id=None):
-    """清动图缓存：传 ``album_id`` 只清该作品，否则清空全部；返回清掉的目录数。"""
+    """清动图缓存：传 ``album_id`` 只清该作品，否则清空全部（含 R18 私有目录）；返回清掉的目录数。"""
     with _ugoira_lock:
-        root = ugoira_cache_root()
+        roots = [ugoira_cache_root(), ugoira_r18_cache_root()]
         removed = 0
         if album_id is not None:
-            target = os.path.join(root, _need_id(album_id))
-            if os.path.isdir(target):
-                shutil.rmtree(target, ignore_errors=True)
-                removed = 1
+            for root in roots:
+                target = os.path.join(root, _need_id(album_id))
+                if os.path.isdir(target):
+                    shutil.rmtree(target, ignore_errors=True)
+                    removed += 1
             return removed
-        try:
-            names = os.listdir(root)
-        except OSError:
-            return 0
-        for name in names:
-            path = os.path.join(root, name)
-            if os.path.isdir(path):
-                shutil.rmtree(path, ignore_errors=True)
-                removed += 1
+        for root in roots:
+            try:
+                names = os.listdir(root)
+            except OSError:
+                continue
+            for name in names:
+                path = os.path.join(root, name)
+                if os.path.isdir(path):
+                    shutil.rmtree(path, ignore_errors=True)
+                    removed += 1
         return removed
 
 
@@ -310,17 +345,20 @@ def ugoira_prepare(conf, album_id):
     wid = _need_id(album_id)
     conf = conf if conf is not None else config_mod.load_conf()
     with _ugoira_lock:
-        directory = ugoira_dir(wid)
-        cached = _read_prepared(directory, wid)
-        if cached is not None:
-            _touch(directory)
-            _evict(wid)
+        existing = _find_ugoira_dir(wid)
+        if existing is not None:
+            cached = _read_prepared(existing, wid)
+            _touch(existing)
+            _evict(wid, root=os.path.dirname(existing))
             return cached
         client = PixivClient(conf)
         detail = client.illust_detail(wid)
         illust_type = int(detail.get("illustType") or 0)
         if illust_type != 2:
             raise ProviderError(KIND_UNSUPPORTED, "该作品不是动图：%s" % wid)
+        is_r18 = int(detail.get("xRestrict") or 0) > 0
+        directory = ugoira_dir(wid, is_r18)
+        cache_root = ugoira_r18_cache_root() if is_r18 else ugoira_cache_root()
         meta = client.ugoira_meta(wid)
         frames = []
         for row in (meta.get("frames") or []):
@@ -381,7 +419,7 @@ def ugoira_prepare(conf, album_id):
             json.dump(payload, handle, ensure_ascii=False)
         os.replace(tmp_path, meta_path)
         _touch(directory)
-        _evict(wid)
+        _evict(wid, root=cache_root)
         return payload
 
 
@@ -396,10 +434,15 @@ def ugoira_gif(album_id, conf=None):
     from PIL import Image
     wid = _need_id(album_id)
     with _ugoira_lock:
-        directory = ugoira_dir(wid)
-        meta = _read_prepared(directory, wid)
-        if meta is None:
+        directory = _find_ugoira_dir(wid)
+        if directory is None:
             meta = ugoira_prepare(conf, wid)
+            directory = _find_ugoira_dir(wid) or ugoira_dir(wid)
+        else:
+            meta = _read_prepared(directory, wid)
+            if meta is None:
+                meta = ugoira_prepare(conf, wid)
+                directory = _find_ugoira_dir(wid) or directory
         frames = meta.get("frames") or []
         frames_real = os.path.realpath(os.path.join(directory, "frames"))
         images = []
@@ -435,7 +478,9 @@ def ugoira_frame(album_id, index, conf=None):
     """读取缓存中的某一帧字节 + 该帧延迟；未准备时抛错（先调 :func:`ugoira_open`）。"""
     wid = _need_id(album_id)
     with _ugoira_lock:
-        directory = ugoira_dir(wid)
+        directory = _find_ugoira_dir(wid)
+        if directory is None:
+            raise ProviderError(KIND_NOT_FOUND, "动图尚未加载，请先打开动图")
         meta = _read_prepared(directory, wid)
         if meta is None:
             raise ProviderError(KIND_NOT_FOUND, "动图尚未加载，请先打开动图")

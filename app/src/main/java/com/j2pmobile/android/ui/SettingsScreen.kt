@@ -57,12 +57,16 @@ import androidx.compose.ui.unit.dp
 import com.j2pmobile.android.ApiBridge
 import com.j2pmobile.android.ApiResult
 import com.j2pmobile.android.AppLocale
+import com.j2pmobile.android.DEFAULT_IMAGE_DISK_CACHE_MB
+import com.j2pmobile.android.IMAGE_DISK_CACHE_OPTIONS_MB
 import com.j2pmobile.android.LogBridge
+import com.j2pmobile.android.NetConfig
 import com.j2pmobile.android.PixivExportBackupData
 import com.j2pmobile.android.Platform
 import com.j2pmobile.android.R
 import com.j2pmobile.android.Updater
 import com.j2pmobile.android.forceRestart
+import com.j2pmobile.android.ui.components.trimImageDiskCache
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.io.File
@@ -112,6 +116,7 @@ fun SettingsScreen(
     var updateChannel by remember { mutableStateOf(Updater.CHANNEL_STABLE) }
     var autoUpdate by remember { mutableStateOf(false) }
     var previewPages by remember { mutableStateOf(true) }
+    var imageDiskCacheMb by remember { mutableStateOf(DEFAULT_IMAGE_DISK_CACHE_MB) }
 
     var statusRes by remember { mutableStateOf(R.string.status_ready) }
     var statusArg by remember { mutableStateOf<String?>(null) }
@@ -164,6 +169,17 @@ fun SettingsScreen(
             updateChannel = app.optString("update_channel").ifEmpty { Updater.CHANNEL_STABLE }
             autoUpdate = app.optBoolean("auto_update", false)
             previewPages = app.optBoolean("preview_pages", true)
+        }
+        val cachedMb = result.optJSONObject("config")
+            ?.optJSONObject("providers")
+            ?.optJSONObject("pixiv")
+            ?.optJSONObject("cache")
+            ?.optInt("image_disk_mb", NetConfig.imageDiskCacheMb)
+            ?: NetConfig.imageDiskCacheMb
+        imageDiskCacheMb = if (cachedMb in IMAGE_DISK_CACHE_OPTIONS_MB) {
+            cachedMb
+        } else {
+            DEFAULT_IMAGE_DISK_CACHE_MB
         }
     }
 
@@ -526,6 +542,44 @@ fun SettingsScreen(
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+        // 图片磁盘缓存上限（2026-12-27 #23 口径：256 / 512 / 1024MB，默认 512MB）
+        Text(
+            text = stringResource(R.string.label_image_disk_cache),
+            style = MaterialTheme.typography.bodyMedium,
+            modifier = Modifier.padding(top = 4.dp),
+        )
+        Text(
+            text = stringResource(R.string.desc_image_disk_cache),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            IMAGE_DISK_CACHE_OPTIONS_MB.forEach { mb ->
+                ChoiceButton(
+                    text = stringResource(R.string.cache_size_mb, mb),
+                    selected = imageDiskCacheMb == mb,
+                    onClick = {
+                        if (imageDiskCacheMb == mb) return@ChoiceButton
+                        imageDiskCacheMb = mb
+                        val patch = JSONObject().put(
+                            "providers",
+                            JSONObject().put(
+                                "pixiv",
+                                JSONObject().put("cache", JSONObject().put("image_disk_mb", mb)),
+                            ),
+                        )
+                        persist(patch) {
+                            trimImageDiskCache()
+                            setStatus(
+                                R.string.status_image_disk_cache,
+                                StatusKind.OK,
+                                mb.toString(),
+                            )
+                        }
+                    },
+                )
+            }
+        }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(
                 onClick = {

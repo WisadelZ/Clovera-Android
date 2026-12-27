@@ -556,8 +556,9 @@ def pixiv_login_commit(cookie_header):
     try:
         from core.providers.pixiv import auth as pixiv_auth
         result = pixiv_auth.login_commit(str(cookie_header or ""))
-        # 重新提交登录后清掉上一个账号的服务端书签缓存（Task 3.7.3）
+        # 重新提交登录后清掉上一个账号的服务端书签缓存与 R18 / API 缓存（Task 3.7.3）
         _clear_server_bookmark_cache()
+        _clear_pixiv_session_caches(all_api=True)
         return _ok(**result)
     except Exception as exc:
         return _fail(exc)
@@ -577,34 +578,96 @@ def pixiv_logout():
     try:
         from core.providers.pixiv import auth as pixiv_auth
         result = pixiv_auth.logout()
-        # 退出登录同时清掉服务端书签缓存（Task 3.7.3，防换号串数据）
+        # 退出登录同时清掉服务端书签缓存与 R18 / API 缓存（Task 3.7.3，防换号串数据）
         _clear_server_bookmark_cache()
+        _clear_pixiv_session_caches(all_api=True)
         return _ok(**result)
     except Exception as exc:
         return _fail(exc)
 
 
-def pixiv_self_home():
+# Pixiv 个人首页 / 插画主页的进程内 SWR 缓存与在途去重（2026-12-27 #19/#20）
+_SELF_HOME_TTL_SECONDS = 60
+_SELF_HOME_LOCK = threading.Lock()
+_self_home_cache = {}       # uid -> (fetched_at, data_dict)
+_self_home_inflight = {}    # uid -> (future_me, future_profile)
+
+_HOME_ILLUST_TTL_SECONDS = 300   # 推荐流 SWR TTL 2–5min（口径取 5min）
+_HOME_ILLUST_LOCK = threading.Lock()
+_home_illust_cache = {}     # identity -> (fetched_at, data_dict)
+_home_illust_refreshing = set()  # identity 在途后台刷新去重
+
+
+def _clear_pixiv_session_caches(all_api=False):
+    """退出登录 / 切号：清 R18 私有缓存与（可选）全部 Pixiv 内存/磁盘缓存。"""
+    try:
+        from core import disk_cache
+        disk_cache.content_cache().clear(r18=True)
+    except Exception:
+        pass
+    try:
+        from core.providers.pixiv import reader as pixiv_reader
+        import shutil as _shutil
+        _shutil.rmtree(pixiv_reader.ugoira_r18_cache_root(), ignore_errors=True)
+    except Exception:
+        pass
+    if all_api:
+        try:
+            from core import disk_cache
+            disk_cache.api_cache().clear()
+        except Exception:
+            pass
+        with _SELF_HOME_LOCK:
+            _self_home_cache.clear()
+            _self_home_inflight.clear()
+        with _HOME_ILLUST_LOCK:
+            _home_illust_cache.clear()
+            _home_illust_refreshing.clear()
+        try:
+            _preview_cache.clear()
+        except Exception:
+            pass
+
+
+def pixiv_self_home(fresh=False):
     """Pixiv 个人首页资料（Task 3.6）：``/ajax/user/self`` 摘要 + 自己的 ``user/{self}?full=1``。
 
-    未登录或登录失效由 ``_pixiv_uid`` 判定；用户摘要与完整资料并行请求。
+    未登录或登录失效由 ``_pixiv_uid`` 判定；用户摘要与完整资料并行请求（常驻线程池），
+    进程内 60s TTL 缓存并做在途去重（并发调用只发一轮请求）；``fresh=True`` 跳过缓存强制联网。
     """
     try:
-        from concurrent.futures import ThreadPoolExecutor
+        from core import executors
         from core.net import ProviderError, KIND_AUTH
         client = _provider("pixiv").client(config.load_conf())
         uid = _pixiv_uid(client)
         if not uid:
             raise ProviderError(KIND_AUTH, "需要登录 Pixiv")
-        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="pixiv-self") as pool:
-            f_me = pool.submit(client.user_self)
-            f_profile = pool.submit(client.user_info, uid, 1)
+        if not fresh:
+            with _SELF_HOME_LOCK:
+                cached = _self_home_cache.get(uid)
+                if cached and (time.time() - cached[0]) <= _SELF_HOME_TTL_SECONDS:
+                    return _ok(**cached[1])
+        with _SELF_HOME_LOCK:
+            pair = _self_home_inflight.get(uid)
+            if pair is None:
+                f_me = executors.submit("pixiv-api", client.user_self)
+                f_profile = executors.submit("pixiv-api", client.user_info, uid, 1)
+                pair = (f_me, f_profile)
+                _self_home_inflight[uid] = pair
+        try:
             try:
-                me = f_me.result() or {}
+                me = pair[0].result() or {}
             except Exception:
                 me = {}
-            profile = f_profile.result()
-        return _ok(user=me, profile=_jsonable(profile), source="pixiv")
+            profile = pair[1].result()
+            data = {"user": me, "profile": _jsonable(profile), "source": "pixiv"}
+        finally:
+            with _SELF_HOME_LOCK:
+                if _self_home_inflight.get(uid) is pair:
+                    _self_home_inflight.pop(uid, None)
+        with _SELF_HOME_LOCK:
+            _self_home_cache[uid] = (time.time(), data)
+        return _ok(**data)
     except Exception as exc:
         return _fail(exc)
 
@@ -1336,73 +1399,139 @@ def pixiv_search_tags(tag):
         return _fail(exc)
 
 
-def pixiv_home_illust():
-    """探索页插画主页数据：日榜（前 50）+ 推荐 10 条 + 热门/推荐标签。
+def _home_illust_identity(client):
+    """插画主页缓存身份：登录态取 uid（账号隔离），匿名返回空串。"""
+    if getattr(client, "cookie_header", ""):
+        try:
+            return _pixiv_uid(client)
+        except Exception:
+            return ""
+    return ""
 
-    登录态（2026-12-27 登录态实测）：``discovery/artworks`` 替换「为你推荐」（数据在
-    ``body.thumbnails.illust``，10 条约 0.8s）；``top/illust`` 虽可用但一次返回约 600+ 条、
-    1.7MB、约 7s，移动端首页不拉取，顶部流仍用日榜。榜单 / 个性化推荐 / 搜索建议三路并行，
-    任一失败静默回退匿名拼装；响应带 ``personalized`` 与 ``identity`` 供界面区分身份与作废缓存。
+
+def _home_illust_ranking(client, fresh=False):
+    """榜单区块：失败静默返回 ``None``（由上层拼成空区块）。"""
+    try:
+        return client.ranking(content="illust", mode="daily", p=1, fresh=fresh)
+    except Exception:
+        return None
+
+
+def _home_illust_recommend(client, identity, fresh=False):
+    """推荐流：登录态优先官方个性化流，失败 / 匿名回退 ``illust/discovery``。"""
+    if identity:
+        try:
+            got = client.discovery_artworks(mode="all", limit=10, fresh=fresh) or None
+            if got is not None:
+                return got, True
+        except Exception:
+            pass
+    try:
+        return client.illust_discovery(mode="all", limit=10, fresh=fresh) or [], False
+    except Exception:
+        return [], False
+
+
+def _home_illust_suggestion(client, fresh=False):
+    try:
+        return client.search_suggestion("", fresh=fresh) or {}
+    except Exception:
+        return {}
+
+
+def _home_illust_payload(ranking, recommend, suggestion, personalized, identity):
+    ranking_block = {
+        "date": str(((ranking.extra if ranking else None) or {}).get("date") or ""),
+        "date_range_text": str(((ranking.extra if ranking else None) or {}).get("date_range_text") or ""),
+        "items": [_work_json(item) for item in (ranking.items if ranking else [])],
+        "total": int((ranking.total if ranking else 0) or 0),
+    }
+    popular_tags = [row["tag"] for row in (suggestion.get("popular_tags", {}).get("illust") or []) if row.get("tag")]
+    recommend_tags = [row["tag"] for row in (suggestion.get("recommend_tags", {}).get("illust") or []) if row.get("tag")]
+    return {
+        "ranking": ranking_block,
+        "recommend": [_work_json(item) for item in recommend],
+        "tags": {"popular": popular_tags, "recommend": recommend_tags},
+        "personalized": bool(personalized),
+        "identity": identity,
+        "source": "pixiv",
+    }
+
+
+def _schedule_home_illust_refresh(client, identity):
+    """内存缓存过期后的后台 SWR 刷新（在途去重；失败保留旧数据）。"""
+    from core import executors
+    with _HOME_ILLUST_LOCK:
+        if identity in _home_illust_refreshing:
+            return
+        _home_illust_refreshing.add(identity)
+
+    def _job():
+        try:
+            pool = executors.pool("pixiv-api")
+            f_ranking = pool.submit(_home_illust_ranking, client, False)
+            f_recommend = pool.submit(_home_illust_recommend, client, identity, True)
+            f_suggest = pool.submit(_home_illust_suggestion, client, False)
+            recommend, personalized = f_recommend.result()
+            payload = _home_illust_payload(
+                f_ranking.result(), recommend, f_suggest.result(), personalized, identity)
+            with _HOME_ILLUST_LOCK:
+                _home_illust_cache[identity] = (time.time(), payload)
+        except Exception:
+            pass
+        finally:
+            with _HOME_ILLUST_LOCK:
+                _home_illust_refreshing.discard(identity)
+
+    try:
+        executors.submit("pixiv-bg", _job)
+    except Exception:
+        with _HOME_ILLUST_LOCK:
+            _home_illust_refreshing.discard(identity)
+
+
+def pixiv_home_illust(fresh=False, only_recommend=False):
+    """探索页插画主页数据：日榜（前 50）+ 推荐 10 条 + 热门/推荐标签（2026-12-27 #19）。
+
+    - 常驻线程池并行：榜单 / 推荐 / 搜索建议同时发出；匿名 ``illust/discovery`` 并入同一批次，
+      不再等其它请求结束后串行回退；
+    - 进程内 SWR 缓存（TTL 5min）按登录身份隔离：过期先返回旧数据并后台静默刷新，
+      刷新失败保留旧缓存；``fresh=True`` 同步强制联网（失败抛出，由界面保留旧数据并提示）；
+    - ``only_recommend=True``（点「换一批」）：只请求推荐流并更新缓存中的推荐与身份，
+      榜单与标签沿用缓存，返回完整缓存载荷。
     """
     try:
-        from concurrent.futures import ThreadPoolExecutor
+        from core import executors
         client = _provider("pixiv").client(config.load_conf())
-        identity = ""
-        if getattr(client, "cookie_header", ""):
-            try:
-                identity = _pixiv_uid(client)
-            except Exception:
-                identity = ""
-
-        def _ranking():
-            try:
-                return client.ranking(content="illust", mode="daily", p=1)
-            except Exception:
-                return None
-
-        def _discover():
-            if not identity:
-                return None
-            try:
-                return client.discovery_artworks(mode="all", limit=10) or None
-            except Exception:
-                return None
-
-        def _suggest():
-            try:
-                return client.search_suggestion("") or {}
-            except Exception:
-                return {}
-
-        with ThreadPoolExecutor(max_workers=3, thread_name_prefix="pixiv-home") as pool:
-            f_ranking = pool.submit(_ranking)
-            f_discover = pool.submit(_discover)
-            f_suggest = pool.submit(_suggest)
-            ranking = f_ranking.result()
-            recommend = f_discover.result()
-            suggestion = f_suggest.result()
-        personalized = recommend is not None
-        if recommend is None:
-            try:
-                recommend = client.illust_discovery(mode="all", limit=10)
-            except Exception:
-                recommend = []
-        ranking_block = {
-            "date": str(((ranking.extra if ranking else None) or {}).get("date") or ""),
-            "date_range_text": str(((ranking.extra if ranking else None) or {}).get("date_range_text") or ""),
-            "items": [_work_json(item) for item in (ranking.items if ranking else [])],
-            "total": int((ranking.total if ranking else 0) or 0),
-        }
-        popular_tags = [row["tag"] for row in (suggestion.get("popular_tags", {}).get("illust") or []) if row.get("tag")]
-        recommend_tags = [row["tag"] for row in (suggestion.get("recommend_tags", {}).get("illust") or []) if row.get("tag")]
-        return _ok(
-            ranking=ranking_block,
-            recommend=[_work_json(item) for item in recommend],
-            tags={"popular": popular_tags, "recommend": recommend_tags},
-            personalized=personalized,
-            identity=identity,
-            source="pixiv",
-        )
+        identity = _home_illust_identity(client)
+        now = time.time()
+        with _HOME_ILLUST_LOCK:
+            cached = _home_illust_cache.get(identity)
+        if cached is not None and not fresh:
+            if (now - cached[0]) <= _HOME_ILLUST_TTL_SECONDS:
+                return _ok(**cached[1])
+            _schedule_home_illust_refresh(client, identity)
+            return _ok(**cached[1])
+        if only_recommend and cached is not None:
+            recommend, personalized = _home_illust_recommend(client, identity, fresh=True)
+            payload = dict(cached[1])
+            payload["recommend"] = [_work_json(item) for item in recommend]
+            payload["personalized"] = bool(personalized)
+            payload["identity"] = identity
+            with _HOME_ILLUST_LOCK:
+                _home_illust_cache[identity] = (time.time(), payload)
+            return _ok(**payload)
+        pool = executors.pool("pixiv-api")
+        f_ranking = pool.submit(_home_illust_ranking, client, bool(fresh))
+        f_recommend = pool.submit(_home_illust_recommend, client, identity, bool(fresh))
+        f_suggest = pool.submit(_home_illust_suggestion, client, False)
+        ranking = f_ranking.result()
+        recommend, personalized = f_recommend.result()
+        suggestion = f_suggest.result()
+        payload = _home_illust_payload(ranking, recommend, suggestion, personalized, identity)
+        with _HOME_ILLUST_LOCK:
+            _home_illust_cache[identity] = (time.time(), payload)
+        return _ok(**payload)
     except Exception as exc:
         return _fail(exc)
 
@@ -1664,14 +1793,39 @@ def import_config_text(text):
 
 
 def clear_cache():
-    """清掉运行期内存缓存（检索页缓存 + 详情预览图字节）。
+    """清掉运行期与磁盘缓存的所有层（设置页「清除缓存」入口）。
 
-    不影响登录状态、配置与下载任务（与桌面版 `clear_cache` 的语义一致）；
-    Kotlin 侧的封面 / 头像缓存由界面自己清。
+    覆盖：检索 / 榜单库页缓存、详情预览、章节标题、在线章节列表、动图缓存、
+    API JSON 磁盘缓存（64MB）与内容/页磁盘缓存（1GB，含 R18 子目录）。
+    不影响登录状态、配置与下载任务；Kotlin 侧的封面 / 头像 / 页面缓存由界面自己清。
     """
     try:
         _search_cache.clear()
+        _ranking_cache.clear()
         _preview_cache.clear()
+        _chapter_title_cache.clear()
+        try:
+            from core.online_reader import clear_rows_cache
+            clear_rows_cache()
+        except Exception:
+            pass
+        try:
+            from core.providers.pixiv import reader as pixiv_reader
+            pixiv_reader.ugoira_clear_cache()
+        except Exception:
+            pass
+        try:
+            from core import disk_cache
+            disk_cache.api_cache().clear()
+            disk_cache.content_cache().clear()
+        except Exception:
+            pass
+        with _SELF_HOME_LOCK:
+            _self_home_cache.clear()
+            _self_home_inflight.clear()
+        with _HOME_ILLUST_LOCK:
+            _home_illust_cache.clear()
+            _home_illust_refreshing.clear()
         return _ok()
     except Exception as exc:
         return _fail(exc)
@@ -2241,9 +2395,11 @@ def comment_warmup():
 
 
 def album_preview(album_id, source="jm"):
-    """取本子第一话的前几页预览（解码 + 解扰走平台层），缓存字节并只回传每页尺寸。
+    """取本子第一话的预览元数据（每页尺寸）。
 
-    图片字节留待 :func:`album_preview_page` 逐页取，避免一次调用传几 MB。
+    禁漫（旧口径）：前几页图片字节缓存在 Python 内存里，由 :func:`album_preview_page` 逐页取回。
+    Pixiv（2026-12-27 #7 逐页流式）：本接口只返回**全部页**的宽高（不下载图），
+    :func:`album_preview_page` 按页按需取原图并落内容磁盘缓存；首屏优先、其余由界面后台预取。
     ``source`` 缺省 ``jm``。
     """
     try:
@@ -2251,6 +2407,15 @@ def album_preview(album_id, source="jm"):
         if not aid:
             raise ValueError("本子 ID 为空")
         provider = _provider(source)
+        if str(source or "").strip().lower() == "pixiv":
+            metas = provider.preview_metas(aid, conf=config.load_conf())
+            _cache_preview(_preview_key(source, aid), {
+                "lazy": True, "source": "pixiv", "id": aid, "metas": metas,
+            })
+            return _ok(pages=[
+                {"width": int(meta.get("width") or 0), "height": int(meta.get("height") or 0)}
+                for meta in metas
+            ])
         pages = provider.preview_pages(aid, conf=config.load_conf())
         _cache_preview(_preview_key(source, aid), pages)
         return _ok(pages=[
@@ -2261,12 +2426,34 @@ def album_preview(album_id, source="jm"):
         return _fail(exc)
 
 
-def album_preview_page(album_id, index, source="jm"):
-    """回传第 index 页预览图的 base64 与尺寸（逐页取，调用方负责解码）。``source`` 缺省 ``jm``。"""
+def album_preview_page(album_id, index, source="jm", r18=False):
+    """回传第 index 页预览图的 base64 与尺寸（逐页取，调用方负责解码）。``source`` 缺省 ``jm``。
+
+    Pixiv 为逐页懒取：命中内容磁盘缓存直接返回，否则按需下载原图并落盘（``r18`` 指定落 R18 子目录）；
+    禁漫沿用内存预览缓存。
+    """
     try:
         aid = str(album_id or "").strip()
         key = _preview_key(source, aid)
-        pages = _preview_cache.get(key)
+        entry = _preview_cache.get(key)
+        pages = entry
+        if isinstance(entry, dict) and entry.get("lazy"):
+            metas = entry.get("metas") or []
+            provider = _provider(source)
+            data = provider.preview_page_bytes(
+                aid, int(index), conf=config.load_conf(), r18=bool(r18))
+            meta = metas[int(index)] if 0 <= int(index) < len(metas) else {}
+            return _ok(
+                data=base64.b64encode(data).decode("ascii"),
+                width=int(meta.get("width") or 0),
+                height=int(meta.get("height") or 0),
+            )
+        if str(source or "").strip().lower() == "pixiv" and not pages:
+            # 进程重启或预览描述被淘汰后仍可按需取 Pixiv 单页（尺寸以界面已缓存的元数据为准）
+            provider = _provider(source)
+            data = provider.preview_page_bytes(
+                aid, int(index), conf=config.load_conf(), r18=bool(r18))
+            return _ok(data=base64.b64encode(data).decode("ascii"), width=0, height=0)
         if not pages:
             raise ValueError("预览尚未加载")
         # 读一次就当成「最近使用」：把它挪到末尾，淘汰时不会先丢它

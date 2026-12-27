@@ -1234,14 +1234,15 @@ object ApiBridge {
             ApiResult.Ok(pages)
         }
 
-    /** 取第 index 页预览图的字节（Python 侧回传 base64，这里解成 JPEG 字节）。 */
+    /** 取第 index 页预览图的字节（Python 侧回传 base64，这里解成图片字节）。 */
     suspend fun albumPreviewPage(
         albumId: String,
         index: Int,
         source: String = "jm",
+        r18: Boolean = false,
     ): ApiResult<PreviewImage> =
         withContext(Dispatchers.IO) {
-            val result = PythonBridge.call("album_preview_page", albumId, index, source)
+            val result = PythonBridge.call("album_preview_page", albumId, index, source, r18)
             if (!result.optBoolean("ok")) {
                 return@withContext result.toErr(source)
             }
@@ -2477,9 +2478,17 @@ object ApiBridge {
             ApiResult.Ok(result.toPixivSearchTagsData())
         }
 
-    /** 探索页·插画主页：日榜（前 50）+ 随机推荐 10 条 + 热门/推荐标签。 */
-    suspend fun pixivHomeIllust(): ApiResult<PixivHomeIllustData> = withContext(Dispatchers.IO) {
-        val result = PythonBridge.call("pixiv_home_illust")
+    /**
+     * 探索页·插画主页：日榜（前 50）+ 推荐 10 条 + 热门/推荐标签。
+     *
+     * [fresh] 为 true 时同步强制联网（失败返回 Err，界面保留旧数据）；
+     * [onlyRecommend] 为 true 时只刷新推荐流（「换一批」），榜单与标签沿用缓存。
+     */
+    suspend fun pixivHomeIllust(
+        fresh: Boolean = false,
+        onlyRecommend: Boolean = false,
+    ): ApiResult<PixivHomeIllustData> = withContext(Dispatchers.IO) {
+        val result = PythonBridge.call("pixiv_home_illust", fresh, onlyRecommend)
         if (!result.optBoolean("ok")) return@withContext result.toErr("pixiv")
         ApiResult.Ok(result.toPixivHomeIllustData())
     }
@@ -2580,10 +2589,10 @@ object ApiBridge {
 
     /**
      * Pixiv 个人首页资料（Task 3.6）：`/ajax/user/self` 摘要 + 自己的 `user/{self}?full=1`。
-     * 未登录 / 登录失效返回 `auth_required`。
+     * 未登录 / 登录失效返回 `auth_required`。[fresh] 为 true 时跳过 Python 侧 60s 内存缓存。
      */
-    suspend fun pixivSelfHome(): ApiResult<UserProfile> = withContext(Dispatchers.IO) {
-        val result = PythonBridge.call("pixiv_self_home")
+    suspend fun pixivSelfHome(fresh: Boolean = false): ApiResult<UserProfile> = withContext(Dispatchers.IO) {
+        val result = PythonBridge.call("pixiv_self_home", fresh)
         if (!result.optBoolean("ok")) return@withContext result.toErr("pixiv")
         val user = result.optJSONObject("user")
         val profile = result.optJSONObject("profile")

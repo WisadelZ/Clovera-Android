@@ -174,7 +174,7 @@ import kotlin.math.roundToInt
  * 要比预取窗口大一些，否则刚预取好的下一页会在显示前就被淘汰掉。8 页 ≈ 73 MB 常驻，
  * 是「翻页不空白」与手机内存之间的折中；嫌占内存可下调 [READER_CONCURRENCY] 与它。
  */
-private const val MAX_CACHED_PAGES = 8
+private const val MAX_CACHED_PAGES = 12
 
 /**
  * 原始图片字节（未解码）的缓存上限：**按页数**与**按字节**双上限，先到先削。
@@ -199,16 +199,19 @@ private const val DEFAULT_ASPECT = 0.707f
  * 又不会让 6 张 9 MB 的位图同时压在内存里（不走配置里的 `thread_image`：那是下载
  * 落盘的并发，量级与这里不同）。
  */
-private const val READER_CONCURRENCY = 8
+private const val READER_CONCURRENCY = 12
+
+/** 弱网（单页取图超过 [SLOW_FETCH_MS]）时的并发：减半避免多路互相拖慢。 */
+private const val READER_CONCURRENCY_WEAK = 6
 
 /** 翻页后**向前**（下一页方向）预取的页数：保证连续下滑时下面几屏已经就绪。 */
-private const val PREFETCH_AHEAD = 3
+private const val PREFETCH_AHEAD = 5
 
 /** 向后（已读过的方向）保留的页数：往回滚时不用重新等。 */
-private const val PREFETCH_BEHIND = 2
+private const val PREFETCH_BEHIND = 3
 
-/** 首次进入一次铺够的页数（6~10 张）：避免逐张加载时一屏一屏的空白感。 */
-private const val INITIAL_PREFETCH = 8
+/** 首次进入一次铺够的页数（2026-12-27 口径 8→10）：避免逐张加载时一屏一屏的空白感。 */
+private const val INITIAL_PREFETCH = 10
 
 /**
  * 「空闲超额预取」的**硬上限**：页面静止后最多往后连续取到这么多页。
@@ -490,6 +493,7 @@ class ReaderState {
     private val pending = mutableSetOf<Int>()
     private val queued = mutableSetOf<Int>()
     private val gate = Semaphore(READER_CONCURRENCY)
+    private val weakGate = Semaphore(READER_CONCURRENCY_WEAK)
 
     /** 最近的聚焦页（预取窗口的锚点），淘汰缓存时按它取「离得最远」的页。 */
     private var center = 0
@@ -651,7 +655,9 @@ class ReaderState {
         if (index !in 0 until pageCount) return
         if (bitmaps.containsKey(index) || !pending.add(index)) return
         try {
-            gate.withPermit {
+            // 弱网（上一页耗时超过阈值）时并发减半
+            val activeGate = if (lastFetchMillis > SLOW_FETCH_MS) weakGate else gate
+            activeGate.withPermit {
                 if (stale?.invoke() == true) return
                 // 【省流量的关键】原始字节已在缓存里：只做本地解码，不再联网 / 读盘。
                 // 快速翻过几十页再翻回来时走的就是这条路径。

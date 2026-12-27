@@ -66,6 +66,7 @@ import com.j2pmobile.android.R
 import com.j2pmobile.android.UserProfile
 import com.j2pmobile.android.ui.components.CoverImage
 import com.j2pmobile.android.ui.components.coverTargetPx
+import kotlinx.coroutines.async
 
 /** Pixiv 个人首页（Task 3.6）四态。 */
 sealed interface PixivUserHomeLoad {
@@ -116,13 +117,16 @@ fun PixivUserHomeScreen(
         PixivSession.hydrateLocal()
         val cachedHome = PixivSession.home
         if (cachedHome != null) load = PixivUserHomeLoad.Loaded(cachedHome)
-        val state = PixivSession.refreshLogin(force = reloadKey > 0)
+        // 登录校验与个人资料并行（冷启动不再串行等探针 + self + home 三个 RTT）
+        val verifyLogin = async { PixivSession.refreshLogin(force = reloadKey > 0) }
+        val fetchHome = async { PixivSession.refreshHome(force = reloadKey > 0) }
+        val state = verifyLogin.await()
         if (state == null || !state.loggedIn || state.expired) {
             load = PixivUserHomeLoad.LoggedOut
             PixivSession.invalidateHome()
             return@LaunchedEffect
         }
-        when (val home = PixivSession.refreshHome(force = true)) {
+        when (val home = fetchHome.await()) {
             is ApiResult.Ok -> load = PixivUserHomeLoad.Loaded(home.value)
             is ApiResult.Err -> {
                 if (home.code == "auth_required") {
@@ -135,6 +139,12 @@ fun PixivUserHomeScreen(
                 }
             }
         }
+    }
+
+    // SWR 后台刷新完成后同步页面状态（旧缓存已在首帧显示；出错态不被覆盖，等用户重试）
+    LaunchedEffect(PixivSession.home) {
+        val latest = PixivSession.home ?: return@LaunchedEffect
+        if (load !is PixivUserHomeLoad.Error) load = PixivUserHomeLoad.Loaded(latest)
     }
 
     var premiumNotice by remember { mutableStateOf(false) }

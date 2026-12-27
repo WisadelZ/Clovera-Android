@@ -381,7 +381,7 @@
     <string name="desc_account_settings">启动时读取已保存的登录状态：未登录不做任何事；已登录则自动尝试签到，只有签到成功才写入日志，失败或当天已签到都不打扰。</string>
     <string name="switch_auto_login">自动登录并签到</string>
     <string name="section_cache">缓存管理</string>
-    <string name="desc_cache">清除软件运行期间产生的内存缓存（封面、搜索结果、收藏预览、头像等）。不会退出登录，也不影响已保存的配置与下载任务。</string>
+    <string name="desc_cache">清除运行期与磁盘缓存（封面、搜索结果、收藏预览、头像、API JSON 缓存、内容/页缓存等）。不会退出登录，也不影响已保存的配置与下载任务。</string>
 
     <!-- 设置：浏览 -->
     <string name="section_browse">浏览设置</string>
@@ -437,6 +437,10 @@
     <string name="update_notification_downloading">正在下载 v%1$s...</string>
     <string name="btn_clear_cache">清除缓存</string>
     <string name="status_cache_cleared">缓存已清除</string>
+    <string name="label_image_disk_cache">图片磁盘缓存上限</string>
+    <string name="desc_image_disk_cache">缓存封面与头像可占用的最大空间。超出后按最久未用优先清理；头像保留 30 天，封面保留 14 天。</string>
+    <string name="cache_size_mb">%1$d MB</string>
+    <string name="status_image_disk_cache">图片磁盘缓存上限已设为 %1$s MB</string>
     <string name="status_exported">配置已导出到 %1$s</string>
     <string name="status_export_canceled">已取消导出</string>
     <string name="status_export_failed">配置导出失败：%1$s</string>

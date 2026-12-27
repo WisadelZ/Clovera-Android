@@ -424,6 +424,36 @@ fun ArtistScreen(
                 loadMore()
             }
         }
+
+        // 空闲预取：屏幕静止后往后预取最多 3 页（按 offset 推算页号；只预热缓存不改界面状态）
+        val feedLimit = state.feedLimit(allWorks)
+        val loadedPages = (feed.offset / feedLimit.coerceAtLeast(1)).coerceAtLeast(1)
+        IdleListPrefetch(
+            currentPage = loadedPages,
+            totalPages = if (feed.hasMore) loadedPages + 3 else loadedPages,
+            ready = !feed.loading && !feed.loadingMore && feed.loadMoreError == null &&
+                feed.items.isNotEmpty(),
+            fetchPage = { page ->
+                val delta = page - loadedPages
+                if (delta <= 0) {
+                    null
+                } else {
+                    val nextOffset = feed.offset + (delta - 1) * feedLimit
+                    when (
+                        val result = ApiBridge.pixivArtistWorks(
+                            uid = state.uid,
+                            category = state.feedCategory(allWorks),
+                            tag = feed.tag,
+                            offset = nextOffset,
+                            limit = feedLimit,
+                        )
+                    ) {
+                        is ApiResult.Ok -> result.value.items
+                        is ApiResult.Err -> null
+                    }
+                }
+            },
+        )
     }
 
     BackHandler(enabled = showProfile) { showProfile = false }

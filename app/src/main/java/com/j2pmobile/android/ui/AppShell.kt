@@ -149,6 +149,13 @@ fun AppShell(
     val pixivNewWorks = remember { PixivNewWorksState() }
     val ranking = remember { RankingState() }
     val artist = remember { ArtistState() }
+    // 写操作 / 切号 / 清除缓存后失效 Pixiv 跨页列表缓存（书签·收藏·新作·关注粉丝）
+    val invalidatePixivListCaches: () -> Unit = {
+        pixivBookmarks.reset(pixivBookmarks.kind)
+        pixivCollection.reset()
+        pixivNewWorks.reset()
+        pixivUserList.reset(pixivUserList.uid, pixivUserList.kind)
+    }
     // 本地状态标记（已下载/已读/已收藏）+ 「隐藏已下载」共用开关（持久化）
     val workStates = remember { LocalWorkStatesStore() }
     var hideDownloaded by remember { mutableStateOf(HideDownloadedPref.read(context)) }
@@ -1049,7 +1056,10 @@ fun AppShell(
                         hideDownloaded = hideDownloaded,
                         onSfwBlockedCancel = { popPage() },
                         onPixivError = reportPixivError,
-                        onLocalStatesChanged = { scope.launch { workStates.refresh() } },
+                        onLocalStatesChanged = {
+                            scope.launch { workStates.refresh() }
+                            invalidatePixivListCaches()
+                        },
                         onOpenComments = { kind, id -> openPixivComments(kind, id) },
                     )
 
@@ -1065,7 +1075,7 @@ fun AppShell(
                         onPixivError = reportPixivError,
                         onOpenFollowing = {
                             // Task 3.9：画师页「N 已关注」→ 该画师的关注列表（主人裁决 2026-12-25 接通）
-                            pixivUserList.reset(uid = artist.uid, kind = "following")
+                            pixivUserList.open(uid = artist.uid, kind = "following")
                             stack = stack + AppRoute.PixivFollowing
                         },
                     )
@@ -1081,7 +1091,7 @@ fun AppShell(
                         onToggleHideDownloaded = onToggleHideDownloaded,
                         onPixivError = reportPixivError,
                         onOpenFollowing = {
-                            pixivUserList.reset(uid = artist.uid, kind = "following")
+                            pixivUserList.open(uid = artist.uid, kind = "following")
                             stack = stack + AppRoute.PixivFollowing
                         },
                     )
@@ -1102,7 +1112,10 @@ fun AppShell(
                         hideDownloaded = hideDownloaded,
                         onSfwBlockedCancel = { popPage() },
                         onPixivError = reportPixivError,
-                        onLocalStatesChanged = { scope.launch { workStates.refresh() } },
+                        onLocalStatesChanged = {
+                            scope.launch { workStates.refresh() }
+                            invalidatePixivListCaches()
+                        },
                         onOpenComments = { kind, id -> openPixivComments(kind, id) },
                     )
 
@@ -1190,30 +1203,30 @@ fun AppShell(
                     AppRoute.PixivUserHome -> PixivUserHomeScreen(
                         onOpenArtist = { uid -> openArtist(uid) },
                         onOpenNewWorks = {
-                            // Task 3.10：进入新作关注流时重置为默认（插画 / 全部）并重新加载
-                            pixivNewWorks.reset()
+                            // Task 3.10：#23 跨页复用——同入口已有结果时直接复用，失效后再重载
+                            pixivNewWorks.open()
                             stack = stack + AppRoute.PixivNewWorks
                         },
                         onOpenCollection = {
                             // 收藏 = 插画·漫画服务端书签（只显示插画·漫画列表，不混排小说）
                             bookmarkLockKind = MediaKind.ILLUST
-                            pixivBookmarks.reset(MediaKind.ILLUST)
+                            pixivBookmarks.open(MediaKind.ILLUST)
                             stack = stack + AppRoute.PixivBookmarks
                         },
                         onOpenBookmarks = {
                             // 书签 = 小说服务端书签（只显示小说列表，不混排插画·漫画）
                             bookmarkLockKind = MediaKind.NOVEL
-                            pixivBookmarks.reset(MediaKind.NOVEL)
+                            pixivBookmarks.open(MediaKind.NOVEL)
                             stack = stack + AppRoute.PixivBookmarks
                         },
                         onOpenFollowing = {
                             // Task 3.9：个人首页「关注」→ 当前登录用户的关注列表
-                            pixivUserList.reset(uid = "", kind = "following")
+                            pixivUserList.open(uid = "", kind = "following")
                             stack = stack + AppRoute.PixivFollowing
                         },
                         onOpenFollowers = {
                             // Task 3.9：个人首页「粉丝」→ 当前登录用户的粉丝列表
-                            pixivUserList.reset(uid = "", kind = "followers")
+                            pixivUserList.open(uid = "", kind = "followers")
                             stack = stack + AppRoute.PixivFollowers
                         },
                         onOpenLocalHistory = {
@@ -1259,7 +1272,7 @@ fun AppShell(
                         kind = bookmarkTagKind,
                         modifier = Modifier.fillMaxSize(),
                         onChanged = {
-                            pixivBookmarks.reset()
+                            pixivBookmarks.reset(bookmarkTagKind)
                             scope.launch { workStates.refresh() }
                         },
                         onPixivError = reportPixivError,
@@ -1442,6 +1455,8 @@ fun AppShell(
                             pixivExplore.reset()
                             pixivSearch.reset()
                             pixivResults.reset()
+                            invalidatePixivListCaches()
+                            PixivSession.invalidateHome()
                             account.preview = null
                             account.previewError = null
                             account.tagPreview = null
@@ -1488,9 +1503,15 @@ fun AppShell(
                     // Task 3.3：Pixiv 内置 WebView 登录 / 验证（入口在账号中心 Pixiv 卡与错误回退弹窗接入）
                     AppRoute.WebLogin -> WebLoginScreen(
                         onFinished = {
-                            // Task 5.1：登录 / 切号后作废插画主页缓存，避免沿用上一个身份的数据
+                            // Task 5.1：登录 / 切号后作废插画主页缓存与跨页列表缓存，避免沿用上一个身份的数据；
+                            // 同时清图片磁盘缓存与页面缓存（Kotlin 封面缓存不分 R18，切换身份一并清空）
                             pixivExplore.invalidateIllust()
+                            pixivSearch.reset()
+                            pixivResults.reset()
+                            invalidatePixivListCaches()
                             PixivSession.invalidateHome()
+                            CoverCache.clear()
+                            pageCache.clear()
                             scope.launch { PixivSession.onLoggedIn() }
                             popPage()
                             errorCenter.runAfterAuth()

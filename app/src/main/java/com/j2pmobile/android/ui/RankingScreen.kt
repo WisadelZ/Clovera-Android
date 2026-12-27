@@ -389,6 +389,20 @@ private fun PixivRankingContent(
     /** 当前生效的往期日期参数：原创榜不支持往期（Task 5.2 裁决）。 */
     fun dateArg(): String = if (state.kind == "original") "" else state.pickedDate
 
+    // 空闲预取：屏幕静止后往后预取最多 3 页（列表数据 + 封面），翻页时几乎瞬间出图
+    IdleListPrefetch(
+        currentPage = state.uiPage,
+        totalPages = if (state.hasMore) state.uiPage + 3 else state.uiPage,
+        ready = !state.searching && !state.loadingMore && state.loadMoreError == null &&
+            state.items.isNotEmpty(),
+        fetchPage = { page ->
+            when (val result = ApiBridge.ranking(state.kind, page, "pixiv", state.content, dateArg())) {
+                is ApiResult.Ok -> result.value.items
+                is ApiResult.Err -> null
+            }
+        },
+    )
+
     fun resetForNewQuery() {
         state.items = emptyList()
         state.total = 0

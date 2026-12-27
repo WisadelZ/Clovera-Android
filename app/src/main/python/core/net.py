@@ -283,8 +283,17 @@ def classify_error(resp):
 # 每源限流/重试默认值（conf.providers[source].rate_limit 可覆盖；取值与 config 模板一致）
 _RATE_DEFAULTS = {
     "jm": {"min_interval_ms": 0, "max_retries": 3, "base_delay_ms": 800, "max_delay_ms": 20000, "burst": 1},
-    "pixiv": {"min_interval_ms": 250, "max_retries": 4, "base_delay_ms": 1000, "max_delay_ms": 30000, "burst": 4},
+    "pixiv": {"min_interval_ms": 200, "max_retries": 3, "base_delay_ms": 800, "max_delay_ms": 15000, "burst": 8},
 }
+
+# 全局图片并发上限（Pixiv 下载 / 详情预览 / 在线阅读共用）：多路并行时防瞬时尖峰触发 429。
+GLOBAL_IMAGE_CONCURRENCY = 16
+_image_gate = threading.BoundedSemaphore(GLOBAL_IMAGE_CONCURRENCY)
+
+
+def image_gate():
+    """全局图片并发闸（``with net.image_gate():``）：所有 Pixiv 图片请求共用，上限 16。"""
+    return _image_gate
 
 
 def rate_limit_conf(conf, source):
@@ -402,16 +411,64 @@ def backoff_delay(attempt, rate, rng=None, retry_after=None):
 # 可自动重试的错误类型：429 与 5xx/连接/超时（400、401、403 挑战、404 一律不重试）
 _RETRYABLE_KINDS = (KIND_RATE_LIMITED, KIND_NETWORK)
 
+# 429 全局降速冷却：某源收到 429 后，所有线程/客户端的同源请求都先等到冷却结束；
+# 连续 429 时冷却逐次翻倍（1s 起，上限 MAX_RETRY_AFTER），任意成功请求后清零连击。
+_cooldown_lock = threading.Lock()
+_cooldowns = {}          # source -> 单调时钟截止时刻
+_cooldown_streaks = {}   # source -> 连续 429 次数
+
+# 429 首次冷却基数（秒）
+_RATE_LIMIT_BASE_COOLDOWN = 1.0
+
+
+def _cooldown_remaining(source, monotonic_fn=time.monotonic):
+    with _cooldown_lock:
+        until = _cooldowns.get(source, 0.0)
+    return max(0.0, until - monotonic_fn())
+
+
+def note_rate_limited(source, retry_after=None, monotonic_fn=time.monotonic, sleep_fn=None):
+    """记录一次 429：延长该源全局冷却并返回本次冷却秒数（不清零，只会往后推）。"""
+    source = str(source or "jm")
+    with _cooldown_lock:
+        streak = int(_cooldown_streaks.get(source, 0)) + 1
+        _cooldown_streaks[source] = streak
+        delay = min(MAX_RETRY_AFTER, _RATE_LIMIT_BASE_COOLDOWN * (2 ** (streak - 1)))
+        if retry_after is not None:
+            try:
+                delay = max(delay, min(float(retry_after), MAX_RETRY_AFTER))
+            except (TypeError, ValueError):
+                pass
+        jitter = delay * 0.25 * random.random()
+        wait = min(MAX_RETRY_AFTER, delay + jitter)
+        until = monotonic_fn() + wait
+        if until > _cooldowns.get(source, 0.0):
+            _cooldowns[source] = until
+        return wait
+
+
+def note_success(source):
+    """一次成功请求：清零该源的 429 连续计数（保留仍在生效的冷却截止时间）。"""
+    with _cooldown_lock:
+        _cooldown_streaks[str(source or "jm")] = 0
+
+
+def reset_cooldowns():
+    """清空 429 全局冷却（配置/代理切换或测试时用）。"""
+    with _cooldown_lock:
+        _cooldowns.clear()
+        _cooldown_streaks.clear()
+
 
 def request_with_retry(session, method, url, source="pixiv", conf=None,
                        limiter=None, sleep_fn=None, rng=None, max_retries=None, **kwargs):
     """带每源限流与重试的请求出口。
 
-    - 每次尝试前先过限流器（``providers[source].rate_limit.min_interval_ms``）；
-    - 429 优先 ``Retry-After``，否则指数退避 + 抖动；5xx/连接/超时同样有限重试；
-    - 最大重试数取 ``providers[source].rate_limit.max_retries``（默认 pixiv 4 / jm 3），
+    - 每次尝试前先过限流器（``providers[source].rate_limit.min_interval_ms``），并等待 429 全局冷却；
+    - 仅 429 与 5xx/连接/超时重试；429 优先 ``Retry-After``，否则指数退避 + 抖动，同时触发该源全局降速；
+    - 最大重试数取 ``providers[source].rate_limit.max_retries``（默认 3 次），
       可用 ``max_retries`` 显式覆盖（如单页下载固定最多重试 2 次）；
-    - 401 / 403-html / 404 不重试，立刻抛对应 :class:`ProviderError`；
+    - 400 / 401 / 403-html / 404 不重试，立刻抛对应 :class:`ProviderError`；
     - 2xx 返回响应对象，重试耗尽抛最后的 :class:`ProviderError`。
     """
     rate = rate_limit_conf(conf, source)
@@ -428,6 +485,9 @@ def request_with_retry(session, method, url, source="pixiv", conf=None,
     method_up = str(method or "GET").upper()
     last_error = None
     for attempt in range(max_retries + 1):
+        remaining = _cooldown_remaining(source)
+        if remaining > 0:
+            sleep_fn(remaining)
         if limiter is not None:
             limiter.acquire(sleep_fn=sleep_fn)
         try:
@@ -438,10 +498,13 @@ def request_with_retry(session, method, url, source="pixiv", conf=None,
         if resp is not None:
             err = classify_error(resp)
             if err is None:
+                note_success(source)
                 return resp
             last_error = err
             if err.kind not in _RETRYABLE_KINDS:
                 raise err
+            if err.kind == KIND_RATE_LIMITED:
+                note_rate_limited(source, retry_after=err.retry_after)
         if attempt >= max_retries:
             break
         delay = backoff_delay(attempt, rate, rng=rng, retry_after=last_error.retry_after)

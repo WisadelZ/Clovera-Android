@@ -28,6 +28,10 @@ const val PIXIV_REFERER = "https://www.pixiv.net/"
 
 private const val DEFAULT_COVER_UA = "Mozilla/5.0"
 
+/** 图片磁盘缓存上限允许档位（MB）与默认值（与调查文档 §三23 口径一致）。 */
+internal val IMAGE_DISK_CACHE_OPTIONS_MB = listOf(256, 512, 1024)
+internal const val DEFAULT_IMAGE_DISK_CACHE_MB = 512
+
 /**
  * 应用内代理配置的内存镜像（Kotlin 原生取图用）。
  *
@@ -45,19 +49,43 @@ object NetConfig {
     var proxy: Proxy? = null
         private set
 
-    /** 从完整配置对象（`conf.yml` 的映射）刷新代理配置。 */
+    /** 图片磁盘缓存上限（MB，设置项 256 / 512 / 1024，默认 512；跨页面由 CoverImage 读取）。 */
+    @Volatile
+    var imageDiskCacheMb: Int = DEFAULT_IMAGE_DISK_CACHE_MB
+        private set
+
+    /** 从完整配置对象（`conf.yml` 的映射）刷新代理配置与缓存上限。 */
     fun refresh(config: JSONObject?) {
         proxy = parse(config)
+        imageDiskCacheMb = parseImageDiskCacheMb(config)
     }
 
-    /** 从 `bridge` 返回的 `{ok, config: ...}` 响应刷新代理配置。 */
+    /** 从 `bridge` 返回的 `{ok, config: ...}` 响应刷新代理配置与缓存上限。 */
     fun refreshFromResponse(response: JSONObject?) {
-        proxy = parse(response?.optJSONObject("config"))
+        val config = response?.optJSONObject("config")
+        proxy = parse(config)
+        imageDiskCacheMb = parseImageDiskCacheMb(config)
     }
 
-    /** 清空代理（测试或显式重置用）。 */
+    /** 清空代理与缓存上限（测试或显式重置用）。 */
     fun clear() {
         proxy = null
+        imageDiskCacheMb = DEFAULT_IMAGE_DISK_CACHE_MB
+    }
+
+    /** 解析 `providers.pixiv.cache.image_disk_mb`；非法或不在 256/512/1024 时回默认 512。 */
+    private fun parseImageDiskCacheMb(config: JSONObject?): Int {
+        val raw = config
+            ?.optJSONObject("providers")
+            ?.optJSONObject("pixiv")
+            ?.optJSONObject("cache")
+            ?.opt("image_disk_mb") ?: return DEFAULT_IMAGE_DISK_CACHE_MB
+        val value = when (raw) {
+            is Number -> raw.toInt()
+            is String -> raw.trim().toIntOrNull()
+            else -> null
+        } ?: return DEFAULT_IMAGE_DISK_CACHE_MB
+        return if (value in IMAGE_DISK_CACHE_OPTIONS_MB) value else DEFAULT_IMAGE_DISK_CACHE_MB
     }
 
     /** 解析 `network.proxy`；未启用 / 非法配置返回 null（等价于直连）。 */

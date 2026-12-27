@@ -39,13 +39,13 @@ _PAGE_RETRIES = 2          # 单页失败最多重试 2 次（3 次尝试）
 
 
 def _image_workers(conf):
-    """图片并发数：``providers.pixiv.concurrency.images``（1~16，缺省 5）。"""
+    """图片并发数：``providers.pixiv.concurrency.images``（1~16，缺省 8）。"""
     section = ((conf or {}).get("providers") or {}).get("pixiv") or {}
     concurrency = section.get("concurrency") if isinstance(section, dict) else None
     try:
-        value = int((concurrency or {}).get("images") or 5)
+        value = int((concurrency or {}).get("images") or 8)
     except (TypeError, ValueError):
-        value = 5
+        value = 8
     return max(1, min(16, value))
 
 
@@ -317,11 +317,12 @@ class PixivBackend(DownloadBackend):
                     if abort_check():
                         return ("aborted", page, None)
                     try:
-                        response = net.request_with_retry(
-                            session_of(), "GET", page["url"], source="pixiv",
-                            conf=conf, limiter=_IMAGE_LIMITER,
-                            max_retries=_PAGE_RETRIES)
-                        data = response.content or b""
+                        with net.image_gate():
+                            response = net.request_with_retry(
+                                session_of(), "GET", page["url"], source="pixiv",
+                                conf=conf, limiter=_IMAGE_LIMITER,
+                                max_retries=_PAGE_RETRIES)
+                            data = response.content or b""
                         if not data:
                             raise ValueError("图片内容为空")
                         with open(tmp, "wb") as file:

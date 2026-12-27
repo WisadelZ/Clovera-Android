@@ -28,27 +28,23 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 
 /**
- * 空闲时最多往前预取几页。
+ * 空闲时最多往前预取几页（2026-12-27 #23 口径：预取 2–3 页，取 3）。
  *
- * 这是**硬上限**（不是「软窗口」）：无论停留多久，最多只把后面这两页取回来，
+ * 这是**硬上限**（不是「软窗口」）：无论停留多久，最多只把后面这三页取回来，
  * 不会越滑越多、也不会把整本都悄悄下完。
- *
- * 取 2（而不是 3）是为了**跟缓存容量对齐**：一页 18 张封面，预取 2 页就是 36 张，
- * 加上当前页的 18 张，仍在 `CoverCache` 的容量之内；预取更多会把「上一页」的封面
- * 挤出去 —— 那样往回翻反而又变成满屏占位底框，得不偿失。
  */
-private const val PREFETCH_MAX_PAGES = 2
+private const val PREFETCH_MAX_PAGES = 3
 
-/** 页面数据到位后静置多久才开始预取（对「屏幕静止」的近似）。 */
-private const val PREFETCH_IDLE_DELAY_MS = 1_500L
+/** 页面数据到位后静置多久才开始预取（口径 600–800ms，取 700ms 作为「屏幕静止」的近似）。 */
+private const val PREFETCH_IDLE_DELAY_MS = 700L
 
 /**
- * 预取的并发：正常 2；第一页耗时超过 [SLOW_PAGE_MS]（判定为弱网）时降到 1。
+ * 预取的并发：正常 4（#23 口径）；第一页耗时超过 [SLOW_PAGE_MS]（判定为弱网）时降到 1。
  *
  * 弱网下降低并发是刻意的：此时带宽本来就紧张，多路并发只会互相拖慢，
  * 还把「用户真正要看的那一页」挤在后面。
  */
-private const val PREFETCH_CONCURRENCY = 2
+private const val PREFETCH_CONCURRENCY = 4
 private const val PREFETCH_CONCURRENCY_WEAK = 1
 private const val SLOW_PAGE_MS = 2_000L
 
@@ -65,22 +61,24 @@ private const val SLOW_PAGE_MS = 2_000L
  * 预取结果**不写进界面状态**（界面只认用户真正翻到的那一页），只用来预热缓存。
  */
 @Composable
-fun IdleListPrefetch(
+fun <T> IdleListPrefetch(
     /** 当前页号（1 起）。 */
     currentPage: Int,
     /** 总页数。 */
     totalPages: Int,
     /** 数据是否已就绪：加载中 / 出错 / 空列表时都不预取。 */
     ready: Boolean,
+    /** 条目对应的封面/头像 URL（用于顺手预热封面；返回空串表示跳过）。 */
+    coverOf: (T) -> String = { item -> (item as? AlbumItem)?.coverUrl.orEmpty() },
     /** 取第 page 页的条目；失败回 null（预取失败绝不能影响界面）。 */
-    fetchPage: suspend (Int) -> List<AlbumItem>?,
+    fetchPage: suspend (Int) -> List<T>?,
 ) {
     LaunchedEffect(currentPage, totalPages, ready) {
         if (!ready || totalPages <= currentPage) return@LaunchedEffect
         delay(PREFETCH_IDLE_DELAY_MS)
 
         val pages = (currentPage + 1)..minOf(totalPages, currentPage + PREFETCH_MAX_PAGES)
-        val items = ArrayList<AlbumItem>()
+        val items = ArrayList<T>()
 
         // 第一页串行取：顺便用它的耗时判断是不是弱网，据此决定这一轮用几个并发
         val started = SystemClock.elapsedRealtime()
@@ -100,7 +98,10 @@ fun IdleListPrefetch(
         // 封面才是「切页不再满屏占位」的关键：数据取回来了，就顺手把封面也预热掉
         // （warmCover 走预取专用闸，不会挤占可见封面的名额）
         coroutineScope {
-            items.forEach { item -> launch { warmCover(item.coverUrl) } }
+            items.forEach { item ->
+                val cover = coverOf(item)
+                if (cover.isNotEmpty()) launch { warmCover(cover) }
+            }
         }
     }
 }

@@ -228,6 +228,22 @@ def fetch_self_bundle(client, lang="zh"):
     }
 
 
+def _verify_and_bundle(client, illust_id=PROBE_ILLUST_ID):
+    """登录态校验与用户摘要并行：探针与 ``/ajax/user/self`` 同时发出，省掉一个串行 RTT。"""
+    from core import executors
+    pool = executors.pool("pixiv-api")
+    f_probe = pool.submit(probe_login, client, illust_id)
+    f_bundle = pool.submit(fetch_self_bundle, client)
+    valid = f_probe.result()
+    if not valid:
+        return False, None
+    try:
+        bundle = f_bundle.result()
+    except Exception:
+        bundle = fetch_self_bundle(client)
+    return True, bundle
+
+
 def _make_client(conf, header, client_factory=None):
     maker = client_factory or PixivClient
     return maker(conf, header)
@@ -260,9 +276,9 @@ def login_commit(cookie_header, conf=None, client_factory=None, illust_id=PROBE_
         raise ProviderError(KIND_AUTH, "Cookie 中缺少 %s，请先在网页完成登录" % SESSION_COOKIE)
     client = _make_client(conf, header, client_factory)
     try:
-        if not probe_login(client, illust_id=illust_id):
+        valid, bundle = _verify_and_bundle(client, illust_id=illust_id)
+        if not valid:
             raise ProviderError(KIND_AUTH, "Cookie 无效或已过期，请重新登录后再试")
-        bundle = fetch_self_bundle(client)
     finally:
         _close_quietly(client)
     now = int(time.time())
@@ -320,11 +336,11 @@ def login_state(conf=None, verify=True, client_factory=None, illust_id=PROBE_ILL
         return state
     client = _make_client(conf, header, client_factory)
     try:
-        if not probe_login(client, illust_id=illust_id):
+        valid, bundle = _verify_and_bundle(client, illust_id=illust_id)
+        if not valid:
             _apply_provider_cookie("")
             state["expired"] = True
             return state
-        bundle = fetch_self_bundle(client)
     finally:
         _close_quietly(client)
     now = int(time.time())

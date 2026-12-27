@@ -216,7 +216,8 @@ fun PixivExploreScreen(
         state.illustRefreshing = true
         state.illustRefreshError = null
         scope.launch {
-            val result = ApiBridge.pixivHomeIllust()
+            // 换一批只强制刷新推荐流（榜单/标签沿用缓存）；失败保留旧数据并保留原推荐不变
+            val result = ApiBridge.pixivHomeIllust(fresh = true, onlyRecommend = true)
             if (token != state.epoch) return@launch
             when (result) {
                 is ApiResult.Ok -> state.illust = state.illust.copy(data = result.value)

@@ -112,6 +112,20 @@ class PixivUserListState {
         openSeq += 1
     }
 
+    /**
+     * 进入页面（#23 跨页复用）：同一入口（uid + kind）且已有加载结果时直接复用；
+     * 入口不同或上次失败 / 未加载时再 [reset] 重新加载。
+     */
+    fun open(uid: String = "", kind: String = "following") {
+        val normalizedUid = uid.trim()
+        val normalizedKind = if (kind == "followers") "followers" else "following"
+        val reusable = this.uid == normalizedUid && this.kind == normalizedKind &&
+            loadedSeq == openSeq && error == null && loadMoreError == null &&
+            !loggedOut && !loading && !loadingMore
+        if (reusable) return
+        reset(normalizedUid, normalizedKind)
+    }
+
     internal fun nextEpoch(): Int {
         loadEpoch += 1
         return loadEpoch
@@ -297,6 +311,28 @@ fun UserListScreen(
         if (followBusyId == user.id) return
         if (user.followed) confirmUnfollow = user else performFollow(user, true)
     }
+
+    // 空闲预取：屏幕静止后往后预取最多 3 页（按 offset 推算页号；只预热缓存不改界面状态）
+    val loadedPages = (state.offset / USER_LIST_PAGE_SIZE).coerceAtLeast(1)
+    IdleListPrefetch(
+        currentPage = loadedPages,
+        totalPages = if (state.hasMore) loadedPages + 3 else loadedPages,
+        ready = !state.loading && !state.loadingMore && state.loadMoreError == null &&
+            !state.loggedOut && state.items.isNotEmpty(),
+        coverOf = { profile -> profile.avatarUrl },
+        fetchPage = { page ->
+            val delta = page - loadedPages
+            if (delta <= 0) {
+                null
+            } else {
+                val nextOffset = state.offset + (delta - 1) * USER_LIST_PAGE_SIZE
+                when (val result = ApiBridge.pixivUserList(state.kind, state.uid, nextOffset, USER_LIST_PAGE_SIZE)) {
+                    is ApiResult.Ok -> result.value.items
+                    is ApiResult.Err -> null
+                }
+            }
+        },
+    )
 
     UserListContent(
         ui = PixivUserListUiState(

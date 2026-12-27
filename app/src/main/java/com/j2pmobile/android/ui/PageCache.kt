@@ -106,6 +106,9 @@ class PageCache {
     /** 本子 ID → 预览（原图字节 + 位图，最贵，留得最少）。 */
     private val previews = LruMap<String, AlbumPreview>(PREVIEW_CAPACITY)
 
+    /** Pixiv 详情预览元数据（全部页宽高；原图字节在磁盘层，内存只留元数据）。 */
+    private val previewMetas = LruMap<String, List<PreviewPageMeta>>(PREVIEW_CAPACITY)
+
     /** 小说 ID（cacheKey `novel|id`）→ 小说详情与正文（纯文本，详情页与阅读器共用）。 */
     private val novels = LruMap<String, NovelDetailData>(DETAIL_CAPACITY)
 
@@ -146,6 +149,14 @@ class PageCache {
         if (albumId.isNotEmpty()) previews.put(albumId, value)
     }
 
+    /** Pixiv 逐页流式预览的元数据缓存（不含原图字节）。 */
+    fun previewMetas(albumId: String): List<PreviewPageMeta>? =
+        if (albumId.isEmpty()) null else previewMetas[albumId]
+
+    fun putPreviewMetas(albumId: String, value: List<PreviewPageMeta>) {
+        if (albumId.isNotEmpty()) previewMetas.put(albumId, value)
+    }
+
     fun novel(cacheKey: String): NovelDetailData? =
         if (cacheKey.isEmpty()) null else novels[cacheKey]
 
@@ -161,23 +172,18 @@ class PageCache {
         details.clear()
         comments.clear()
         previews.clear()
+        previewMetas.clear()
         novels.clear()
     }
 
     private companion object {
-        /** 详情上限：条目很轻，留 16 本足够覆盖「来回翻好几本」的场景。 */
-        const val DETAIL_CAPACITY = 16
+        /** 详情上限：纯文本条目很轻，留 96 本（2026-12-27 #23 口径）。 */
+        const val DETAIL_CAPACITY = 96
 
-        /** 评论上限：纯文本，留 8 本。 */
-        const val COMMENT_CAPACITY = 8
+        /** 评论上限：纯文本，留 48 本。 */
+        const val COMMENT_CAPACITY = 48
 
-        /**
-         * 预览上限：含原图字节与缩略图，最贵的一档。
-         *
-         * 12 本约 53 MB —— 覆盖「连着看十几本、再回头翻」的常见节奏，尽量不让预览条被淘汰
-         * （一旦淘汰就要重新联网、逐页取图，那种「转圈 + 占位底框」最容易被用户察觉）。
-         * 要再往上加，请先看 [AlbumScreen] 的 `THUMB_TARGET_PX`：把单本开销压下来比加本数划算得多。
-         */
-        const val PREVIEW_CAPACITY = 12
+        /** 预览上限：24 本（Pixiv 仅存元数据；禁漫仍含原图字节与缩略图）。 */
+        const val PREVIEW_CAPACITY = 24
     }
 }

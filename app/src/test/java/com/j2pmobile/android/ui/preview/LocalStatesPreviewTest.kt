@@ -348,14 +348,13 @@ class LocalStatesPreviewTest {
             bookmarked = setOf("pixiv|r1"),
         )
         val previewMetas = listOf(PreviewPageMeta(width = 600, height = 800))
-        val previewBitmaps = listOf(placeholderBitmap(600, 800, "P1"))
+        val previewBitmaps = mapOf(0 to placeholderBitmap(600, 800, "P1"))
         render {
             PixivAlbumDetailContent(
                 albumId = "153634872",
                 detail = fakeDetail(),
                 previewMetas = previewMetas,
                 previewBitmaps = previewBitmaps,
-                previewBytes = emptyList(),
                 previewLoading = false,
                 previewError = null,
                 onRetryPreview = {},

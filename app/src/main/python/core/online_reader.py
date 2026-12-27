@@ -59,6 +59,11 @@ def cache_rows(album_id, rows):
         _rows_cache.pop(next(iter(_rows_cache)))
 
 
+def clear_rows_cache():
+    """清空章节列表内存缓存（设置页「清除缓存」时调用）。"""
+    _rows_cache.clear()
+
+
 class OnlineAlbumError(Exception):
     """打不开本子或定位不到页面时抛出，由界面提示用户。"""
 

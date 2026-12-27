@@ -30,12 +30,15 @@ Chrome UA（``core.net`` 统一注入）+ ``Referer: https://www.pixiv.net/`` +
 - 分页类接口统一返回 :class:`SearchPage`（``extra`` 放页面级附加信息，如榜单日期）。
 """
 
+import json
 import re
 import threading
 import urllib.parse
 from dataclasses import replace
 
 from core import config as config_mod
+from core import disk_cache
+from core import executors
 from core import net
 from core.net import (
     KIND_AUTH,
@@ -99,6 +102,64 @@ _ID_RE = re.compile(r"^\d+$")
 _BR_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
 # 正文标记：`[pixivimage:ID]`（旧版引插画）/ `[uploadedimage:ID]`（新版上传图）/ `[newpage]`（分页）
 _NOVEL_MARK_RE = re.compile(r"\[(pixivimage|uploadedimage):(\d+)\]|\[newpage\]", re.IGNORECASE)
+
+# SWR 后台刷新在途去重（key: (identity_tag, bucket, cache_key)）
+_refresh_lock = threading.Lock()
+_refreshing = set()
+
+
+def _canonical_params(params):
+    """把请求参数规范化为稳定的缓存键片段（顺序无关，空参数统一为空串）。"""
+    if not params:
+        return ""
+    try:
+        return json.dumps(params, sort_keys=True, ensure_ascii=False, default=str)
+    except Exception:
+        return str(params)
+
+
+def _cache_bucket(path):
+    """按接口路径决定 API JSON 缓存分桶与 TTL（秒）；不可缓存的接口返回 ``(None, 0)``。
+
+    口径：profile 60min、detail 30min、list/ranking/search 10min、bookmarks/following 5min；
+    登录探针 ``bookmarkData`` 永不缓存（必须实时判登录态）。
+    """
+    text = str(path or "")
+    if text.startswith("http://") or text.startswith("https://"):
+        text = urllib.parse.urlsplit(text).path or ""
+    low = text.lower().split("?", 1)[0]
+    if not low.startswith("/"):
+        low = "/" + low
+    if "bookmarkdata" in low:
+        return None, 0
+    ttl = disk_cache.API_BUCKET_TTL
+    if low == "/ajax/user/self":
+        return "profile", ttl["profile"]
+    if low.startswith("/ajax/user/"):
+        segs = [seg for seg in low[len("/ajax/user/"):].strip("/").split("/") if seg]
+        if len(segs) == 1 and segs[0].isdigit():
+            return "profile", ttl["profile"]
+        if "bookmarks" in segs or "bookmark" in segs:
+            return "bookmarks", ttl["bookmarks"]
+        if segs and segs[-1] in ("following", "followers"):
+            return "following", ttl["following"]
+        return "list", ttl["list"]
+    if low.startswith("/ajax/illust/discovery") or low.startswith("/ajax/novel/discovery"):
+        return "list", ttl["list"]
+    if low.startswith("/ajax/illust/") or low.startswith("/ajax/novel/"):
+        if "/comments/" in low:
+            return "list", ttl["list"]
+        if "/recommend/" in low:
+            return "list", ttl["list"]
+        if low.startswith("/ajax/novel/series"):
+            return "list", ttl["list"]
+        return "detail", ttl["detail"]
+    if low.startswith("/ajax/follow_latest/"):
+        return "following", ttl["following"]
+    if low.startswith(("/ajax/series/", "/ajax/search/", "/ajax/ranking/", "/ajax/top/",
+                       "/ajax/discovery/", "/ranking.php")):
+        return "list", ttl["list"]
+    return None, 0
 
 
 # ---------------------------------------------------------------------------
@@ -621,7 +682,8 @@ def fetch_image_bytes(conf, url, timeout=net.DEFAULT_TIMEOUT):
     """取 Pixiv 图片 / 压缩包字节（独立会话：UA + Referer + 应用内代理，不带 Cookie）。
 
     403（缺 Referer）、404、5xx/连接错误经 :func:`core.net.request_with_retry` 与
-    :func:`core.net.classify_error` 统一分类；图片请求不共用 AJAX 的串行限流桶。
+    :func:`core.net.classify_error` 统一分类；图片请求不共用 AJAX 的串行限流桶，
+    但受全局图片并发闸（:func:`core.net.image_gate`，上限 16）约束。
     """
     target = str(url or "").strip()
     if not target:
@@ -631,9 +693,10 @@ def fetch_image_bytes(conf, url, timeout=net.DEFAULT_TIMEOUT):
         "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
     }
     session = _image_session(conf, headers, timeout)
-    resp = net.request_with_retry(session, "GET", target, source="pixiv", conf=conf,
-                                  limiter=_IMAGE_LIMITER)
-    return resp.content
+    with net.image_gate():
+        resp = net.request_with_retry(session, "GET", target, source="pixiv", conf=conf,
+                                      limiter=_IMAGE_LIMITER)
+        return resp.content
 
 
 def _sensitive_flag(row):
@@ -788,7 +851,8 @@ class PixivClient(object):
         return BASE_URL + (text if text.startswith("/") else "/" + text)
 
     def _request_json(self, method, path, params=None, data=None, json_body=None,
-                      auth=False, error_kind=None, allow_list=False, empty_list_body=False):
+                      auth=False, error_kind=None, allow_list=False, empty_list_body=False,
+                      fresh=False, no_cache=False):
         method_up = str(method or "GET").upper()
         url = self._url(path)
         # 登录 Cookie / CSRF 头仅随 .pixiv.net 请求发出（Task 3.2/3.11）；图片域走独立 fetch_image_bytes
@@ -799,9 +863,38 @@ class PixivClient(object):
             kwargs["json"] = json_body
         if data is not None:
             kwargs["data"] = data
-        session = self._session_or_create()
-        resp = net.request_with_retry(session, method_up, url, source="pixiv",
-                                      conf=self.conf(), **kwargs)
+
+        def _fetch():
+            session = self._session_or_create()
+            resp = net.request_with_retry(session, method_up, url, source="pixiv",
+                                          conf=self.conf(), **kwargs)
+            return self._parse_payload(resp, allow_list=allow_list,
+                                       empty_list_body=empty_list_body, error_kind=error_kind)
+
+        bucket, ttl = (None, 0)
+        if method_up == "GET" and not no_cache:
+            bucket, ttl = _cache_bucket(url)
+        if not bucket:
+            return _fetch()
+
+        identity = self.cookie_header or ""
+        cache = disk_cache.api_cache()
+        cache_key = "%s|%s" % (url, _canonical_params(params))
+        if not fresh:
+            hit = cache.get(identity, bucket, cache_key)
+            if hit is not None:
+                payload, age = hit
+                if age < ttl:
+                    return payload
+                # SWR：过期先返回旧数据，同时后台静默刷新；刷新失败保留旧缓存
+                self._schedule_refresh(identity, bucket, cache_key, _fetch)
+                return payload
+        payload = _fetch()
+        cache.put(identity, bucket, cache_key, payload)
+        return payload
+
+    def _parse_payload(self, resp, allow_list=False, empty_list_body=False, error_kind=None):
+        """统一解析响应 JSON 并做外壳校验（缓存命中与网络取回共用同一份数据形状）。"""
         try:
             payload = resp.json()
         except Exception:
@@ -832,10 +925,42 @@ class PixivClient(object):
             raise ProviderError(kind, "Pixiv：%s" % (message or "请求失败"), status=resp.status_code)
         return payload
 
-    def get(self, path, params=None, auth=False, error_kind=None, empty_list_body=False):
-        """GET 统一出口（自动限流/重试/错误分类/JSON 外壳校验）。"""
+    def _schedule_refresh(self, identity, bucket, cache_key, fetch_fn):
+        """SWR 后台刷新（同一 key 在途去重；失败静默保留旧缓存）。"""
+        dedupe = (disk_cache.ApiCache.identity_tag(identity), bucket, cache_key)
+        with _refresh_lock:
+            if dedupe in _refreshing:
+                return
+            _refreshing.add(dedupe)
+
+        def _job():
+            try:
+                payload = fetch_fn()
+                disk_cache.api_cache().put(identity, bucket, cache_key, payload)
+            except Exception:
+                pass
+            finally:
+                with _refresh_lock:
+                    _refreshing.discard(dedupe)
+
+        try:
+            executors.submit("pixiv-bg", _job)
+        except Exception:
+            with _refresh_lock:
+                _refreshing.discard(dedupe)
+
+    def _invalidate_cache(self, *buckets):
+        """写操作成功后失效相关 API 缓存桶（bookmarks / detail / following / profile / list）。"""
+        try:
+            disk_cache.api_cache().invalidate(list(buckets))
+        except Exception:
+            pass
+
+    def get(self, path, params=None, auth=False, error_kind=None, empty_list_body=False,
+            fresh=False, no_cache=False):
+        """GET 统一出口（自动限流/重试/错误分类/JSON 外壳校验 + API JSON 磁盘缓存 SWR）。"""
         return self._request_json("GET", path, params=params, auth=auth, error_kind=error_kind,
-                                  empty_list_body=empty_list_body)
+                                  empty_list_body=empty_list_body, fresh=fresh, no_cache=no_cache)
 
     def post(self, path, data=None, json_body=None, params=None, auth=True, error_kind=None,
              allow_list=False):
@@ -1114,9 +1239,10 @@ class PixivClient(object):
             "tag_translation": body.get("tagTranslation") if isinstance(body.get("tagTranslation"), dict) else {},
         }
 
-    def search_suggestion(self, word="", lang="zh"):
+    def search_suggestion(self, word="", lang="zh", fresh=False):
         """搜索联想：热门标签 / 推荐标签 / 推荐作品 / 缩略图表。"""
-        payload = self.get("/ajax/search/suggestion", params={"word": str(word or ""), "lang": lang})
+        payload = self.get("/ajax/search/suggestion",
+                           params={"word": str(word or ""), "lang": lang}, fresh=fresh)
         body = payload.get("body") if isinstance(payload.get("body"), dict) else {}
 
         def _tag_groups(key):
@@ -1149,7 +1275,7 @@ class PixivClient(object):
     # ------------------------------------------------------------------
     # 2.3 榜单与主页数据
     # ------------------------------------------------------------------
-    def ranking(self, content="illust", mode="daily", p=1, date=None, lang="zh"):
+    def ranking(self, content="illust", mode="daily", p=1, date=None, lang="zh", fresh=False):
         """插画/漫画榜单：``/ranking.php?format=json``（50/页）。
 
         ``content``：``illust`` / ``manga``；``mode``：``daily|weekly|monthly|rookie|original``；
@@ -1169,7 +1295,7 @@ class PixivClient(object):
         params = {"mode": mode, "format": "json", "p": page, "lang": lang, "content": params_content}
         if date:
             params["date"] = str(date).strip()
-        payload = self.get("/ranking.php", params=params)
+        payload = self.get("/ranking.php", params=params, fresh=fresh)
         rows = payload.get("contents") if isinstance(payload.get("contents"), list) else []
         items = [_ranking_illust_item(row) for row in rows if isinstance(row, dict)]
         rank_total = _int(payload.get("rank_total"))
@@ -1201,7 +1327,7 @@ class PixivClient(object):
         params = {"mode": mode, "p": page, "lang": lang}
         if date:
             params["date"] = str(date).strip()
-        payload = self.get("/ajax/ranking/novel", params=params)
+        payload = self.get("/ajax/ranking/novel", params=params, fresh=fresh)
         body = payload.get("body") if isinstance(payload.get("body"), dict) else {}
         display = body.get("display_a") if isinstance(body.get("display_a"), dict) else {}
         if not display and isinstance(body.get("display_b"), dict):
@@ -1553,10 +1679,11 @@ class PixivClient(object):
             "date_range": {"start": str(body.get("start") or ""), "end": str(body.get("end") or "")},
         }
 
-    def illust_discovery(self, mode="all", limit=10, lang="zh"):
+    def illust_discovery(self, mode="all", limit=10, lang="zh", fresh=False):
         """插画发现流（匿名每次随机 10 条）：``/ajax/illust/discovery``。"""
         payload = self.get("/ajax/illust/discovery",
-                           params={"mode": mode, "limit": max(1, int(limit)), "lang": lang})
+                           params={"mode": mode, "limit": max(1, int(limit)), "lang": lang},
+                           fresh=fresh)
         body = payload.get("body") if isinstance(payload.get("body"), dict) else {}
         rows = body.get("illusts") if isinstance(body.get("illusts"), list) else []
         return [_illust_item(row) for row in rows if isinstance(row, dict)]
@@ -1571,13 +1698,14 @@ class PixivClient(object):
         rows = _extract_illust_rows(payload.get("body"))
         return [_illust_item(row) for row in rows]
 
-    def discovery_artworks(self, mode="all", limit=10, lang="zh"):
+    def discovery_artworks(self, mode="all", limit=10, lang="zh", fresh=False):
         """登录后个性化推荐：``GET /ajax/discovery/artworks``（匿名 401）。
 
         2026-12-27 登录态实测：数据在 ``body.thumbnails.illust``（条数 = ``limit``）。
         """
         payload = self.get("/ajax/discovery/artworks",
-                           params={"mode": mode, "limit": max(1, int(limit)), "lang": lang})
+                           params={"mode": mode, "limit": max(1, int(limit)), "lang": lang},
+                           fresh=fresh)
         rows = _extract_illust_rows(payload.get("body"))
         return [_illust_item(row) for row in rows]
 
@@ -2196,6 +2324,7 @@ class PixivClient(object):
         body = self._body_dict(payload)
         bookmark_id = str(body.get("last_bookmark_id") or body.get("bookmark_id")
                           or body.get("id") or payload.get("last_bookmark_id") or "")
+        self._invalidate_cache("bookmarks", "detail")
         return {"bookmarked": True, "bookmark_id": bookmark_id}
 
     def illust_bookmark_delete(self, bookmark_id):
@@ -2205,6 +2334,7 @@ class PixivClient(object):
             raise ValueError("书签 ID 为空")
         self._ensure_write_auth()
         self.post("/ajax/illusts/bookmarks/delete", data={"bookmark_id": bid}, auth=True)
+        self._invalidate_cache("bookmarks", "detail")
         return {"bookmarked": False, "bookmark_id": bid}
 
     def illust_like(self, illust_id):
@@ -2215,6 +2345,7 @@ class PixivClient(object):
         body = self._body_dict(payload)
         flag = self._bool_flag(body, "is_liked", "liked", "isLiked")
         raw_count = body.get("like_count") if body.get("like_count") is not None else body.get("likeCount")
+        self._invalidate_cache("detail")
         return {"liked": True if flag is None else flag, "like_count": _int(raw_count)}
 
     def novel_bookmark_add(self, novel_id, restrict=0, comment="", tags=None):
@@ -2230,6 +2361,7 @@ class PixivClient(object):
         body = self._body_dict(payload)
         bookmark_id = str(body.get("last_bookmark_id") or body.get("bookmark_id")
                           or body.get("book_id") or body.get("id") or "")
+        self._invalidate_cache("bookmarks", "detail")
         return {"bookmarked": True, "bookmark_id": bookmark_id}
 
     def novel_bookmark_delete(self, bookmark_id):
@@ -2239,6 +2371,7 @@ class PixivClient(object):
             raise ValueError("书签 ID 为空")
         self._ensure_write_auth()
         self.post("/ajax/novels/bookmarks/delete", data={"del": "1", "book_id": bid}, auth=True)
+        self._invalidate_cache("bookmarks", "detail")
         return {"bookmarked": False, "bookmark_id": bid}
 
     def novel_like(self, novel_id):
@@ -2249,6 +2382,7 @@ class PixivClient(object):
         body = self._body_dict(payload)
         flag = self._bool_flag(body, "is_liked", "liked", "isLiked")
         raw_count = body.get("like_count") if body.get("like_count") is not None else body.get("likeCount")
+        self._invalidate_cache("detail")
         return {"liked": True if flag is None else flag, "like_count": _int(raw_count)}
 
     def collection_bookmark_add(self, collection_id, restrict=0):
@@ -2263,6 +2397,7 @@ class PixivClient(object):
         body = self._body_dict(payload)
         bookmark_id = str(body.get("last_bookmark_id") or body.get("bookmark_id")
                           or body.get("id") or "")
+        self._invalidate_cache("bookmarks")
         return {"bookmarked": True, "bookmark_id": bookmark_id, "collection_id": cid}
 
     def collection_bookmark_remove(self, bookmark_ids):
@@ -2275,6 +2410,7 @@ class PixivClient(object):
             raise ValueError("收藏记录 ID 为空")
         self._ensure_write_auth()
         self.post("/ajax/collections/bookmarks/remove", json_body={"bookmarkIds": ids}, auth=True)
+        self._invalidate_cache("bookmarks")
         return {"removed": ids}
 
     def bookmark_rename_tag(self, kind, old_tag, new_tag):
@@ -2290,6 +2426,7 @@ class PixivClient(object):
         self.post("/ajax/%s/bookmarks/rename_tag" % category, json_body={
             "oldTagName": old_name, "newTagName": new_name,
         }, auth=True)
+        self._invalidate_cache("bookmarks")
         return {"renamed": True, "old_tag": old_name, "new_tag": new_name}
 
     def bookmark_remove_tags(self, kind, tags, bookmark_ids):
@@ -2306,6 +2443,7 @@ class PixivClient(object):
         self.post("/ajax/%s/bookmarks/remove_tags" % category, json_body={
             "removeTags": tag_list, "bookmarkIds": ids,
         }, auth=True)
+        self._invalidate_cache("bookmarks")
         return {"removed_tags": tag_list, "count": len(ids)}
 
     def bookmark_tag_bookmark_ids(self, uid, kind, tag, max_pages=50, limit=50):
@@ -2366,6 +2504,7 @@ class PixivClient(object):
         if not ok:
             raise ProviderError(KIND_NETWORK,
                                 "Pixiv：关注失败%s" % ("（%s）" % detail if detail else ""))
+        self._invalidate_cache("following", "profile")
         return {"followed": True, "user_id": uid}
 
     def unfollow_user(self, user_id):
@@ -2381,4 +2520,5 @@ class PixivClient(object):
             ok = str(payload.get("user_id") or "") == uid
         if not ok:
             raise ProviderError(KIND_NETWORK, "Pixiv：取消关注失败")
+        self._invalidate_cache("following", "profile")
         return {"followed": False, "user_id": uid}
