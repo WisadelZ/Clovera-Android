@@ -296,51 +296,6 @@ fun ArtistScreen(
     var statusKind by remember(state.uid) { mutableStateOf(StatusKind.IDLE) }
     // Task 2.18：标签云长按收藏（点击仍原地筛选）
     var collectTag by remember(state.uid) { mutableStateOf<String?>(null) }
-    // Task 4.9：画师订阅开关（本地订阅，与 Pixiv 官方「关注」独立；未登录也可用）
-    var subscribed by remember(state.uid) { mutableStateOf(false) }
-    var subscribeBusy by remember(state.uid) { mutableStateOf(false) }
-
-    LaunchedEffect(state.uid) {
-        if (!autoLoad || state.uid.isBlank()) return@LaunchedEffect
-        when (val result = ApiBridge.subscriptionsList()) {
-            is ApiResult.Ok -> subscribed = result.value.any {
-                it.uid == state.uid && it.source == "pixiv"
-            }
-            is ApiResult.Err -> Unit
-        }
-    }
-
-    fun toggleSubscribe() {
-        if (subscribeBusy || state.uid.isBlank()) return
-        val profile = state.profile
-        scope.launch {
-            subscribeBusy = true
-            val result: ApiResult<*> = if (subscribed) {
-                ApiBridge.subscriptionsUnsubscribe(state.uid, "pixiv")
-            } else {
-                ApiBridge.subscriptionsSubscribe(
-                    state.uid,
-                    profile?.name.orEmpty(),
-                    profile?.avatarUrl.orEmpty().ifBlank { profile?.imageBig.orEmpty() },
-                )
-            }
-            when (result) {
-                is ApiResult.Ok -> {
-                    subscribed = !subscribed
-                    statusRes = if (subscribed) R.string.artist_subscribed else R.string.status_ready
-                    statusArg = null
-                    statusKind = if (subscribed) StatusKind.OK else StatusKind.IDLE
-                }
-                is ApiResult.Err -> {
-                    statusRes = R.string.artist_subscribe_failed
-                    statusArg = null
-                    statusKind = StatusKind.ERR
-                }
-            }
-            subscribeBusy = false
-        }
-    }
-
     // Task 3.11.2：画师关注/取关（已关注点击先弹确认，再调官方取关接口）
     var followBusy by remember(state.uid) { mutableStateOf(false) }
     var confirmUnfollow by remember(state.uid) { mutableStateOf(false) }
@@ -475,9 +430,6 @@ fun ArtistScreen(
                     onSelectTag = ::selectTag,
                     onFollowClick = ::onFollowClick,
                     followBusy = followBusy,
-                    subscribed = subscribed,
-                    subscribeBusy = subscribeBusy,
-                    onSubscribeClick = ::toggleSubscribe,
                     onOpenProfile = { showProfile = true },
                     onOpenLink = { url -> openPixivUrl(context, url) },
                     onOpenFollowing = onOpenFollowing,
@@ -739,9 +691,6 @@ private fun ArtistHeaderBlock(
     followBusy: Boolean = false,
     onOpenProfile: () -> Unit,
     onOpenLink: (String) -> Unit,
-    subscribed: Boolean = false,
-    subscribeBusy: Boolean = false,
-    onSubscribeClick: () -> Unit = {},
     statusRes: Int,
     statusArg: String?,
     statusKind: StatusKind,
@@ -762,9 +711,6 @@ private fun ArtistHeaderBlock(
             statusArg = statusArg,
             statusKind = statusKind,
             onOpenFollowing = onOpenFollowing,
-            subscribed = subscribed,
-            subscribeBusy = subscribeBusy,
-            onSubscribeClick = onSubscribeClick,
         )
         if (!allWorks) {
             ArtistTabs(state = state, onSelectTab = onSelectTab)
@@ -806,9 +752,6 @@ private fun ArtistHeader(
     statusKind: StatusKind,
     followBusy: Boolean = false,
     onOpenFollowing: () -> Unit = {},
-    subscribed: Boolean = false,
-    subscribeBusy: Boolean = false,
-    onSubscribeClick: () -> Unit = {},
 ) {
     val profile = state.profile
     val profileError = state.profileError
@@ -856,9 +799,6 @@ private fun ArtistHeader(
                         statusArg = statusArg,
                         statusKind = statusKind,
                         onOpenFollowing = onOpenFollowing,
-                        subscribed = subscribed,
-                        subscribeBusy = subscribeBusy,
-                        onSubscribeClick = onSubscribeClick,
                         followBusy = followBusy,
                     )
 
@@ -905,9 +845,6 @@ private fun ArtistHeaderBody(
     statusArg: String?,
     statusKind: StatusKind,
     onOpenFollowing: () -> Unit = {},
-    subscribed: Boolean = false,
-    subscribeBusy: Boolean = false,
-    onSubscribeClick: () -> Unit = {},
     followBusy: Boolean = false,
 ) {
     if (profile.premium) {
@@ -965,23 +902,6 @@ private fun ArtistHeaderBody(
                     fontWeight = FontWeight.SemiBold,
                 )
             }
-        }
-        // Task 4.9：订阅开关（本地订阅，与官方关注独立；未登录也可订阅）
-        OutlinedButton(
-            onClick = onSubscribeClick,
-            enabled = !subscribeBusy,
-            modifier = Modifier.height(ARTIST_FOLLOW_HEIGHT),
-            shape = RoundedCornerShape(50),
-            contentPadding = PaddingValues(horizontal = 14.dp),
-        ) {
-            Text(
-                text = stringResource(
-                    if (subscribed) R.string.artist_subscribed else R.string.artist_subscribe
-                ),
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-            )
         }
     }
     Spacer(Modifier.height(6.dp))

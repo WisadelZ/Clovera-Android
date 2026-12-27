@@ -676,30 +676,6 @@ data class PixivExportBackupData(
 /** 搜索联想的标签分组（`{tag, ids}`）。 */
 data class SuggestTagGroup(val tag: String, val ids: List<String> = emptyList())
 
-/** 画师订阅记录（Task 4.9）：含未读新作预览列表。 */
-data class SubscriptionArtist(
-    val source: String = "pixiv",
-    val uid: String = "",
-    val name: String = "",
-    val image: String = "",
-    val subscribedAt: Long = 0L,
-    val lastCheckedAt: Long = 0L,
-    val newItems: List<AlbumItem> = emptyList(),
-)
-
-/** 订阅检查结果摘要（失败静默：failed 仅计数，不抛错）。 */
-data class SubscriptionCheckSummary(
-    val checked: Int = 0,
-    val skipped: Int = 0,
-    val failed: Int = 0,
-    val newCount: Int = 0,
-)
-
-data class SubscriptionsData(
-    val artists: List<SubscriptionArtist> = emptyList(),
-    val summary: SubscriptionCheckSummary = SubscriptionCheckSummary(),
-)
-
 /** 系列页条目（Task 5.3）：插画/漫画与小说统一结构。 */
 data class SeriesWork(
     val workId: String = "",
@@ -780,6 +756,21 @@ data class PixivSearchTagsData(
     val breadcrumbs: TagBreadcrumbs = TagBreadcrumbs(),
     val favoriteTags: List<String> = emptyList(),
     val tagTranslation: Map<String, Any> = emptyMap(),
+)
+
+/** 用户（画师）搜索卡片（第二轮反馈第三批 #13）：头像、昵称、关注状态、代表作缩略图。 */
+data class PixivUserCard(
+    val userId: String = "",
+    val name: String = "",
+    val avatarUrl: String = "",
+    val followed: Boolean = false,
+    val works: List<AlbumItem> = emptyList(),
+)
+
+data class PixivUserSearchData(
+    val users: List<PixivUserCard> = emptyList(),
+    val page: Int = 1,
+    val hasMore: Boolean = false,
 )
 
 data class PixivHomeIllustData(
@@ -2478,6 +2469,37 @@ object ApiBridge {
             ApiResult.Ok(result.toPixivSearchTagsData())
         }
 
+    /** 用户（画师）搜索（需登录）：`/ajax/search/users?nick=...&p=...&lang=zh`。 */
+    suspend fun pixivSearchUsers(nick: String, page: Int = 1): ApiResult<PixivUserSearchData> =
+        withContext(Dispatchers.IO) {
+            val result = PythonBridge.call("pixiv_search_users", nick, page)
+            if (!result.optBoolean("ok")) return@withContext result.toErr("pixiv")
+            val array = result.optJSONArray("users")
+            val users = ArrayList<PixivUserCard>(array?.length() ?: 0)
+            if (array != null) {
+                for (index in 0 until array.length()) {
+                    val row = array.optJSONObject(index) ?: continue
+                    val works = row.optJSONArray("works").toAlbumItems()
+                    users.add(
+                        PixivUserCard(
+                            userId = row.optString("user_id"),
+                            name = row.optString("name"),
+                            avatarUrl = row.optString("avatar_url"),
+                            followed = row.optBoolean("followed"),
+                            works = works,
+                        )
+                    )
+                }
+            }
+            ApiResult.Ok(
+                PixivUserSearchData(
+                    users = users,
+                    page = result.optInt("page", page),
+                    hasMore = result.optBoolean("has_more"),
+                )
+            )
+        }
+
     /**
      * 探索页·插画主页：日榜（前 50）+ 推荐 10 条 + 热门/推荐标签。
      *
@@ -2515,65 +2537,6 @@ object ApiBridge {
             ?: return@withContext ApiResult.Err("画师资料为空", source = "pixiv")
         ApiResult.Ok(profile.toUserProfile())
     }
-
-    /** 画师订阅列表（Task 4.9）。 */
-    suspend fun subscriptionsList(): ApiResult<List<SubscriptionArtist>> = withContext(Dispatchers.IO) {
-        val result = PythonBridge.call("subscriptions_list")
-        if (!result.optBoolean("ok")) return@withContext result.toErr("pixiv")
-        ApiResult.Ok(result.optJSONArray("artists").toSubscriptionArtists())
-    }
-
-    /** 订阅一个画师（已订阅则补齐昵称/头像）。 */
-    suspend fun subscriptionsSubscribe(
-        uid: String,
-        name: String = "",
-        image: String = "",
-    ): ApiResult<SubscriptionArtist> = withContext(Dispatchers.IO) {
-        val result = PythonBridge.call("subscriptions_subscribe", uid, name, image, "pixiv")
-        if (!result.optBoolean("ok")) return@withContext result.toErr("pixiv")
-        val artist = result.optJSONObject("artist")?.toSubscriptionArtist()
-            ?: return@withContext ApiResult.Err("订阅结果为空", source = "pixiv")
-        ApiResult.Ok(artist)
-    }
-
-    /** 取消订阅一个画师。 */
-    suspend fun subscriptionsUnsubscribe(
-        uid: String,
-        source: String = "pixiv",
-    ): ApiResult<Boolean> = withContext(Dispatchers.IO) {
-        val result = PythonBridge.call("subscriptions_unsubscribe", uid, source)
-        if (!result.optBoolean("ok")) return@withContext result.toErr("pixiv")
-        ApiResult.Ok(result.optBoolean("removed"))
-    }
-
-    /** 清除画师「有新作」标记（`uid` 为空 = 全部画师）。 */
-    suspend fun subscriptionsClearNew(
-        uid: String = "",
-        source: String = "pixiv",
-    ): ApiResult<Int> = withContext(Dispatchers.IO) {
-        val result = PythonBridge.call("subscriptions_clear_new", uid, source)
-        if (!result.optBoolean("ok")) return@withContext result.toErr("pixiv")
-        ApiResult.Ok(result.optInt("cleared"))
-    }
-
-    /** 按节流检查全部订阅画师的新作（失败静默），返回最新列表与摘要。 */
-    suspend fun subscriptionsCheck(force: Boolean = false): ApiResult<SubscriptionsData> =
-        withContext(Dispatchers.IO) {
-            val result = PythonBridge.call("subscriptions_check", force)
-            if (!result.optBoolean("ok")) return@withContext result.toErr("pixiv")
-            val summary = result.optJSONObject("summary")
-            ApiResult.Ok(
-                SubscriptionsData(
-                    artists = result.optJSONArray("artists").toSubscriptionArtists(),
-                    summary = SubscriptionCheckSummary(
-                        checked = summary?.optInt("checked") ?: 0,
-                        skipped = summary?.optInt("skipped") ?: 0,
-                        failed = summary?.optInt("failed") ?: 0,
-                        newCount = summary?.optInt("new_count") ?: 0,
-                    ),
-                )
-            )
-        }
 
     /** Pixiv 系列页数据（Task 5.3：`kind=illust` 插画/漫画，`kind=novel` 小说；匿名可用）。 */
     suspend fun pixivSeries(
@@ -3676,36 +3639,6 @@ private fun JSONObject?.toAlbumItemOrNull(): AlbumItem? {
     if (this == null || length() == 0) return null
     if (optString("id").isEmpty()) return null
     return toAlbumItem()
-}
-
-private fun JSONArray?.toSubscriptionArtists(): List<SubscriptionArtist> {
-    if (this == null) return emptyList()
-    val out = ArrayList<SubscriptionArtist>(length())
-    for (index in 0 until length()) {
-        val row = optJSONObject(index) ?: continue
-        out.add(row.toSubscriptionArtist())
-    }
-    return out
-}
-
-private fun JSONObject.toSubscriptionArtist(): SubscriptionArtist {
-    val items = ArrayList<AlbumItem>()
-    val array = optJSONArray("new_items")
-    if (array != null) {
-        for (index in 0 until array.length()) {
-            val item = array.optJSONObject(index)?.toAlbumItemOrNull() ?: continue
-            items.add(item)
-        }
-    }
-    return SubscriptionArtist(
-        source = optString("source", "pixiv").ifBlank { "pixiv" },
-        uid = optString("uid"),
-        name = optString("name"),
-        image = optString("image"),
-        subscribedAt = optLong("subscribed_at"),
-        lastCheckedAt = optLong("last_checked_at"),
-        newItems = items,
-    )
 }
 
 private fun JSONObject.toSeriesWork(): SeriesWork = SeriesWork(

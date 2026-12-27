@@ -1399,6 +1399,27 @@ def pixiv_search_tags(tag):
         return _fail(exc)
 
 
+def pixiv_search_users(nick, page=1):
+    """用户（画师）搜索（需登录）：返回 users（头像大档 / 已关注 / 代表作缩略图）与 has_more。"""
+    try:
+        provider = _provider("pixiv")
+        result = provider.search_users(nick, page=page)
+        users = []
+        for row in result.get("users") or []:
+            item = dict(row)
+            works = item.pop("works", None) or []
+            item["works"] = [_item_json_from_work(work) for work in works]
+            users.append(item)
+        return _ok(
+            users=users,
+            page=int(result.get("page") or page),
+            has_more=bool(result.get("has_more")),
+            source="pixiv",
+        )
+    except Exception as exc:
+        return _fail(exc)
+
+
 def _home_illust_identity(client):
     """插画主页缓存身份：登录态取 uid（账号隔离），匿名返回空串。"""
     if getattr(client, "cookie_header", ""):
@@ -4563,60 +4584,6 @@ def sync_session_clear():
         except OSError:
             pass
         return _ok()
-    except Exception as exc:
-        return _fail(exc)
-
-
-# ---------------------------------------------------------------------------
-# 画师订阅与更新追踪（Task 4.9 增强 D）
-# ---------------------------------------------------------------------------
-
-def subscriptions_list():
-    """已订阅画师列表（含未读新作预览）。"""
-    try:
-        from core import subscriptions
-        return _ok(artists=_jsonable(subscriptions.list_artists()), source="pixiv")
-    except Exception as exc:
-        return _fail(exc)
-
-
-def subscriptions_subscribe(uid, name="", image="", source="pixiv"):
-    """订阅一个画师（已订阅则补齐昵称/头像）。"""
-    try:
-        from core import subscriptions
-        artist = subscriptions.subscribe(uid, name=name, image=image, source=source)
-        return _ok(artist=_jsonable(artist), source="pixiv")
-    except Exception as exc:
-        return _fail(exc)
-
-
-def subscriptions_unsubscribe(uid, source="pixiv"):
-    """取消订阅一个画师。"""
-    try:
-        from core import subscriptions
-        removed = subscriptions.unsubscribe(uid, source=source)
-        return _ok(removed=removed, source="pixiv")
-    except Exception as exc:
-        return _fail(exc)
-
-
-def subscriptions_clear_new(uid="", source="pixiv"):
-    """清除「有新作」标记（``uid`` 为空 = 全部画师）。"""
-    try:
-        from core import subscriptions
-        cleared = subscriptions.clear_new(uid=uid, source=source)
-        return _ok(cleared=cleared, source="pixiv")
-    except Exception as exc:
-        return _fail(exc)
-
-
-def subscriptions_check(force=False):
-    """按节流检查全部订阅画师的新作（失败静默），返回最新列表与摘要。"""
-    try:
-        from core import subscriptions
-        summary = subscriptions.check_all(conf=config.load_conf(), force=bool(force))
-        return _ok(artists=_jsonable(subscriptions.list_artists()),
-                   summary=summary, source="pixiv")
     except Exception as exc:
         return _fail(exc)
 

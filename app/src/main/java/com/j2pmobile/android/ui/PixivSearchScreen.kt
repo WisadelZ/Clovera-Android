@@ -41,6 +41,8 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -83,6 +85,20 @@ import kotlinx.coroutines.launch
 
 /** 联想防抖：输入停顿 350ms 后才请求 suggestion。 */
 private const val PIXIV_SUGGEST_DEBOUNCE_MS = 350L
+
+/** 落地页搜索框旁筛选下拉（第二轮反馈第三批 #13）：插画·漫画 / 小说 / 用户。 */
+object PixivSearchFilter {
+    const val ILLUST_MANGA = "illust_manga"
+    const val NOVEL = "novel"
+    const val USER = "user"
+    val all = listOf(ILLUST_MANGA, NOVEL, USER)
+}
+
+/** 纯数字关键词（作品 / 小说 / 用户 ID）判断：用于直达详情接口，不依赖官方搜索。 */
+internal fun isPixivIdKeyword(word: String): Boolean {
+    val text = word.trim()
+    return text.isNotEmpty() && text.all { it in '0'..'9' }
+}
 
 /**
  * Pixiv 本地搜索历史（仅本机 SharedPreferences，不写云端、不进备份）。
@@ -138,6 +154,7 @@ class PixivSearchState(
     },
 ) {
     var input by mutableStateOf("")
+    var filter by mutableStateOf(PixivSearchFilter.ILLUST_MANGA)
     var history by mutableStateOf<List<String>>(emptyList())
     var landing by mutableStateOf(PixivHomeLoad<PixivSuggestData>())
     var typed by mutableStateOf(PixivTypedSuggest())
@@ -149,6 +166,7 @@ class PixivSearchState(
     fun reset() {
         epoch += 1
         input = ""
+        filter = PixivSearchFilter.ILLUST_MANGA
         landing = PixivHomeLoad()
         typed = PixivTypedSuggest()
     }
@@ -165,8 +183,8 @@ class PixivSearchState(
 @Composable
 fun PixivSearchScreen(
     state: PixivSearchState,
-    /** 主动提交关键词搜索（搜索按钮 / 键盘搜索 / 历史词 / 联想执行行）。 */
-    onSearchKeyword: (String) -> Unit,
+    /** 主动提交关键词搜索（搜索按钮 / 键盘搜索 / 历史词 / 联想执行行）；第二参数为当前筛选。 */
+    onSearchKeyword: (String, String) -> Unit,
     /** 点击热门/相关标签：标签词 + 默认分类。 */
     onSearchTag: (String, String) -> Unit,
     onOpenAlbum: (String) -> Unit,
@@ -231,7 +249,7 @@ fun PixivSearchScreen(
 
     fun submitKeyword() {
         val word = state.input.trim()
-        if (word.isNotEmpty()) onSearchKeyword(word)
+        if (word.isNotEmpty()) onSearchKeyword(word, state.filter)
     }
 
     val typedWord = state.input.trim()
@@ -244,6 +262,12 @@ fun PixivSearchScreen(
             onValueChange = { state.input = it },
             onSearch = ::submitKeyword,
             showSearchButton = true,
+            leading = {
+                PixivSearchFilterDropdown(
+                    selected = state.filter,
+                    onSelect = { state.filter = it },
+                )
+            },
         )
         if (typedWord.isEmpty()) {
             LazyColumn(
@@ -253,7 +277,7 @@ fun PixivSearchScreen(
                 item(key = "history") {
                     HistorySection(
                         history = state.history,
-                        onSearch = onSearchKeyword,
+                        onSearch = { word -> onSearchKeyword(word, state.filter) },
                         onClear = { state.history = PixivSearchHistory.clear(context) },
                     )
                 }
@@ -332,7 +356,7 @@ fun PixivSearchScreen(
                     SearchGoRow(
                         word = typedWord,
                         loading = state.typed.word == typedWord && state.typed.loading,
-                        onClick = { onSearchKeyword(typedWord) },
+                        onClick = { onSearchKeyword(typedWord, state.filter) },
                     )
                 }
                 val typed = state.typed
@@ -412,6 +436,7 @@ internal fun PixivSearchInputBar(
     onSearch: () -> Unit,
     onClear: (() -> Unit)? = null,
     showSearchButton: Boolean = true,
+    leading: (@Composable () -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     Surface(
@@ -427,6 +452,10 @@ internal fun PixivSearchInputBar(
             modifier = Modifier.padding(start = 10.dp, end = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            if (leading != null) {
+                leading()
+                Spacer(Modifier.width(2.dp))
+            }
             BasicTextField(
                 value = value,
                 onValueChange = onValueChange,
@@ -690,4 +719,49 @@ private fun TypedSkeleton() {
             }
         }
     }
+}
+
+/** 搜索框旁的筛选下拉：插画·漫画 / 小说 / 用户。 */
+@Composable
+private fun PixivSearchFilterDropdown(selected: String, onSelect: (String) -> Unit) {
+    var expanded by remember { mutableStateOf(false) }
+    Box {
+        Row(
+            modifier = Modifier
+                .clip(RoundedCornerShape(6.dp))
+                .clickable { expanded = true }
+                .padding(horizontal = 6.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = stringResource(pixivSearchFilterLabelRes(selected)),
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.primary,
+                maxLines = 1,
+            )
+            Icon(
+                painter = painterResource(R.drawable.ic_arrow_drop_down),
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            PixivSearchFilter.all.forEach { filter ->
+                DropdownMenuItem(
+                    text = { Text(stringResource(pixivSearchFilterLabelRes(filter))) },
+                    onClick = {
+                        expanded = false
+                        onSelect(filter)
+                    },
+                )
+            }
+        }
+    }
+}
+
+private fun pixivSearchFilterLabelRes(filter: String): Int = when (filter) {
+    PixivSearchFilter.NOVEL -> R.string.pixiv_seg_novel
+    PixivSearchFilter.USER -> R.string.pixiv_search_filter_user
+    else -> R.string.pixiv_search_filter_illust_manga
 }

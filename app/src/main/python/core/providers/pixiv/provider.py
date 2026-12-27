@@ -344,6 +344,10 @@ class PixivProvider(Provider):
                                         p=page, s_mode=s_mode, scd=scd, ecd=ecd)
         raise ValueError("不支持的搜索分类：%s" % category)
 
+    def search_users(self, nick, page=1, conf=None):
+        """用户（画师）搜索：``/ajax/search/users?nick=...&p=...&lang=zh``（需登录）。"""
+        return self.client(conf).search_users(str(nick or ""), p=max(1, int(page)))
+
     def ranking(self, kind="day", page=1, conf=None, content="illust", date=None):
         mode = _RANKING_MODE_MAP.get(str(kind or "day").strip().lower())
         if mode is None:

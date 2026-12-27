@@ -141,6 +141,10 @@ fun AppShell(
     val search = remember { SearchState() }
     val pixivSearch = remember { PixivSearchState() }
     val pixivResults = remember { PixivSearchResultsState() }
+    // 设置页当前二级分类（null = 设置首页 6 类分类卡片；SFW 弹窗「去设置」直达账号与平台）
+    var settingsCategory by remember { mutableStateOf<SettingsCategory?>(null) }
+    // 纯数字 ID 直达详情校验在途标记（避免重复点击并发请求）
+    var pixivDirectBusy by remember { mutableStateOf(false) }
     val pixivBookmarks = remember { PixivBookmarksState() }
     // 书签页入口锁定：收藏=插画·漫画（illust），书签=小说（novel）；两者不混排
     var bookmarkLockKind by remember { mutableStateOf<String?>(null) }
@@ -175,7 +179,11 @@ fun AppShell(
             )
         }
     }
-    sfw.openSettings = { stack = stack + AppRoute.Settings }
+    sfw.openSettings = {
+        // 「去设置」直达对应分类：Pixiv 安全模式属于「账号与平台」
+        settingsCategory = SettingsCategory.ACCOUNT_PLATFORM
+        stack = stack + AppRoute.Settings
+    }
     // 统一错误回退弹窗（Task 3.4）：全局只此一份，页面通过 onPixivError 上报四类 Pixiv 错误
     val errorCenter = remember { PixivErrorCenter() }
     // Pixiv 批量入队（Task 4.7.3）：长按作品卡进入多选，底部操作条统一入队
@@ -396,6 +404,78 @@ fun AppShell(
         pixivResults.open(word, pixivResults.category, true)
     }
 
+    /** 落地页筛选映射到结果页类别：插画·漫画 → 插画 tab；小说 → 小说 tab；用户 → 用户 tab。 */
+    fun openPixivResultsByFilter(keyword: String, filter: String) {
+        val category = when (filter) {
+            PixivSearchFilter.NOVEL -> MediaKind.NOVEL
+            PixivSearchFilter.USER -> PIXIV_SEARCH_CATEGORY_USERS
+            else -> MediaKind.ILLUST
+        }
+        openPixivResults(keyword, category, fromTag = false)
+    }
+
+    /** 直达详情校验失败：404 提示失效并留在当前页；其余按统一错误弹窗 / 原样提示处理。 */
+    fun reportDirectSearchError(err: ApiResult.Err, retry: () -> Unit) {
+        when {
+            err.code == "not_found" -> Toast.makeText(
+                context,
+                R.string.pixiv_work_invalid,
+                Toast.LENGTH_SHORT,
+            ).show()
+
+            isPixivDialogError(err) -> reportPixivError(err, retry)
+            else -> Toast.makeText(
+                context,
+                err.message.ifBlank { err.code },
+                Toast.LENGTH_SHORT,
+            ).show()
+        }
+    }
+
+    /**
+     * 落地页提交搜索：纯数字关键词按当前筛选直达详情接口
+     * （插画·漫画 → `/ajax/illust/{id}`；小说 → `/ajax/novel/{id}`；用户 → `/ajax/user/{id}`），
+     * 失效（404）提示「作品已失效或已删除」并留在当前页；其余走结果页。
+     */
+    fun submitPixivSearch(keyword: String, filter: String) {
+        val word = keyword.trim()
+        if (word.isEmpty()) return
+        if (!isPixivIdKeyword(word)) {
+            openPixivResultsByFilter(word, filter)
+            return
+        }
+        if (pixivDirectBusy) return
+        pixivDirectBusy = true
+        scope.launch {
+            try {
+                when (filter) {
+                    PixivSearchFilter.NOVEL -> when (val result = ApiBridge.novelDetail(word, "pixiv")) {
+                        is ApiResult.Ok -> openNovel(word, result.value.isR18, result.value.title)
+                        is ApiResult.Err -> reportDirectSearchError(result) {
+                            submitPixivSearch(word, filter)
+                        }
+                    }
+
+                    PixivSearchFilter.USER -> when (val result = ApiBridge.pixivArtistInfo(word)) {
+                        is ApiResult.Ok -> openArtist(word)
+                        is ApiResult.Err -> reportDirectSearchError(result) {
+                            submitPixivSearch(word, filter)
+                        }
+                    }
+
+                    else -> when (val result = ApiBridge.albumDetail(word, "pixiv")) {
+                        is ApiResult.Ok -> openAlbum("pixiv", word, result.value.isR18, result.value.title)
+                        is ApiResult.Err -> reportDirectSearchError(result) {
+                            submitPixivSearch(word, filter)
+                        }
+                    }
+                }
+            } finally {
+                pixivDirectBusy = false
+            }
+        }
+    }
+
     /** 打开 Pixiv 搜索落地页（AppBar 搜索图标进入）。 */
     fun openPixivSearchLanding() {
         sfw.allowedKey = null
@@ -473,6 +553,7 @@ fun AppShell(
         if (stack.size <= 1) return
         val leaving = stack.last()
         stack = stack.dropLast(1)
+        if (leaving == AppRoute.Settings) settingsCategory = null
         // 离开详情页即清掉「本次允许」；详情 ↔ 自己的阅读器之间来回不失效
         if (leaving == AppRoute.Album || leaving == AppRoute.NovelDetail) sfw.allowedKey = null
         if (leaving == AppRoute.Reader) closeReader()
@@ -783,7 +864,15 @@ fun AppShell(
         }
     }
 
-    BackHandler(enabled = stack.size > 1) { popPage() }
+    BackHandler(
+        enabled = stack.size > 1 || (current == AppRoute.Settings && settingsCategory != null),
+    ) {
+        if (current == AppRoute.Settings && settingsCategory != null) {
+            settingsCategory = null
+        } else {
+            popPage()
+        }
+    }
 
     // edge-to-edge 下系统栏图标明暗跟随应用主题（而非只跟随系统）
     val darkTheme = isDarkTheme(themeMode, isSystemInDarkTheme())
@@ -859,12 +948,26 @@ fun AppShell(
                                     overflow = TextOverflow.Ellipsis,
                                 )
 
+                                // 设置二级分类页：顶栏显示分类名（一级首页仍显示「设置」）
+                                current == AppRoute.Settings && settingsCategory != null -> Text(
+                                    text = stringResource(settingsCategory!!.titleRes),
+                                    style = MaterialTheme.typography.titleMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+
                                 else -> Text(stringResource(current.titleRes))
                             }
                         },
                         navigationIcon = {
-                            if (stack.size > 1) {
-                                IconButton(onClick = { popPage() }) {
+                            if (stack.size > 1 || settingsCategory != null) {
+                                IconButton(onClick = {
+                                    if (current == AppRoute.Settings && settingsCategory != null) {
+                                        settingsCategory = null
+                                    } else {
+                                        popPage()
+                                    }
+                                }) {
                                     Icon(
                                         painter = painterResource(R.drawable.ic_arrow_back),
                                         contentDescription = stringResource(R.string.btn_back),
@@ -896,16 +999,10 @@ fun AppShell(
                                         contentDescription = stringResource(R.string.sync_title),
                                     )
                                 }
-                                IconButton(onClick = { stack = stack + AppRoute.Settings }) {
-                                    Icon(
-                                        painter = painterResource(R.drawable.ic_settings),
-                                        contentDescription = stringResource(R.string.settings_title),
-                                    )
-                                }
-                            }
-                            if (current == AppRoute.PixivUserHome) {
-                                // 草稿 pixiv-user.html：个人首页右上角齿轮直达设置
-                                IconButton(onClick = { stack = stack + AppRoute.Settings }) {
+                                IconButton(onClick = {
+                                    settingsCategory = null
+                                    stack = stack + AppRoute.Settings
+                                }) {
                                     Icon(
                                         painter = painterResource(R.drawable.ic_settings),
                                         contentDescription = stringResource(R.string.settings_title),
@@ -1131,14 +1228,6 @@ fun AppShell(
                         onPixivError = reportPixivError,
                     )
 
-                    // Task 4.9：画师订阅页（入口=账号中心本地数据区域）
-                    AppRoute.Subscriptions -> SubscriptionsScreen(
-                        onOpenArtist = { uid -> openArtist(uid) },
-                        onOpenAlbum = { id, r18, title -> openAlbum("pixiv", id, r18, title) },
-                        mergeChapters = download.mergeChapters,
-                        modifier = Modifier.fillMaxSize(),
-                    )
-
                     // Task 5.3：Pixiv 系列页（入口=作品 / 小说详情页「查看系列」）
                     AppRoute.Series -> SeriesScreen(
                         kind = seriesKind,
@@ -1165,7 +1254,6 @@ fun AppShell(
                         state = account,
                         onOpenJmAccount = { stack = stack + AppRoute.JmAccount },
                         onOpenPixivAccount = { stack = stack + AppRoute.PixivUserHome },
-                        onOpenSubscriptions = { stack = stack + AppRoute.Subscriptions },
                         onOpenTagFavorites = {
                             tagFavorite.reset()
                             stack = stack + AppRoute.TagFavorite
@@ -1235,7 +1323,6 @@ fun AppShell(
                             history.sourceFilter = "pixiv"
                             stack = stack + AppRoute.History
                         },
-                        onOpenSettings = { stack = stack + AppRoute.Settings },
                         onOpenLogin = { stack = stack + AppRoute.WebLogin },
                         onSubmitClick = {
                             // 裁决（2026-12-25）：投稿作品不跳外链，仅提示去 Pixiv 官方渠道投稿
@@ -1341,8 +1428,8 @@ fun AppShell(
 
                     AppRoute.PixivSearch -> PixivSearchScreen(
                         state = pixivSearch,
-                        onSearchKeyword = { word ->
-                            openPixivResults(word, MediaKind.ILLUST, fromTag = false)
+                        onSearchKeyword = { word, filter ->
+                            submitPixivSearch(word, filter)
                         },
                         onSearchTag = { tag, category ->
                             openPixivResults(tag, category, fromTag = true)
@@ -1493,6 +1580,8 @@ fun AppShell(
                         },
                         sfwEnabled = sfw.enabled,
                         onSfwToggle = { sfw.updateEnabled(it) },
+                        category = settingsCategory,
+                        onCategoryChange = { settingsCategory = it },
                     )
 
                     AppRoute.Sync -> SyncScreen(

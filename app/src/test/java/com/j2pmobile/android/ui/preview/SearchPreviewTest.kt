@@ -36,11 +36,13 @@ import com.j2pmobile.android.MediaKind
 import com.j2pmobile.android.Pixipedia
 import com.j2pmobile.android.PixivSearchTagsData
 import com.j2pmobile.android.PixivSuggestData
+import com.j2pmobile.android.PixivUserCard
 import com.j2pmobile.android.SuggestTagGroup
 import com.j2pmobile.android.SuggestTagGroups
 import com.j2pmobile.android.TagBreadcrumbs
 import com.j2pmobile.android.TagRef
 import com.j2pmobile.android.ui.Jm2pdfTheme
+import com.j2pmobile.android.ui.PIXIV_SEARCH_CATEGORY_USERS
 import com.j2pmobile.android.ui.PixivHomeLoad
 import com.j2pmobile.android.ui.PixivSearchHistory
 import com.j2pmobile.android.ui.PixivSearchResultsState
@@ -96,7 +98,7 @@ class SearchPreviewTest {
         render {
             PixivSearchScreen(
                 state = state,
-                onSearchKeyword = {},
+                onSearchKeyword = { _, _ -> },
                 onSearchTag = { _, _ -> },
                 onOpenAlbum = {},
                 modifier = Modifier.fillMaxSize(),
@@ -114,7 +116,7 @@ class SearchPreviewTest {
         render {
             PixivSearchScreen(
                 state = state,
-                onSearchKeyword = {},
+                onSearchKeyword = { _, _ -> },
                 onSearchTag = { _, _ -> },
                 onOpenAlbum = {},
                 modifier = Modifier.fillMaxSize(),
@@ -151,6 +153,40 @@ class SearchPreviewTest {
             )
         }
         composeRule.onRoot().captureRoboImage("preview_search_pixiv_results_novel.png")
+    }
+
+    @Test
+    fun search_pixiv_results_users_light() {
+        val state = PixivSearchResultsState()
+        state.keyword = "初音ミク"
+        state.category = PIXIV_SEARCH_CATEGORY_USERS
+        state.loadedSeq = state.openSeq
+        state.users = listOf(
+            PixivUserCard(
+                userId = "92573681",
+                name = "示例画师甲",
+                avatarUrl = coverUrl(1),
+                followed = false,
+                works = fakeIllustWorks().take(4),
+            ),
+            PixivUserCard(
+                userId = "22862109",
+                name = "示例画师乙",
+                avatarUrl = coverUrl(2),
+                followed = true,
+                works = fakeIllustWorks().take(2),
+            ),
+        )
+        render {
+            SearchResultsScreen(
+                state = state,
+                onOpenAlbum = {},
+                onClear = {},
+                onSwitchTag = {},
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+        composeRule.onRoot().captureRoboImage("preview_search_pixiv_results_users.png")
     }
 
     @Test

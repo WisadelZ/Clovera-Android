@@ -305,12 +305,17 @@ internal fun PixivCategorySegment(
     selected: String,
     onSelect: (String) -> Unit,
     modifier: Modifier = Modifier,
+    /** 搜索结果页追加「用户」tab；探索页保持三分类不变。 */
+    showUserTab: Boolean = false,
 ) {
-    val tabs = listOf(
+    val tabs = mutableListOf(
         MediaKind.ILLUST to stringResource(R.string.pixiv_seg_illust),
         MediaKind.MANGA to stringResource(R.string.pixiv_seg_manga),
         MediaKind.NOVEL to stringResource(R.string.pixiv_seg_novel),
     )
+    if (showUserTab) {
+        tabs.add(PIXIV_SEARCH_CATEGORY_USERS to stringResource(R.string.pixiv_search_filter_user))
+    }
     Surface(
         modifier = modifier
             .fillMaxWidth()

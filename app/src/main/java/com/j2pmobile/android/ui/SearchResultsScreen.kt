@@ -18,6 +18,7 @@
  */
 package com.j2pmobile.android.ui
 
+import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -28,6 +29,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -36,7 +38,10 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -45,6 +50,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -55,7 +61,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -68,7 +76,10 @@ import com.j2pmobile.android.ExplorePageData
 import com.j2pmobile.android.LocalWorkStatesData
 import com.j2pmobile.android.MediaKind
 import com.j2pmobile.android.PixivSearchTagsData
+import com.j2pmobile.android.PixivUserCard
+import com.j2pmobile.android.PixivUserSearchData
 import com.j2pmobile.android.R
+import com.j2pmobile.android.ui.components.CoverImage
 import com.j2pmobile.android.ui.components.EmptySection
 import com.j2pmobile.android.ui.components.ImageFirstWorkCard
 import com.j2pmobile.android.ui.components.NovelRowCard
@@ -76,7 +87,11 @@ import com.j2pmobile.android.ui.components.NovelRowSkeleton
 import com.j2pmobile.android.ui.components.SkeletonBox
 import com.j2pmobile.android.ui.components.TagCollectDialog
 import com.j2pmobile.android.ui.components.WorkCardSkeleton
+import com.j2pmobile.android.ui.components.coverTargetPx
 import kotlinx.coroutines.launch
+
+/** 搜索结果「用户」tab 的内部类别值（不并入 MediaKind，避免影响作品收藏/下载逻辑）。 */
+internal const val PIXIV_SEARCH_CATEGORY_USERS = "users"
 
 /**
  * Pixiv 分类搜索结果状态（由 AppShell 持有）。
@@ -92,6 +107,8 @@ class PixivSearchResultsState(
         },
     val tagLoader: suspend (String) -> ApiResult<PixivSearchTagsData> =
         { tag -> ApiBridge.pixivSearchTags(tag) },
+    val userSearchLoader: suspend (String, Int) -> ApiResult<PixivUserSearchData> =
+        { nick, page -> ApiBridge.pixivSearchUsers(nick, page) },
 ) {
     var keyword by mutableStateOf("")
     var category by mutableStateOf(MediaKind.ILLUST)
@@ -101,6 +118,9 @@ class PixivSearchResultsState(
     var fromTag by mutableStateOf(false)
 
     var items by mutableStateOf<List<AlbumItem>>(emptyList())
+    var users by mutableStateOf<List<PixivUserCard>>(emptyList())
+    var usersPage by mutableIntStateOf(1)
+    var usersHasMore by mutableStateOf(false)
     var total by mutableStateOf(0)
     var capped by mutableStateOf(false)
     var accessibleTotal by mutableStateOf<Int?>(null)
@@ -128,12 +148,19 @@ class PixivSearchResultsState(
     ) {
         loadEpoch += 1
         keyword = keywordValue.trim()
-        category = if (categoryValue in MediaKind.all) categoryValue else MediaKind.ILLUST
+        category = if (categoryValue in MediaKind.all || categoryValue == PIXIV_SEARCH_CATEGORY_USERS) {
+            categoryValue
+        } else {
+            MediaKind.ILLUST
+        }
         fromTag = fromTagValue
         sort = "latest"
         time = "all"
         mode = "tag"
         items = emptyList()
+        users = emptyList()
+        usersPage = 1
+        usersHasMore = false
         total = 0
         capped = false
         accessibleTotal = null
@@ -183,8 +210,49 @@ fun SearchResultsScreen(
     onPixivError: PixivErrorReporter? = null,
 ) {
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
     // Task 2.18：标签页头相关标签长按收藏（点击仍原地切换标签搜索）
     var collectTag by remember { mutableStateOf<String?>(null) }
+    // 用户（画师）卡片关注状态：已关注再点先确认取关，再调官方接口
+    var followBusy by remember { mutableStateOf<String?>(null) }
+    var confirmUnfollow by remember { mutableStateOf<PixivUserCard?>(null) }
+
+    fun performUserFollow(user: PixivUserCard, follow: Boolean) {
+        if (user.userId.isBlank() || followBusy != null) return
+        val previous = user.followed
+        followBusy = user.userId
+        state.users = state.users.map {
+            if (it.userId == user.userId) it.copy(followed = follow) else it
+        }
+        scope.launch {
+            val result = if (follow) {
+                ApiBridge.pixivFollow(user.userId)
+            } else {
+                ApiBridge.pixivUnfollow(user.userId)
+            }
+            followBusy = null
+            when (result) {
+                is ApiResult.Ok -> Unit
+                is ApiResult.Err -> {
+                    state.users = state.users.map {
+                        if (it.userId == user.userId) it.copy(followed = previous) else it
+                    }
+                    if (isPixivDialogError(result) && onPixivError != null) {
+                        onPixivError.invoke(result) { performUserFollow(user, follow) }
+                    } else {
+                        Toast.makeText(
+                            context,
+                            context.getString(
+                                R.string.pixiv_follow_failed,
+                                result.message.ifBlank { result.code },
+                            ),
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+                }
+            }
+        }
+    }
 
     fun loadTagHeader() {
         if (!state.fromTag || state.tagHeader != null || state.tagHeaderLoading) return
@@ -217,6 +285,30 @@ fun SearchResultsScreen(
         state.hasMore = false
         state.capped = false
         state.accessibleTotal = null
+        state.users = emptyList()
+        state.usersPage = 1
+        state.usersHasMore = false
+        if (state.category == PIXIV_SEARCH_CATEGORY_USERS) {
+            state.tagHeader = null
+            state.tagHeaderLoading = false
+            scope.launch {
+                val result = state.userSearchLoader(word, 1)
+                if (token != state.epoch()) return@launch
+                state.loading = false
+                when (result) {
+                    is ApiResult.Err -> {
+                        state.error = result.message
+                        onPixivError?.invoke(result) { loadFirst() }
+                    }
+                    is ApiResult.Ok -> {
+                        state.users = result.value.users
+                        state.usersPage = result.value.page
+                        state.usersHasMore = result.value.hasMore
+                    }
+                }
+            }
+            return
+        }
         if (state.fromTag) {
             loadTagHeader()
         } else {
@@ -254,7 +346,32 @@ fun SearchResultsScreen(
     }
 
     fun loadMore() {
-        if (state.loading || state.loadingMore || !state.hasMore) return
+        if (state.loading || state.loadingMore) return
+        if (state.category == PIXIV_SEARCH_CATEGORY_USERS) {
+            if (!state.usersHasMore) return
+            val token = state.epoch()
+            val nextPage = state.usersPage + 1
+            state.loadingMore = true
+            state.loadMoreError = null
+            scope.launch {
+                val result = state.userSearchLoader(state.keyword, nextPage)
+                if (token != state.epoch()) return@launch
+                state.loadingMore = false
+                when (result) {
+                    is ApiResult.Err -> {
+                        state.loadMoreError = result.message
+                        onPixivError?.invoke(result) { loadMore() }
+                    }
+                    is ApiResult.Ok -> {
+                        state.users = (state.users + result.value.users).distinctBy { it.userId }
+                        state.usersPage = result.value.page
+                        state.usersHasMore = result.value.hasMore
+                    }
+                }
+            }
+            return
+        }
+        if (!state.hasMore) return
         val token = state.epoch()
         val category = state.category
         val nextPage = state.uiPage + 1
@@ -337,6 +454,7 @@ fun SearchResultsScreen(
         state.hasMore, state.loading, state.loadingMore, state.loadMoreError,
     ) {
         if (!filterActive) return@LaunchedEffect
+        if (state.category == PIXIV_SEARCH_CATEGORY_USERS) return@LaunchedEffect
         if (state.loading || state.loadingMore || !state.hasMore) return@LaunchedEffect
         if (state.loadMoreError != null) return@LaunchedEffect
         if (visibleItems.size < 6 && autoFillCount < 3) {
@@ -349,7 +467,8 @@ fun SearchResultsScreen(
     IdleListPrefetch(
         currentPage = state.uiPage,
         totalPages = if (state.hasMore) state.uiPage + 3 else state.uiPage,
-        ready = !state.loading && !state.loadingMore && state.loadMoreError == null &&
+        ready = state.category != PIXIV_SEARCH_CATEGORY_USERS &&
+            !state.loading && !state.loadingMore && state.loadMoreError == null &&
             state.items.isNotEmpty(),
         fetchPage = { page ->
             when (
@@ -381,23 +500,26 @@ fun SearchResultsScreen(
         PixivCategorySegment(
             selected = state.category,
             onSelect = ::selectTab,
+            showUserTab = true,
         )
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 12.dp, end = 12.dp, bottom = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            SortToggle(sort = state.sort, onSelect = ::changeSort)
-            Spacer(Modifier.weight(1f))
-            FilterMenu(
-                mode = state.mode,
-                time = state.time,
-                onSelectMode = ::changeMode,
-                onSelectTime = ::changeTime,
-                hideDownloaded = hideDownloaded,
-                onToggleHideDownloaded = onToggleHideDownloaded,
-            )
+        if (state.category != PIXIV_SEARCH_CATEGORY_USERS) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 12.dp, end = 12.dp, bottom = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                SortToggle(sort = state.sort, onSelect = ::changeSort)
+                Spacer(Modifier.weight(1f))
+                FilterMenu(
+                    mode = state.mode,
+                    time = state.time,
+                    onSelectMode = ::changeMode,
+                    onSelectTime = ::changeTime,
+                    hideDownloaded = hideDownloaded,
+                    onToggleHideDownloaded = onToggleHideDownloaded,
+                )
+            }
         }
         Box(
             modifier = Modifier
@@ -405,7 +527,11 @@ fun SearchResultsScreen(
                 .fillMaxWidth()
         ) {
             when {
-                state.loading -> ResultsSkeleton(isNovel = state.category == MediaKind.NOVEL)
+                state.loading -> if (state.category == PIXIV_SEARCH_CATEGORY_USERS) {
+                    UsersSkeleton()
+                } else {
+                    ResultsSkeleton(isNovel = state.category == MediaKind.NOVEL)
+                }
                 state.error != null -> Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -417,6 +543,18 @@ fun SearchResultsScreen(
                         onRetry = ::reloadFirst,
                     )
                 }
+
+                state.category == PIXIV_SEARCH_CATEGORY_USERS -> UserResults(
+                    state = state,
+                    sfwOn = sfwOn,
+                    workStates = workStates,
+                    followBusyUid = followBusy,
+                    onFollowClick = { user ->
+                        if (user.followed) confirmUnfollow = user else performUserFollow(user, true)
+                    },
+                    onOpenArtist = onOpenArtist,
+                    onLoadMore = ::loadMore,
+                )
 
                 state.category == MediaKind.NOVEL -> NovelResults(
                     state = state,
@@ -443,11 +581,32 @@ fun SearchResultsScreen(
     collectTag?.let { tag ->
         TagCollectDialog(tagName = tag, source = "pixiv", onDismiss = { collectTag = null })
     }
+    confirmUnfollow?.let { user ->
+        AlertDialog(
+            onDismissRequest = { confirmUnfollow = null },
+            title = { Text(stringResource(R.string.pixiv_unfollow_title)) },
+            text = { Text(stringResource(R.string.pixiv_unfollow_message, user.name)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmUnfollow = null
+                    performUserFollow(user, false)
+                }) {
+                    Text(stringResource(R.string.pixiv_unfollow_action))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmUnfollow = null }) {
+                    Text(stringResource(R.string.btn_cancel))
+                }
+            },
+        )
+    }
 }
 
 private fun apiCategory(category: String): String = when (category) {
     MediaKind.MANGA -> "manga"
     MediaKind.NOVEL -> "novels"
+    PIXIV_SEARCH_CATEGORY_USERS -> PIXIV_SEARCH_CATEGORY_USERS
     else -> "artworks"
 }
 
@@ -869,6 +1028,168 @@ private fun ResultsSkeleton(isNovel: Boolean) {
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             items(count = 6) { WorkCardSkeleton() }
+        }
+    }
+}
+
+/** 「用户」tab 结果：画师卡片（头像 / 昵称 / 关注按钮 / 代表作缩略图），整卡进画师页。 */
+@Composable
+private fun UserResults(
+    state: PixivSearchResultsState,
+    sfwOn: Boolean,
+    workStates: LocalWorkStatesData,
+    followBusyUid: String?,
+    onFollowClick: (PixivUserCard) -> Unit,
+    onOpenArtist: (String, String) -> Unit,
+    onLoadMore: () -> Unit,
+) {
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        if (state.users.isEmpty()) {
+            item(key = "empty") {
+                EmptySection(stringResource(R.string.pixiv_search_users_empty))
+            }
+        }
+        items(state.users, key = { it.userId }) { user ->
+            val works = workStates.filterVisible(user.works, false, sfwOn).take(4)
+            PixivUserResultCard(
+                user = user,
+                works = works,
+                followBusy = followBusyUid == user.userId,
+                onFollowClick = { onFollowClick(user) },
+                onClick = { onOpenArtist(user.userId, user.name) },
+            )
+        }
+        if (state.usersHasMore || state.loadMoreError != null) {
+            item(key = "load_more") {
+                UserLoadMoreFooter(state = state, onLoadMore = onLoadMore)
+            }
+        }
+    }
+}
+
+@Composable
+private fun PixivUserResultCard(
+    user: PixivUserCard,
+    works: List<AlbumItem>,
+    followBusy: Boolean,
+    onFollowClick: () -> Unit,
+    onClick: () -> Unit,
+) {
+    Surface(
+        onClick = onClick,
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+        tonalElevation = 0.dp,
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                CoverImage(
+                    url = user.avatarUrl,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape),
+                    maxWidthPx = coverTargetPx(48.dp),
+                    avatar = true,
+                )
+                Text(
+                    text = user.name.ifBlank { "—" },
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (user.followed) {
+                    OutlinedButton(
+                        onClick = onFollowClick,
+                        enabled = !followBusy,
+                        modifier = Modifier.heightIn(min = 48.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp),
+                    ) {
+                        Text(stringResource(R.string.pixiv_follow_state_followed), maxLines = 1)
+                    }
+                } else {
+                    Button(
+                        onClick = onFollowClick,
+                        enabled = !followBusy,
+                        modifier = Modifier.heightIn(min = 48.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp),
+                    ) {
+                        Text(stringResource(R.string.pixiv_follow_action), maxLines = 1)
+                    }
+                }
+            }
+            if (works.isNotEmpty()) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    works.forEach { work ->
+                        CoverImage(
+                            url = work.coverUrl,
+                            modifier = Modifier
+                                .size(72.dp)
+                                .clip(RoundedCornerShape(8.dp)),
+                            maxWidthPx = coverTargetPx(72.dp),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun UserLoadMoreFooter(state: PixivSearchResultsState, onLoadMore: () -> Unit) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        if (state.loadMoreError != null) {
+            Text(
+                text = stringResource(R.string.explore_search_failed, state.loadMoreError ?: ""),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.error,
+                textAlign = TextAlign.Center,
+            )
+        }
+        if (state.usersHasMore) {
+            OutlinedButton(onClick = onLoadMore, enabled = !state.loadingMore) {
+                if (state.loadingMore) {
+                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.width(6.dp))
+                    Text(stringResource(R.string.pixiv_search_loading_more), maxLines = 1)
+                } else {
+                    Text(stringResource(R.string.pixiv_search_load_more), maxLines = 1)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun UsersSkeleton() {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        repeat(4) {
+            SkeletonBox(Modifier.fillMaxWidth().height(96.dp))
         }
     }
 }

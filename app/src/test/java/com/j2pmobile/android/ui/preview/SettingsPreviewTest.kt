@@ -26,6 +26,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onRoot
 import com.github.takahirom.roborazzi.captureRoboImage
 import com.j2pmobile.android.ui.Jm2pdfTheme
+import com.j2pmobile.android.ui.SettingsCategory
 import com.j2pmobile.android.ui.SettingsScreen
 import com.j2pmobile.android.ui.ThemeMode
 import org.junit.Rule
@@ -57,6 +58,25 @@ class SettingsPreviewTest {
                 onLocalDataImported = {},
                 sfwEnabled = false,
                 onSfwToggle = {},
+                autoLoad = false,
+            )
+        }
+    }
+
+    @Test
+    fun settings_category_account_platform_light() {
+        render("preview_settings_category_account_platform_light.png") {
+            SettingsScreen(
+                themeMode = ThemeMode.LIGHT,
+                onThemeModeChange = {},
+                onRecreate = {},
+                onClearCache = {},
+                isDownloadActive = { false },
+                onCheckUpdate = {},
+                onLocalDataImported = {},
+                sfwEnabled = false,
+                onSfwToggle = {},
+                category = SettingsCategory.ACCOUNT_PLATFORM,
                 autoLoad = false,
             )
         }

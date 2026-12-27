@@ -98,7 +98,6 @@ fun PixivUserHomeScreen(
     onOpenFollowing: () -> Unit,
     onOpenFollowers: () -> Unit,
     onOpenLocalHistory: () -> Unit,
-    onOpenSettings: () -> Unit,
     onOpenLogin: () -> Unit,
     onSubmitClick: () -> Unit,
     modifier: Modifier = Modifier,
@@ -159,7 +158,6 @@ fun PixivUserHomeScreen(
         onOpenFollowing = onOpenFollowing,
         onOpenFollowers = onOpenFollowers,
         onOpenLocalHistory = { premiumNotice = true },
-        onOpenSettings = onOpenSettings,
         onSubmitClick = onSubmitClick,
         modifier = modifier,
     )
@@ -190,7 +188,6 @@ fun PixivUserHomeContent(
     onOpenFollowing: () -> Unit,
     onOpenFollowers: () -> Unit,
     onOpenLocalHistory: () -> Unit,
-    onOpenSettings: () -> Unit,
     onSubmitClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -381,12 +378,6 @@ fun PixivUserHomeContent(
                 }
                 GroupTitle(stringResource(R.string.pixiv_user_group_other))
                 ListCard {
-                    HomeRow(
-                        icon = "设",
-                        style = RowIconStyle.GREY,
-                        label = stringResource(R.string.settings_title),
-                        onClick = onOpenSettings,
-                    )
                     HomeRow(
                         icon = "屏",
                         style = RowIconStyle.GREY,

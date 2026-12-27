@@ -375,6 +375,14 @@
     <string name="status_favorite_failed">Failed to load favorites</string>
 
     <!-- 设置补全（第 4 步切片 4b） -->
+    <!-- Settings second-level categories (round 2 batch 3) -->
+    <string name="settings_category_general">General</string>
+    <string name="settings_category_account_platform">Accounts &amp; platforms</string>
+    <string name="settings_category_data_backup">Data &amp; backup</string>
+    <string name="settings_category_storage">Storage</string>
+    <string name="settings_group_jm">JMComic</string>
+    <string name="settings_group_pixiv">Pixiv</string>
+
     <string name="section_config">Configuration</string>
     <string name="desc_config">Export the current configuration for backup, or import one from a file. The UI refreshes right after importing.</string>
     <string name="btn_export_conf">Export Config</string>
@@ -787,6 +795,10 @@
     <string name="pixiv_novel_by">by %1$s</string>
     <string name="pixiv_novel_word_chip">%1$s chars</string>
     <!-- Pixiv 搜索体验 -->
+    <string name="pixiv_search_filter_illust_manga">Illustrations &amp; manga</string>
+    <string name="pixiv_search_filter_user">Users</string>
+    <string name="pixiv_search_users_empty">No matching users</string>
+    <string name="pixiv_work_invalid">This work is unavailable or has been deleted</string>
     <string name="pixiv_search_hint">Search illustrations / manga / novels…</string>
     <string name="pixiv_search_suggestions">Search suggestions</string>
     <string name="pixiv_search_related_tags">Related tags</string>
@@ -963,28 +975,6 @@
     <string name="pixiv_batch_r18_title">Selected works include %1$d R18 item(s)</string>
     <string name="ranking_date_pick">Pick date</string>
     <string name="ranking_date_latest">Latest</string>
-    <string name="artist_subscribe">Subscribe</string>
-    <string name="artist_subscribed">Subscribed</string>
-    <string name="artist_subscribe_failed">Subscription action failed</string>
-    <string name="subscriptions_title">Artist subscriptions</string>
-    <string name="subscriptions_entry_hint">Track new works from artists you subscribe to</string>
-    <string name="subscriptions_empty">No subscribed artists yet</string>
-    <string name="subscriptions_empty_hint">Tap Subscribe on an artist page to get new-work updates</string>
-    <string name="subscriptions_new_badge">%1$d new</string>
-    <string name="subscriptions_enqueue_new">Queue new works</string>
-    <string name="subscriptions_enqueue_all">Queue all new works</string>
-    <string name="subscriptions_check">Check updates</string>
-    <string name="subscriptions_unsubscribe">Unsubscribe</string>
-    <string name="subscriptions_unsubscribed">Unsubscribed</string>
-    <string name="subscriptions_checking">Checking updates…</string>
-    <string name="subscriptions_up_to_date">All up to date</string>
-    <string name="subscriptions_checked_found">Found %1$d new work(s)</string>
-    <string name="subscriptions_check_failed">Some artists failed to update (previous results kept)</string>
-    <string name="subscriptions_enqueued">Added to download queue</string>
-    <string name="subscriptions_duplicated">Already in the download queue</string>
-    <string name="subscriptions_no_downloadable">No downloadable new works (novels are not supported)</string>
-    <string name="subscriptions_failed">Operation failed: %1$s</string>
-    <string name="subscriptions_summary">%1$d artists · %2$d new</string>
     <string name="series_title">Series</string>
     <string name="series_view">View series</string>
     <string name="series_loading">Loading series…</string>

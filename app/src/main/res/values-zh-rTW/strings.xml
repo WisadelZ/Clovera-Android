@@ -373,6 +373,14 @@
     <string name="status_favorite_failed">收藏清單讀取失敗</string>
 
     <!-- 設定補全（第 4 步切片 4b） -->
+    <!-- 設定頁二級分類（第二輪回饋第三批） -->
+    <string name="settings_category_general">通用</string>
+    <string name="settings_category_account_platform">帳號與平台</string>
+    <string name="settings_category_data_backup">資料與備份</string>
+    <string name="settings_category_storage">儲存</string>
+    <string name="settings_group_jm">禁漫（JM）</string>
+    <string name="settings_group_pixiv">Pixiv</string>
+
     <string name="section_config">設定管理</string>
     <string name="desc_config">匯出目前設定以便備份，或從檔案匯入既有設定；匯入後介面立即重新整理。</string>
     <string name="btn_export_conf">匯出設定</string>
@@ -785,6 +793,10 @@
     <string name="pixiv_novel_by">by %1$s</string>
     <string name="pixiv_novel_word_chip">%1$s字</string>
     <!-- Pixiv 搜尋體驗 -->
+    <string name="pixiv_search_filter_illust_manga">插畫·漫畫</string>
+    <string name="pixiv_search_filter_user">使用者</string>
+    <string name="pixiv_search_users_empty">沒有找到符合條件的使用者</string>
+    <string name="pixiv_work_invalid">作品已失效或已刪除</string>
     <string name="pixiv_search_hint">搜尋插畫 / 漫畫 / 小說…</string>
     <string name="pixiv_search_suggestions">搜尋聯想</string>
     <string name="pixiv_search_related_tags">相關標籤</string>
@@ -961,28 +973,6 @@
     <string name="pixiv_batch_r18_title">已選作品包含 %1$d 個 R18 作品</string>
     <string name="ranking_date_pick">選擇日期</string>
     <string name="ranking_date_latest">回到最新</string>
-    <string name="artist_subscribe">訂閱</string>
-    <string name="artist_subscribed">已訂閱</string>
-    <string name="artist_subscribe_failed">訂閱操作失敗</string>
-    <string name="subscriptions_title">畫師訂閱</string>
-    <string name="subscriptions_entry_hint">追蹤訂閱畫師的新作品</string>
-    <string name="subscriptions_empty">尚未訂閱任何畫師</string>
-    <string name="subscriptions_empty_hint">在畫師主頁點「訂閱」即可追蹤新作品</string>
-    <string name="subscriptions_new_badge">有新作 %1$d</string>
-    <string name="subscriptions_enqueue_new">新作入隊</string>
-    <string name="subscriptions_enqueue_all">全部入隊</string>
-    <string name="subscriptions_check">檢查更新</string>
-    <string name="subscriptions_unsubscribe">取消訂閱</string>
-    <string name="subscriptions_unsubscribed">已取消訂閱</string>
-    <string name="subscriptions_checking">正在檢查更新…</string>
-    <string name="subscriptions_up_to_date">已是最新</string>
-    <string name="subscriptions_checked_found">發現 %1$d 個新作</string>
-    <string name="subscriptions_check_failed">部分畫師檢查失敗，已保留上次結果</string>
-    <string name="subscriptions_enqueued">已加入下載佇列</string>
-    <string name="subscriptions_duplicated">已在下載佇列中</string>
-    <string name="subscriptions_no_downloadable">沒有可入隊的新作（小說不支援下載）</string>
-    <string name="subscriptions_failed">操作失敗：%1$s</string>
-    <string name="subscriptions_summary">已訂閱 %1$d 位 · 新作 %2$d 項</string>
     <string name="series_title">系列</string>
     <string name="series_view">查看系列</string>
     <string name="series_loading">正在載入系列…</string>

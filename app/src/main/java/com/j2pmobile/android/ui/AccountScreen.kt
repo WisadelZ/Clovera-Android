@@ -17,6 +17,7 @@
 package com.j2pmobile.android.ui
 
 import android.widget.Toast
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -32,6 +33,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -51,6 +53,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -209,8 +212,6 @@ fun AccountScreen(
     onLaterItem: (ShelfItem) -> Unit = {},
     /** 点浏览历史里的作品条目（带来源与 r18，供安全模式拦截与多源详情用）。 */
     onOpenAlbumItem: ((AlbumItem) -> Unit)? = null,
-    /** Task 4.9：进入「画师订阅」页（入口在本地数据区域）。 */
-    onOpenSubscriptions: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val scope = rememberCoroutineScope()
@@ -359,7 +360,6 @@ fun AccountScreen(
         onOpenAlbumItem = onOpenAlbumItem,
         onRemoveContinue = { removeContinueItem(it) },
         onRemoveLater = { removeLaterItem(it) },
-        onOpenSubscriptions = onOpenSubscriptions,
         modifier = modifier,
     )
 }
@@ -385,7 +385,6 @@ fun AccountCenterContent(
     onOpenAlbumItem: ((AlbumItem) -> Unit)? = null,
     onRemoveContinue: (ShelfItem) -> Unit = {},
     onRemoveLater: (ShelfItem) -> Unit = {},
-    onOpenSubscriptions: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val openItem: (AlbumItem) -> Unit = { item -> onOpenAlbumItem?.invoke(item) }
@@ -502,51 +501,6 @@ fun AccountCenterContent(
                 onRemoveItem = { onRemoveLater(it) },
             )
         }
-        // Task 4.9 画师订阅入口（主人裁决 2026-12-25：放账号中心本地数据区域）
-        item { SubscriptionsEntryRow(onClick = onOpenSubscriptions) }
-    }
-}
-
-/** 「画师订阅」入口行（头像图标 + 标题 + 说明 + 右侧箭头，整行可点）。 */
-@Composable
-private fun SubscriptionsEntryRow(onClick: () -> Unit) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .background(MaterialTheme.colorScheme.surface)
-            .border(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 14.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        Icon(
-            painter = painterResource(R.drawable.ic_person),
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.primary,
-            modifier = Modifier.size(20.dp),
-        )
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = stringResource(R.string.subscriptions_title),
-                style = MaterialTheme.typography.titleSmall,
-                color = MaterialTheme.colorScheme.onSurface,
-            )
-            Text(
-                text = stringResource(R.string.subscriptions_entry_hint),
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-        Icon(
-            painter = painterResource(R.drawable.ic_chevron_right),
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.size(18.dp),
-        )
     }
 }
 
@@ -1128,6 +1082,7 @@ private fun LoginView(
                                         Color.Transparent
                                     }
                                 )
+                                .heightIn(min = 48.dp)
                                 .clickable {
                                     state.selectedAccount = if (selected) null else username
                                 }
@@ -1363,26 +1318,28 @@ private fun FavoritesSection(
         )
         // 收起时不去读 items / error：那两个状态变化时就不必重排这一段
         if (expanded) {
-            when {
-                error != null -> Text(
-                    text = stringResource(R.string.favorite_load_failed, error),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error,
-                )
+            CollapsibleBody {
+                when {
+                    error != null -> Text(
+                        text = stringResource(R.string.favorite_load_failed, error),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
 
-                items == null -> Text(
-                    text = stringResource(R.string.favorite_loading),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                    items == null -> Text(
+                        text = stringResource(R.string.favorite_loading),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
 
-                items.isEmpty() -> Text(
-                    text = stringResource(R.string.favorite_empty),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                    items.isEmpty() -> Text(
+                        text = stringResource(R.string.favorite_empty),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
 
-                else -> AlbumGridRows(items = items, onOpen = onOpenAlbum)
+                    else -> AlbumGridRows(items = items, onOpen = onOpenAlbum)
+                }
             }
         }
     }
@@ -1436,31 +1393,33 @@ internal fun TagFavoritesSection(
             onViewMore = onOpenTagFavorites,
         )
         if (expanded) {
-            when {
-                error != null -> Text(
-                    text = stringResource(R.string.tag_favorite_load_failed, error),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error,
-                )
+            CollapsibleBody {
+                when {
+                    error != null -> Text(
+                        text = stringResource(R.string.tag_favorite_load_failed, error),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
 
-                items == null -> Text(
-                    text = stringResource(R.string.tag_favorite_loading),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                    items == null -> Text(
+                        text = stringResource(R.string.tag_favorite_loading),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
 
-                items.isEmpty() -> Text(
-                    text = stringResource(R.string.tag_favorite_empty),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                    items.isEmpty() -> Text(
+                        text = stringResource(R.string.tag_favorite_empty),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
 
-                else -> FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    items.forEach { item ->
-                        TagPreviewChip(text = item.name, onClick = { choiceTag = item.name })
+                    else -> FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        items.forEach { item ->
+                            TagPreviewChip(text = item.name, onClick = { choiceTag = item.name })
+                        }
                     }
                 }
             }
@@ -1500,26 +1459,28 @@ private fun HistorySection(
             onViewMore = onOpenHistory,
         )
         if (expanded) {
-            when {
-                error != null -> Text(
-                    text = stringResource(R.string.history_load_failed, error),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error,
-                )
+            CollapsibleBody {
+                when {
+                    error != null -> Text(
+                        text = stringResource(R.string.history_load_failed, error),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
 
-                items == null -> Text(
-                    text = stringResource(R.string.history_loading),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                    items == null -> Text(
+                        text = stringResource(R.string.history_loading),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
 
-                items.isEmpty() -> Text(
-                    text = stringResource(R.string.history_empty),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                    items.isEmpty() -> Text(
+                        text = stringResource(R.string.history_empty),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
 
-                else -> AlbumGridRows(items = items, onOpen = onOpenAlbum)
+                    else -> AlbumGridRows(items = items, onOpen = onOpenAlbum)
+                }
             }
         }
     }
@@ -1551,36 +1512,42 @@ internal fun ShelfPreviewSection(
             onViewMore = onViewMore,
         )
         if (expanded) {
-            when {
-                error != null -> Text(
-                    text = stringResource(errorTemplateRes, error),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error,
-                )
+            CollapsibleBody {
+                when {
+                    error != null -> Text(
+                        text = stringResource(errorTemplateRes, error),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
 
-                items == null -> Text(
-                    text = stringResource(loadingRes),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                    items == null -> Text(
+                        text = stringResource(loadingRes),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
 
-                items.isEmpty() -> Text(
-                    text = stringResource(emptyRes),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                    items.isEmpty() -> Text(
+                        text = stringResource(emptyRes),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
 
-                else -> ShelfGridRows(
-                    items = items,
-                    onOpen = onOpenItem,
-                    onRemove = onRemoveItem,
-                )
+                    else -> ShelfGridRows(
+                        items = items,
+                        onOpen = onOpenItem,
+                        onRemove = onRemoveItem,
+                    )
+                }
             }
         }
     }
 }
 
-/** 折叠菜单标题行：箭头 + 标题（点击整行开合），展开时右侧出现「查看更多」。 */
+/**
+ * 折叠菜单标题行（卡片样式，参考原画师订阅入口卡片）：
+ * 12dp 圆角 + surface 底 + 1dp outlineVariant 边框，整行可点开合；
+ * 右侧「查看更多」常驻固定位置，点击直达完整页。
+ */
 @Composable
 private fun CollapsibleHeader(
     titleRes: Int,
@@ -1588,11 +1555,25 @@ private fun CollapsibleHeader(
     onToggleExpanded: () -> Unit,
     onViewMore: () -> Unit,
 ) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 52.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(MaterialTheme.colorScheme.surface)
+            .border(
+                1.dp,
+                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+                RoundedCornerShape(12.dp),
+            ),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
         Row(
             modifier = Modifier
                 .weight(1f)
-                .clickable(onClick = onToggleExpanded),
+                .heightIn(min = 52.dp)
+                .clickable(onClick = onToggleExpanded)
+                .padding(horizontal = 12.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(
@@ -1603,15 +1584,37 @@ private fun CollapsibleHeader(
             Spacer(Modifier.width(4.dp))
             Text(text = stringResource(titleRes), style = MaterialTheme.typography.titleMedium)
         }
-        if (expanded) {
-            TextButton(onClick = onViewMore) {
-                Text(stringResource(R.string.btn_view_more))
-                Icon(
-                    painter = painterResource(R.drawable.ic_chevron_right),
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp),
-                )
-            }
+        TextButton(
+            onClick = onViewMore,
+            modifier = Modifier
+                .heightIn(min = 48.dp)
+                .padding(end = 4.dp),
+        ) {
+            Text(stringResource(R.string.btn_view_more))
+            Icon(
+                painter = painterResource(R.drawable.ic_chevron_right),
+                contentDescription = null,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+    }
+}
+
+/** 折叠展开内容的紧邻子卡：与标题卡同样式，内边距 12dp，内容用 8dp 间距排布。 */
+@Composable
+private fun CollapsibleBody(content: @Composable () -> Unit) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+        tonalElevation = 0.dp,
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            content()
         }
     }
 }
@@ -1719,12 +1722,12 @@ private fun IconAction(
     tint: Color,
     onClick: () -> Unit,
 ) {
-    IconButton(onClick = onClick, modifier = Modifier.size(32.dp)) {
+    IconButton(onClick = onClick, modifier = Modifier.size(48.dp)) {
         Icon(
             painter = painterResource(iconRes),
             contentDescription = stringResource(labelRes),
             tint = tint,
-            modifier = Modifier.size(18.dp),
+            modifier = Modifier.size(20.dp),
         )
     }
 }

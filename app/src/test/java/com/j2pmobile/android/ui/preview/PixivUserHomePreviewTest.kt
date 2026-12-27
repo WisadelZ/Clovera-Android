@@ -96,7 +96,6 @@ class PixivUserHomePreviewTest {
             onOpenFollowing = {},
             onOpenFollowers = {},
             onOpenLocalHistory = {},
-            onOpenSettings = {},
             onSubmitClick = {},
             modifier = Modifier.fillMaxSize(),
         )

@@ -67,6 +67,7 @@ ACCEPT_LANGUAGE = "zh-CN,zh;q=0.9"
 # 各分页接口的每页条数（实测）
 SEARCH_PAGE_SIZE = 60          # 插画/漫画搜索（artworks / manga）
 NOVEL_SEARCH_PAGE_SIZE = 30    # 小说搜索
+USER_SEARCH_PAGE_SIZE = 10     # 用户（画师）搜索（/ajax/search/users 每页 10 条）
 RANKING_PAGE_SIZE = 50         # 榜单（ranking.php 与 ajax/ranking/novel）
 SEARCH_MAX_PAGES = 10          # 单关键词最多翻 10 页（插画/漫画 600 条、小说 300 条）
 USER_WORKS_PAGE_SIZE = 48      # 画师作品分页（illustmanga/tag 等）
@@ -1174,6 +1175,51 @@ class PixivClient(object):
                            params=params)
         body = payload.get("body") if isinstance(payload.get("body"), dict) else {}
         return _search_page(body.get("novel"), max(1, int(p)), NOVEL_SEARCH_PAGE_SIZE, _novel_item)
+
+    def search_users(self, nick, p=1, lang="zh"):
+        """用户（画师）搜索：``/ajax/search/users?nick=...&p=1&lang=zh``（需登录）。
+
+        2026-12-27 登录态实测：``body.users`` 每页 10 条（无 total）；代表作缩略图在
+        ``body.thumbnails.illust``（含 ``userId``，每位画师最多 4 条）。匿名请求返回 400，
+        这里统一按需要登录处理，让界面走登录回退弹窗。
+        """
+        if not self.cookie_header:
+            raise ProviderError(KIND_AUTH, "需要登录 Pixiv")
+        page = max(1, int(p))
+        keyword = str(nick or "").strip()
+        if not keyword:
+            return {"users": [], "page": page, "has_more": False}
+        payload = self.get("/ajax/search/users",
+                           params={"nick": keyword, "p": page, "lang": lang},
+                           auth=True)
+        body = payload.get("body") if isinstance(payload.get("body"), dict) else {}
+        rows = body.get("users") if isinstance(body.get("users"), list) else []
+        works_by_user = {}
+        for row in _thumbnail_rows(body, "illust"):
+            uid = str(row.get("userId") or "").strip()
+            if not uid:
+                continue
+            bucket = works_by_user.setdefault(uid, [])
+            if len(bucket) < 4:
+                bucket.append(_illust_item(row))
+        users = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            uid = str(row.get("userId") or "").strip()
+            if not uid:
+                continue
+            users.append({
+                "user_id": uid,
+                "name": str(row.get("name") or ""),
+                "account": str(row.get("pixivId") or ""),
+                "avatar_url": _big_avatar_url(str(row.get("imageBig") or row.get("image") or "")),
+                "comment": str(row.get("comment") or ""),
+                "followed": bool(row.get("isFollowed")),
+                "premium": bool(row.get("premium")),
+                "works": works_by_user.get(uid, []),
+            })
+        return {"users": users, "page": page, "has_more": len(rows) >= USER_SEARCH_PAGE_SIZE}
 
     def search_top(self, word, lang="zh"):
         """搜索落地页：``/ajax/search/top/{word}``（插画/漫画/小说头部结果 + 热门/相关标签）。"""
@@ -2504,7 +2550,7 @@ class PixivClient(object):
         if not ok:
             raise ProviderError(KIND_NETWORK,
                                 "Pixiv：关注失败%s" % ("（%s）" % detail if detail else ""))
-        self._invalidate_cache("following", "profile")
+        self._invalidate_cache("following", "profile", "list")
         return {"followed": True, "user_id": uid}
 
     def unfollow_user(self, user_id):
@@ -2520,5 +2566,5 @@ class PixivClient(object):
             ok = str(payload.get("user_id") or "") == uid
         if not ok:
             raise ProviderError(KIND_NETWORK, "Pixiv：取消关注失败")
-        self._invalidate_cache("following", "profile")
+        self._invalidate_cache("following", "profile", "list")
         return {"followed": False, "user_id": uid}

@@ -58,8 +58,6 @@ enum class AppRoute(@StringRes val titleRes: Int) {
     ArtistWorks(R.string.artist_all_works_title),
     NovelDetail(R.string.novel_detail_title),
     NovelReader(R.string.novel_reader_title),
-    // Task 4.9：画师订阅页（入口=账号中心「画师订阅」行）
-    Subscriptions(R.string.subscriptions_title),
     // Task 5.3：Pixiv 系列页（入口=作品 / 小说详情页「查看系列」）
     Series(R.string.series_title),
     TagFavorite(R.string.tag_favorite_title),

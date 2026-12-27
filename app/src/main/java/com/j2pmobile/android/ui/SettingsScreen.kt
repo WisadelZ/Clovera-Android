@@ -21,22 +21,33 @@ import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.StringRes
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -49,7 +60,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
@@ -71,12 +84,23 @@ import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.io.File
 
+/** 设置页二级分类（设置首页分类卡片 → 二级分类页）。 */
+enum class SettingsCategory(@StringRes val titleRes: Int) {
+    GENERAL(R.string.settings_category_general),
+    ACCOUNT_PLATFORM(R.string.settings_category_account_platform),
+    DATA_BACKUP(R.string.settings_category_data_backup),
+    STORAGE(R.string.settings_category_storage),
+    UPDATE(R.string.section_update),
+    ABOUT(R.string.about_title),
+}
+
 /**
  * 设置页（从账号页右上角的小齿轮进入，无独立按钮）。
  *
- * 内容与桌面版设置页对齐：**配置管理**（导出 / 导入）、**外观**、**语言**、
- * **账号设置**（自动登录并签到）、**缓存管理**（清除缓存），最后是**关于**
- * （由原帮助页并入，不再有独立路由）。
+ * 信息架构（第二轮反馈第三批）：
+ * - 设置首页为 6 类分类卡片（通用 / 账号与平台 / 数据与备份 / 存储 / 软件更新 / 关于）；
+ * - 点卡片进入二级分类页，该类条目在同一张卡片内用 `HorizontalDivider` 分隔；
+ * - 「账号与平台」内部再按平台分组：禁漫（JM） / Pixiv，SFW 拦截弹窗可直达该分类。
  *
  * 安卓端差异：
  * - 配置导入导出走 **SAF**（`CreateDocument` / `OpenDocument`）：拿到的是
@@ -103,6 +127,9 @@ fun SettingsScreen(
     /** Pixiv 安全模式（SFW）开关状态（由 AppShell 持有并持久化到 providers.pixiv.sfw）。 */
     sfwEnabled: Boolean = false,
     onSfwToggle: ((Boolean) -> Unit)? = null,
+    /** 当前打开的二级分类；null 显示设置首页 6 类分类卡片。 */
+    category: SettingsCategory? = null,
+    onCategoryChange: (SettingsCategory?) -> Unit = {},
     /** 预览用：false 时不联网（跳过配置 / 资源版本的组合期读取）。 */
     autoLoad: Boolean = true,
 ) {
@@ -300,223 +327,411 @@ fun SettingsScreen(
         }
     }
 
+    // ---- 各设置项的动作（与二级页布局解耦） ----
+    val pickTheme: (String) -> Unit = { mode ->
+        if (themeMode != mode) {
+            onThemeModeChange(mode)
+            persist(JSONObject().put("app", JSONObject().put("theme_mode", mode))) {
+                setStatus(
+                    R.string.status_theme_changed,
+                    StatusKind.OK,
+                    stringResourceNow(context, themeLabelRes(mode)),
+                )
+            }
+        }
+    }
+
+    val pickLanguage: (String) -> Unit = { code ->
+        if (AppLocale.language != code) {
+            persist(JSONObject().put("app", JSONObject().put("language", code))) {
+                AppLocale.language = code
+                AppLocale.save(context, code)   // 同步原生缓存，避免下次冷启动回退
+                onRecreate()
+            }
+        }
+    }
+
+    val setPreviewPages: (Boolean) -> Unit = { value ->
+        previewPages = value
+        persist(JSONObject().put("app", JSONObject().put("preview_pages", value))) {
+            setStatus(
+                if (value) R.string.status_preview_on else R.string.status_preview_off,
+                if (value) StatusKind.OK else StatusKind.IDLE,
+            )
+        }
+    }
+
+    val setAutoLogin: (Boolean) -> Unit = { value ->
+        autoLogin = value
+        persist(JSONObject().put("app", JSONObject().put("auto_login", value))) {
+            setStatus(
+                if (value) R.string.status_auto_login_on else R.string.status_auto_login_off,
+                if (value) StatusKind.OK else StatusKind.IDLE,
+            )
+        }
+    }
+
+    val exportConfig: () -> Unit = {
+        scope.launch {
+            when (val result = ApiBridge.exportConfigText()) {
+                is ApiResult.Ok -> {
+                    pendingExport = result.value
+                    exportLauncher.launch("conf.yml")
+                }
+
+                is ApiResult.Err ->
+                    setStatus(R.string.status_export_failed, StatusKind.ERR, result.message)
+            }
+        }
+    }
+
+    val importConfig: () -> Unit = {
+        // 任务进行中导入会与界面看到的进度打架，与桌面版一样先挡住
+        if (isDownloadActive()) {
+            setStatus(R.string.status_busy_restart, StatusKind.ERR)
+        } else {
+            importLauncher.launch(
+                arrayOf("text/*", "application/x-yaml", "application/octet-stream")
+            )
+        }
+    }
+
+    val exportLocal: () -> Unit = {
+        scope.launch {
+            when (val result = ApiBridge.localDataExportText()) {
+                is ApiResult.Ok -> {
+                    pendingLocalExport = result.value
+                    localExportLauncher.launch("collection.json")
+                }
+
+                is ApiResult.Err -> setStatus(
+                    R.string.status_local_export_failed,
+                    StatusKind.ERR,
+                    result.message,
+                )
+            }
+        }
+    }
+
+    val importLocal: () -> Unit = {
+        // 任务进行中导入会与界面看到的进度打架，与导入配置一样先挡住
+        if (isDownloadActive()) {
+            setStatus(R.string.status_busy_restart, StatusKind.ERR)
+        } else {
+            localImportLauncher.launch(
+                arrayOf("application/json", "text/*", "application/octet-stream")
+            )
+        }
+    }
+
+    val exportBackup: () -> Unit = {
+        scope.launch {
+            when (val result = ApiBridge.pixivExportBackup()) {
+                is ApiResult.Ok -> {
+                    pendingBackupExport = result.value
+                    backupExportLauncher.launch("bookmarks_backup.json")
+                }
+
+                is ApiResult.Err -> setStatus(
+                    R.string.status_backup_export_failed,
+                    StatusKind.ERR,
+                    result.message,
+                )
+            }
+        }
+    }
+
+    val pickCacheMb: (Int) -> Unit = { mb ->
+        if (imageDiskCacheMb != mb) {
+            imageDiskCacheMb = mb
+            val patch = JSONObject().put(
+                "providers",
+                JSONObject().put(
+                    "pixiv",
+                    JSONObject().put("cache", JSONObject().put("image_disk_mb", mb)),
+                ),
+            )
+            persist(patch) {
+                trimImageDiskCache()
+                setStatus(R.string.status_image_disk_cache, StatusKind.OK, mb.toString())
+            }
+        }
+    }
+
+    val clearCache: () -> Unit = {
+        onClearCache()
+        scope.launch {
+            when (val result = ApiBridge.clearCache()) {
+                is ApiResult.Ok -> setStatus(R.string.status_cache_cleared, StatusKind.OK)
+                is ApiResult.Err -> setStatus(
+                    R.string.status_error_hint, StatusKind.ERR, result.message
+                )
+            }
+        }
+    }
+
+    val pickChannel: (String) -> Unit = { channel ->
+        if (updateChannel != channel) {
+            updateChannel = channel
+            persist(JSONObject().put("app", JSONObject().put("update_channel", channel))) {
+                setStatus(
+                    R.string.status_update_channel,
+                    StatusKind.OK,
+                    stringResourceNow(context, channelLabelRes(channel)),
+                )
+            }
+        }
+    }
+
+    val setAutoUpdate: (Boolean) -> Unit = { value ->
+        autoUpdate = value
+        persist(JSONObject().put("app", JSONObject().put("auto_update", value))) {
+            setStatus(
+                if (value) R.string.status_auto_update_on else R.string.status_auto_update_off,
+                if (value) StatusKind.OK else StatusKind.IDLE,
+            )
+        }
+    }
+
+    val openCategory = category
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        // ---------------- 配置管理 ----------------
-        SectionTitle(stringResource(R.string.section_config))
-        Text(
-            text = stringResource(R.string.desc_config),
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        MonoText(stringResource(R.string.shell_config_path) + ": " + configPath)
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(
-                onClick = {
-                    scope.launch {
-                        when (val result = ApiBridge.exportConfigText()) {
-                            is ApiResult.Ok -> {
-                                pendingExport = result.value
-                                exportLauncher.launch("conf.yml")
-                            }
-
-                            is ApiResult.Err ->
-                                setStatus(R.string.status_export_failed, StatusKind.ERR, result.message)
+        if (openCategory == null) {
+            SettingsCategory.values().forEach { item ->
+                SettingsCategoryCard(item) { onCategoryChange(item) }
+            }
+        } else {
+            SettingsCard {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    when (openCategory) {
+                        SettingsCategory.GENERAL -> {
+                            AppearanceSection(themeMode = themeMode, onPickTheme = pickTheme)
+                            HorizontalDivider()
+                            LanguageSection(onPickLanguage = pickLanguage)
+                            HorizontalDivider()
+                            BrowseSection(previewPages = previewPages, onPreviewChange = setPreviewPages)
                         }
-                    }
-                },
-                modifier = Modifier.weight(1f),
-            ) {
-                Text(stringResource(R.string.btn_export_conf), maxLines = 1)
-            }
-            OutlinedButton(
-                onClick = {
-                    // 任务进行中导入会与界面看到的进度打架，与桌面版一样先挡住
-                    if (isDownloadActive()) {
-                        setStatus(R.string.status_busy_restart, StatusKind.ERR)
-                        return@OutlinedButton
-                    }
-                    importLauncher.launch(
-                        arrayOf("text/*", "application/x-yaml", "application/octet-stream")
-                    )
-                },
-                modifier = Modifier.weight(1f),
-            ) {
-                Text(stringResource(R.string.btn_import_conf), maxLines = 1)
-            }
-        }
 
-        // ---------------- 本地收藏数据（tag 收藏 + 收藏夹 + 浏览历史） ----------------
-        SectionTitle(stringResource(R.string.section_local_data))
-        Text(
-            text = stringResource(R.string.desc_local_data),
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(
-                onClick = {
-                    scope.launch {
-                        when (val result = ApiBridge.localDataExportText()) {
-                            is ApiResult.Ok -> {
-                                pendingLocalExport = result.value
-                                localExportLauncher.launch("collection.json")
-                            }
-
-                            is ApiResult.Err -> setStatus(
-                                R.string.status_local_export_failed,
-                                StatusKind.ERR,
-                                result.message,
+                        SettingsCategory.ACCOUNT_PLATFORM -> {
+                            AccountPlatformSection(
+                                autoLogin = autoLogin,
+                                onAutoLoginChange = setAutoLogin,
+                                sfwEnabled = sfwEnabled,
+                                onSfwToggle = onSfwToggle,
                             )
                         }
-                    }
-                },
-                modifier = Modifier.weight(1f),
-            ) {
-                Text(stringResource(R.string.btn_export_local), maxLines = 1)
-            }
-            OutlinedButton(
-                onClick = {
-                    // 任务进行中导入会与界面看到的进度打架，与导入配置一样先挡住
-                    if (isDownloadActive()) {
-                        setStatus(R.string.status_busy_restart, StatusKind.ERR)
-                        return@OutlinedButton
-                    }
-                    localImportLauncher.launch(
-                        arrayOf("application/json", "text/*", "application/octet-stream")
-                    )
-                },
-                modifier = Modifier.weight(1f),
-            ) {
-                Text(stringResource(R.string.btn_import_local), maxLines = 1)
-            }
-        }
-        OutlinedButton(
-            onClick = {
-                scope.launch {
-                    when (val result = ApiBridge.pixivExportBackup()) {
-                        is ApiResult.Ok -> {
-                            pendingBackupExport = result.value
-                            backupExportLauncher.launch("bookmarks_backup.json")
+
+                        SettingsCategory.DATA_BACKUP -> {
+                            DataBackupSection(
+                                configPath = configPath,
+                                onExportConfig = exportConfig,
+                                onImportConfig = importConfig,
+                                onExportLocal = exportLocal,
+                                onImportLocal = importLocal,
+                                onExportBackup = exportBackup,
+                            )
                         }
 
-                        is ApiResult.Err -> setStatus(
-                            R.string.status_backup_export_failed,
-                            StatusKind.ERR,
-                            result.message,
-                        )
+                        SettingsCategory.STORAGE -> {
+                            StorageSection(
+                                imageDiskCacheMb = imageDiskCacheMb,
+                                onPickCacheMb = pickCacheMb,
+                                onClearCache = clearCache,
+                                onClearHotfix = { clearHotfixOpen = true },
+                            )
+                        }
+
+                        SettingsCategory.UPDATE -> {
+                            UpdateSection(
+                                updateChannel = updateChannel,
+                                onPickChannel = pickChannel,
+                                onCheckUpdate = onCheckUpdate,
+                                autoUpdate = autoUpdate,
+                                onAutoUpdateChange = setAutoUpdate,
+                            )
+                        }
+
+                        SettingsCategory.ABOUT -> AboutSection(resVersion = resVersion)
                     }
                 }
-            },
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Text(stringResource(R.string.btn_export_backup), maxLines = 1)
+            }
         }
 
-        // ---------------- 外观 ----------------
-        SectionTitle(stringResource(R.string.section_appearance))
+        StatusLine(statusRes, statusArg, statusKind)
+    }
+
+    // 清除补丁：确认后删除 configDir()/hotfix 整个目录并强制重启
+    if (clearHotfixOpen) {
+        AlertDialog(
+            onDismissRequest = { clearHotfixOpen = false },
+            title = { Text(stringResource(R.string.clear_hotfix_confirm_title)) },
+            text = { Text(stringResource(R.string.clear_hotfix_confirm_body)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    clearHotfixOpen = false
+                    File(Platform.configDir(), "hotfix").deleteRecursively()
+                    forceRestart()
+                }) {
+                    Text(stringResource(R.string.btn_confirm))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { clearHotfixOpen = false }) {
+                    Text(stringResource(R.string.btn_cancel))
+                }
+            },
+        )
+    }
+}
+
+/** 设置首页的分类卡片：标题 + 右侧箭头（12dp 圆角、surface 底、1dp 边框、触控高度 ≥48dp）。 */
+@Composable
+private fun SettingsCategoryCard(category: SettingsCategory, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 52.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(MaterialTheme.colorScheme.surface)
+            .border(
+                1.dp,
+                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+                RoundedCornerShape(12.dp),
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
         Text(
-            text = stringResource(R.string.desc_appearance),
+            text = stringResource(category.titleRes),
+            style = MaterialTheme.typography.titleSmall,
+            color = MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.weight(1f),
+        )
+        Icon(
+            painter = painterResource(R.drawable.ic_chevron_right),
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(18.dp),
+        )
+    }
+}
+
+/** 二级分类页的卡片容器：12dp 圆角、surface 底、1dp outlineVariant 边框、14dp 内边距。 */
+@Composable
+private fun SettingsCard(content: @Composable ColumnScope.() -> Unit) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+        tonalElevation = 0.dp,
+    ) {
+        Column(modifier = Modifier.padding(14.dp), content = content)
+    }
+}
+
+/** 类内小节标题 + 说明。 */
+@Composable
+private fun SectionHeader(titleRes: Int, descRes: Int) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(
+            text = stringResource(titleRes),
+            style = MaterialTheme.typography.titleSmall,
+            color = MaterialTheme.colorScheme.primary,
+        )
+        Text(
+            text = stringResource(descRes),
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+    }
+}
+
+@Composable
+private fun AppearanceSection(themeMode: String, onPickTheme: (String) -> Unit) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        SectionHeader(R.string.section_appearance, R.string.desc_appearance)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             ThemeMode.all.forEach { mode ->
                 ChoiceButton(
                     text = stringResource(themeLabelRes(mode)),
                     selected = themeMode == mode,
-                    onClick = {
-                        if (themeMode == mode) return@ChoiceButton
-                        onThemeModeChange(mode)
-                        persist(JSONObject().put("app", JSONObject().put("theme_mode", mode))) {
-                            setStatus(
-                                R.string.status_theme_changed,
-                                StatusKind.OK,
-                                stringResourceNow(context, themeLabelRes(mode)),
-                            )
-                        }
-                    },
+                    onClick = { onPickTheme(mode) },
                 )
             }
         }
+    }
+}
 
-        // ---------------- 语言 ----------------
-        SectionTitle(stringResource(R.string.section_language))
-        Text(
-            text = stringResource(R.string.desc_language),
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+@Composable
+private fun LanguageSection(onPickLanguage: (String) -> Unit) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        SectionHeader(R.string.section_language, R.string.desc_language)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             AppLocale.languages.forEach { code ->
                 ChoiceButton(
                     text = AppLocale.nativeName(code),
                     selected = AppLocale.language == code,
-                    onClick = {
-                        if (AppLocale.language == code) return@ChoiceButton
-                        persist(JSONObject().put("app", JSONObject().put("language", code))) {
-                            AppLocale.language = code
-                            AppLocale.save(context, code)   // 同步原生缓存，避免下次冷启动回退
-                            onRecreate()
-                        }
-                    },
+                    onClick = { onPickLanguage(code) },
                 )
             }
         }
+    }
+}
 
-        // ---------------- 账号设置 ----------------
-        SectionTitle(stringResource(R.string.section_account_settings))
+@Composable
+private fun BrowseSection(previewPages: Boolean, onPreviewChange: (Boolean) -> Unit) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        SectionHeader(R.string.section_browse, R.string.desc_browse)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(stringResource(R.string.switch_preview_pages), maxLines = 1)
+            Spacer(Modifier.width(12.dp))
+            Switch(checked = previewPages, onCheckedChange = onPreviewChange)
+        }
+    }
+}
+
+/** 账号与平台：内部按平台分组（禁漫 JM / Pixiv）。 */
+@Composable
+private fun AccountPlatformSection(
+    autoLogin: Boolean,
+    onAutoLoginChange: (Boolean) -> Unit,
+    sfwEnabled: Boolean,
+    onSfwToggle: ((Boolean) -> Unit)?,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+            text = stringResource(R.string.settings_group_jm),
+            style = MaterialTheme.typography.titleSmall,
+            color = MaterialTheme.colorScheme.primary,
+        )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = stringResource(R.string.switch_auto_login),
+                style = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier.weight(1f),
+            )
+            Spacer(Modifier.width(12.dp))
+            Switch(checked = autoLogin, onCheckedChange = onAutoLoginChange)
+        }
         Text(
             text = stringResource(R.string.desc_account_settings),
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(stringResource(R.string.switch_auto_login))
-            Spacer(Modifier.width(12.dp))
-            Switch(
-                checked = autoLogin,
-                onCheckedChange = { value ->
-                    autoLogin = value
-                    persist(JSONObject().put("app", JSONObject().put("auto_login", value))) {
-                        setStatus(
-                            if (value) R.string.status_auto_login_on else R.string.status_auto_login_off,
-                            if (value) StatusKind.OK else StatusKind.IDLE,
-                        )
-                    }
-                },
-            )
-        }
-
-        // ---------------- 浏览设置 ----------------
-        SectionTitle(stringResource(R.string.section_browse))
+        HorizontalDivider()
         Text(
-            text = stringResource(R.string.desc_browse),
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            text = stringResource(R.string.settings_group_pixiv),
+            style = MaterialTheme.typography.titleSmall,
+            color = MaterialTheme.colorScheme.primary,
         )
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(stringResource(R.string.switch_preview_pages), maxLines = 1)
-            Spacer(Modifier.width(12.dp))
-            Switch(
-                checked = previewPages,
-                onCheckedChange = { value ->
-                    previewPages = value
-                    persist(JSONObject().put("app", JSONObject().put("preview_pages", value))) {
-                        setStatus(
-                            if (value) R.string.status_preview_on else R.string.status_preview_off,
-                            if (value) StatusKind.OK else StatusKind.IDLE,
-                        )
-                    }
-                },
-            )
-        }
-        // Pixiv 安全模式（Task 2.19）：仅过滤 Pixiv 来源的 R18 内容，开关状态由 AppShell 持有
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
                 text = stringResource(R.string.switch_pixiv_sfw),
@@ -534,14 +749,55 @@ fun SettingsScreen(
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+    }
+}
 
-        // ---------------- 缓存管理 ----------------
-        SectionTitle(stringResource(R.string.section_cache))
-        Text(
-            text = stringResource(R.string.desc_cache),
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+@Composable
+private fun DataBackupSection(
+    configPath: String,
+    onExportConfig: () -> Unit,
+    onImportConfig: () -> Unit,
+    onExportLocal: () -> Unit,
+    onImportLocal: () -> Unit,
+    onExportBackup: () -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        SectionHeader(R.string.section_config, R.string.desc_config)
+        MonoText(stringResource(R.string.shell_config_path) + ": " + configPath)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = onExportConfig, modifier = Modifier.weight(1f)) {
+                Text(stringResource(R.string.btn_export_conf), maxLines = 1)
+            }
+            OutlinedButton(onClick = onImportConfig, modifier = Modifier.weight(1f)) {
+                Text(stringResource(R.string.btn_import_conf), maxLines = 1)
+            }
+        }
+        HorizontalDivider()
+        SectionHeader(R.string.section_local_data, R.string.desc_local_data)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = onExportLocal, modifier = Modifier.weight(1f)) {
+                Text(stringResource(R.string.btn_export_local), maxLines = 1)
+            }
+            OutlinedButton(onClick = onImportLocal, modifier = Modifier.weight(1f)) {
+                Text(stringResource(R.string.btn_import_local), maxLines = 1)
+            }
+        }
+        HorizontalDivider()
+        OutlinedButton(onClick = onExportBackup, modifier = Modifier.fillMaxWidth()) {
+            Text(stringResource(R.string.btn_export_backup), maxLines = 1)
+        }
+    }
+}
+
+@Composable
+private fun StorageSection(
+    imageDiskCacheMb: Int,
+    onPickCacheMb: (Int) -> Unit,
+    onClearCache: () -> Unit,
+    onClearHotfix: () -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        SectionHeader(R.string.section_cache, R.string.desc_cache)
         // 图片磁盘缓存上限（2026-12-27 #23 口径：256 / 512 / 1024MB，默认 512MB）
         Text(
             text = stringResource(R.string.label_image_disk_cache),
@@ -558,55 +814,30 @@ fun SettingsScreen(
                 ChoiceButton(
                     text = stringResource(R.string.cache_size_mb, mb),
                     selected = imageDiskCacheMb == mb,
-                    onClick = {
-                        if (imageDiskCacheMb == mb) return@ChoiceButton
-                        imageDiskCacheMb = mb
-                        val patch = JSONObject().put(
-                            "providers",
-                            JSONObject().put(
-                                "pixiv",
-                                JSONObject().put("cache", JSONObject().put("image_disk_mb", mb)),
-                            ),
-                        )
-                        persist(patch) {
-                            trimImageDiskCache()
-                            setStatus(
-                                R.string.status_image_disk_cache,
-                                StatusKind.OK,
-                                mb.toString(),
-                            )
-                        }
-                    },
+                    onClick = { onPickCacheMb(mb) },
                 )
             }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(
-                onClick = {
-                    onClearCache()
-                    scope.launch {
-                        when (val result = ApiBridge.clearCache()) {
-                            is ApiResult.Ok -> setStatus(R.string.status_cache_cleared, StatusKind.OK)
-                            is ApiResult.Err -> setStatus(
-                                R.string.status_error_hint, StatusKind.ERR, result.message
-                            )
-                        }
-                    }
-                },
-                modifier = Modifier.weight(1f),
-            ) {
+            OutlinedButton(onClick = onClearCache, modifier = Modifier.weight(1f)) {
                 Text(stringResource(R.string.btn_clear_cache), maxLines = 1)
             }
-            OutlinedButton(
-                onClick = { clearHotfixOpen = true },
-                modifier = Modifier.weight(1f),
-            ) {
+            OutlinedButton(onClick = onClearHotfix, modifier = Modifier.weight(1f)) {
                 Text(stringResource(R.string.btn_clear_hotfix), maxLines = 1)
             }
         }
+    }
+}
 
-        // ---------------- 软件更新 ----------------
-        SectionTitle(stringResource(R.string.section_update))
+@Composable
+private fun UpdateSection(
+    updateChannel: String,
+    onPickChannel: (String) -> Unit,
+    onCheckUpdate: (String) -> Unit,
+    autoUpdate: Boolean,
+    onAutoUpdateChange: (Boolean) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(
             text = stringResource(R.string.desc_update),
             style = MaterialTheme.typography.bodySmall,
@@ -622,19 +853,7 @@ fun SettingsScreen(
                 ChoiceButton(
                     text = stringResource(channelLabelRes(channel)),
                     selected = updateChannel == channel,
-                    onClick = {
-                        if (updateChannel == channel) return@ChoiceButton
-                        updateChannel = channel
-                        persist(
-                            JSONObject().put("app", JSONObject().put("update_channel", channel))
-                        ) {
-                            setStatus(
-                                R.string.status_update_channel,
-                                StatusKind.OK,
-                                stringResourceNow(context, channelLabelRes(channel)),
-                            )
-                        }
-                    },
+                    onClick = { onPickChannel(channel) },
                 )
             }
         }
@@ -648,24 +867,15 @@ fun SettingsScreen(
             Spacer(Modifier.width(12.dp))
             Text(stringResource(R.string.switch_auto_update), maxLines = 1)
             Spacer(Modifier.width(8.dp))
-            Switch(
-                checked = autoUpdate,
-                onCheckedChange = { value ->
-                    autoUpdate = value
-                    persist(JSONObject().put("app", JSONObject().put("auto_update", value))) {
-                        setStatus(
-                            if (value) R.string.status_auto_update_on
-                            else R.string.status_auto_update_off,
-                            if (value) StatusKind.OK else StatusKind.IDLE,
-                        )
-                    }
-                },
-            )
+            Switch(checked = autoUpdate, onCheckedChange = onAutoUpdateChange)
         }
+    }
+}
 
-        // ---------------- 关于（并入设置底部） ----------------
-        Spacer(Modifier.height(4.dp))
-        SectionTitle(stringResource(R.string.about_title))
+@Composable
+private fun AboutSection(resVersion: String) {
+    val context = LocalContext.current
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         AboutRow(stringResource(R.string.help_version), stringResource(R.string.about_version_value))
         AboutRow(
             label = stringResource(R.string.about_res_version),
@@ -704,42 +914,7 @@ fun SettingsScreen(
         ) {
             Text(stringResource(R.string.help_issue_link))
         }
-
-        StatusLine(statusRes, statusArg, statusKind)
     }
-
-    // 清除补丁：确认后删除 configDir()/hotfix 整个目录并强制重启
-    if (clearHotfixOpen) {
-        AlertDialog(
-            onDismissRequest = { clearHotfixOpen = false },
-            title = { Text(stringResource(R.string.clear_hotfix_confirm_title)) },
-            text = { Text(stringResource(R.string.clear_hotfix_confirm_body)) },
-            confirmButton = {
-                TextButton(onClick = {
-                    clearHotfixOpen = false
-                    File(Platform.configDir(), "hotfix").deleteRecursively()
-                    forceRestart()
-                }) {
-                    Text(stringResource(R.string.btn_confirm))
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { clearHotfixOpen = false }) {
-                    Text(stringResource(R.string.btn_cancel))
-                }
-            },
-        )
-    }
-}
-
-@Composable
-private fun SectionTitle(text: String) {
-    Text(
-        text = text,
-        style = MaterialTheme.typography.titleSmall,
-        color = MaterialTheme.colorScheme.primary,
-        modifier = Modifier.padding(top = 8.dp),
-    )
 }
 
 @Composable
@@ -829,4 +1004,3 @@ private fun openUrl(context: Context, url: String) {
         LogBridge.append("ERR", "无法打开链接：$url")
     }
 }
-
