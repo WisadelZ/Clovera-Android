@@ -130,6 +130,14 @@ def scan_library(base_dir):
         else:
             entry["pdf"] = item.path
             entry["has_pdf"] = True
+            # PDF 条目也要能正确判来源（此前默认 jm，Pixiv 产物在来源筛选下会被隐藏）
+            try:
+                meta = _cached_pdf_info(item.path) or {}
+                src = str(meta.get("source") or "").strip().lower()
+                if src:
+                    entry["source"] = src
+            except Exception:
+                pass
             try:
                 entry["size"] += item.stat().st_size
             except OSError:

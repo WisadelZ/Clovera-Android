@@ -390,6 +390,47 @@ def ugoira_open(album_id, conf=None):
     return ugoira_prepare(conf, album_id)
 
 
+def ugoira_gif(album_id, conf=None):
+    """把缓存中的原始帧按每帧延迟拼成动画 GIF（原图 zip/原帧保留不变）；返回字节供相册保存。"""
+    import io
+    from PIL import Image
+    wid = _need_id(album_id)
+    with _ugoira_lock:
+        directory = ugoira_dir(wid)
+        meta = _read_prepared(directory, wid)
+        if meta is None:
+            meta = ugoira_prepare(conf, wid)
+        frames = meta.get("frames") or []
+        frames_real = os.path.realpath(os.path.join(directory, "frames"))
+        images = []
+        durations = []
+        for frame in frames:
+            name = _check_frame_name(frame.get("file"))
+            path = os.path.join(frames_real, name)
+            if not _inside(frames_real, path) or not os.path.isfile(path):
+                raise ProviderError(KIND_NOT_FOUND, "动图帧文件不存在：%s" % name)
+            with Image.open(path) as img:
+                images.append(img.convert("RGB"))
+            durations.append(max(20, int(frame.get("delay") or 0)))
+        if not images:
+            raise ProviderError(KIND_NOT_FOUND, "动图没有可拼接的帧")
+        buffer = io.BytesIO()
+        images[0].save(
+            buffer,
+            format="GIF",
+            save_all=True,
+            append_images=images[1:],
+            duration=durations,
+            loop=0,
+            disposal=2,
+        )
+        return {
+            "data": buffer.getvalue(),
+            "frame_count": len(images),
+            "mime_type": "image/gif",
+        }
+
+
 def ugoira_frame(album_id, index, conf=None):
     """读取缓存中的某一帧字节 + 该帧延迟；未准备时抛错（先调 :func:`ugoira_open`）。"""
     wid = _need_id(album_id)

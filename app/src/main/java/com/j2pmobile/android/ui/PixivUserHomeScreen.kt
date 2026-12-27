@@ -34,11 +34,13 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -100,37 +102,41 @@ fun PixivUserHomeScreen(
     modifier: Modifier = Modifier,
     onPixivError: PixivErrorReporter? = null,
 ) {
-    var load by remember { mutableStateOf<PixivUserHomeLoad>(PixivUserHomeLoad.Loading) }
+    var load by remember {
+        mutableStateOf<PixivUserHomeLoad>(
+            PixivSession.home?.let { PixivUserHomeLoad.Loaded(it) } ?: PixivUserHomeLoad.Loading
+        )
+    }
     var reloadKey by remember { mutableIntStateOf(0) }
 
     LaunchedEffect(reloadKey) {
-        load = PixivUserHomeLoad.Loading
-        when (val state = ApiBridge.pixivLoginState(verify = true)) {
-            is ApiResult.Ok -> {
-                if (!state.value.loggedIn || state.value.expired) {
-                    load = PixivUserHomeLoad.LoggedOut
-                } else {
-                    when (val home = ApiBridge.pixivSelfHome()) {
-                        is ApiResult.Ok -> load = PixivUserHomeLoad.Loaded(home.value)
-                        is ApiResult.Err -> {
-                            if (home.code == "auth_required") {
-                                load = PixivUserHomeLoad.LoggedOut
-                            } else {
-                                load = PixivUserHomeLoad.Error(home.message.ifBlank { home.code })
-                                onPixivError?.invoke(home) { reloadKey += 1 }
-                            }
-                        }
-                    }
-                }
-            }
-
+        // 先出缓存（本地登录态 + 上次个人资料），再后台刷新，切页返回不再整页转圈
+        if (reloadKey > 0) load = PixivUserHomeLoad.Loading
+        PixivSession.hydrateLocal()
+        val cachedHome = PixivSession.home
+        if (cachedHome != null) load = PixivUserHomeLoad.Loaded(cachedHome)
+        val state = PixivSession.refreshLogin(force = reloadKey > 0)
+        if (state == null || !state.loggedIn || state.expired) {
+            load = PixivUserHomeLoad.LoggedOut
+            PixivSession.invalidateHome()
+            return@LaunchedEffect
+        }
+        when (val home = PixivSession.refreshHome(force = true)) {
+            is ApiResult.Ok -> load = PixivUserHomeLoad.Loaded(home.value)
             is ApiResult.Err -> {
-                load = PixivUserHomeLoad.Error(state.message.ifBlank { state.code })
-                onPixivError?.invoke(state) { reloadKey += 1 }
+                if (home.code == "auth_required") {
+                    load = PixivUserHomeLoad.LoggedOut
+                } else if (PixivSession.home != null) {
+                    load = PixivUserHomeLoad.Loaded(PixivSession.home!!)
+                } else {
+                    load = PixivUserHomeLoad.Error(home.message.ifBlank { home.code })
+                    onPixivError?.invoke(home) { reloadKey += 1 }
+                }
             }
         }
     }
 
+    var premiumNotice by remember { mutableStateOf(false) }
     PixivUserHomeContent(
         load = load,
         onRetry = { reloadKey += 1 },
@@ -141,11 +147,23 @@ fun PixivUserHomeScreen(
         onOpenBookmarks = onOpenBookmarks,
         onOpenFollowing = onOpenFollowing,
         onOpenFollowers = onOpenFollowers,
-        onOpenLocalHistory = onOpenLocalHistory,
+        onOpenLocalHistory = { premiumNotice = true },
         onOpenSettings = onOpenSettings,
         onSubmitClick = onSubmitClick,
         modifier = modifier,
     )
+    if (premiumNotice) {
+        AlertDialog(
+            onDismissRequest = { premiumNotice = false },
+            title = { Text(stringResource(R.string.pixiv_user_local_history)) },
+            text = { Text(stringResource(R.string.pixiv_history_premium_only)) },
+            confirmButton = {
+                TextButton(onClick = { premiumNotice = false }) {
+                    Text(stringResource(R.string.btn_confirm))
+                }
+            },
+        )
+    }
 }
 
 /** Pixiv 个人首页无状态界面（供预览测试注入假数据直接出图）。 */
@@ -301,29 +319,22 @@ fun PixivUserHomeContent(
                         onClick = { onOpenArtist(profile.id) },
                     )
                     HomeRow(
-                        icon = "新",
-                        style = RowIconStyle.ORANGE,
-                        label = stringResource(R.string.pixiv_user_new_works),
-                        onClick = onOpenNewWorks,
-                    )
-                    HomeRow(
                         icon = "收",
                         style = RowIconStyle.PINK,
                         label = stringResource(R.string.pixiv_user_collection),
-                        onClick = onOpenCollection,
+                        onClick = onOpenBookmarks,
                     )
                     HomeRow(
                         icon = "记",
                         style = RowIconStyle.GREEN,
                         label = stringResource(R.string.pixiv_user_local_history),
-                        badge = { LocalMiniTag() },
                         onClick = onOpenLocalHistory,
                     )
                     HomeRow(
-                        icon = "签",
+                        icon = "新",
                         style = RowIconStyle.ORANGE,
-                        label = stringResource(R.string.pixiv_user_bookmarks),
-                        onClick = onOpenBookmarks,
+                        label = stringResource(R.string.pixiv_user_new_works),
+                        onClick = onOpenNewWorks,
                         showDivider = false,
                     )
                 }
@@ -386,7 +397,11 @@ private fun UserHeadCard(
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
             .background(MaterialTheme.colorScheme.surface)
-            .border(1.dp, Color(0xFFEEF1F5), RoundedCornerShape(12.dp))
+            .border(
+                1.dp,
+                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+                RoundedCornerShape(12.dp),
+            )
             .clickable(onClick = onClick)
             .padding(14.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -478,7 +493,11 @@ private fun ListCard(content: @Composable () -> Unit) {
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
             .background(MaterialTheme.colorScheme.surface)
-            .border(1.dp, Color(0xFFEEF1F5), RoundedCornerShape(12.dp)),
+            .border(
+                1.dp,
+                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+                RoundedCornerShape(12.dp),
+            ),
     ) {
         content()
     }
@@ -585,7 +604,7 @@ private fun HomeRow(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(1.dp)
-                    .background(Color(0xFFF1F3F7)),
+                    .background(MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)),
             )
         }
     }

@@ -9,10 +9,13 @@
 书签等由 ``TaskQueue`` 复用既有整理流程（``source=pixiv``）。
 """
 
+import json
 import logging
 import os
+import shutil
 import threading
 import time
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 
 import img2pdf
@@ -86,30 +89,50 @@ class PixivBackend(DownloadBackend):
     # -------------------------------------------------- 准备
 
     def plan(self, task, conf):
-        """准备元数据：标题 / 作者 / 标签 / 页列表（原图 URL、扩展名、宽高）/ 封面字节。"""
+        """准备元数据：标题 / 作者 / 标签 / 页列表（原图 URL、扩展名、宽高）/ 封面字节；动图走原图 zip。"""
         provider = self._provider()
         work_id = str(task.album_id)
         detail = provider.detail(work_id, conf=conf)
         plan = provider.download_plan(detail, conf=conf)
-        rows = provider.work_pages(work_id, conf=conf)
+        is_ugoira = int(getattr(detail, "illust_type", 0) or 0) == 2
+        ugoira = None
         pages = []
-        for index, row in enumerate(rows or []):
-            url = str((row or {}).get("url") or "").strip()
-            if not url:
+        if is_ugoira:
+            meta = provider.client(conf).ugoira_meta(work_id)
+            frames = [
+                {"file": str(row.get("file") or ""), "delay": max(0, int(row.get("delay") or 0))}
+                for row in (meta.get("frames") or []) if isinstance(row, dict)
+            ]
+            url = str(meta.get("original_src") or meta.get("src") or "").strip()
+            if not frames or not url:
                 raise net.ProviderError(net.KIND_NOT_FOUND,
-                                        "作品第 %d 页没有可下载的原图地址" % (index + 1))
-            ext = _page_extension(url)
-            pages.append({
-                "index": index,
+                                        "动图没有可下载的原图压缩包：%s" % work_id)
+            ugoira = {
                 "url": url,
-                "ext": ext,
-                "name": "%05d%s" % (index + 1, ext),
-                "width": int((row or {}).get("width") or 0),
-                "height": int((row or {}).get("height") or 0),
-            })
-        if not pages:
-            raise net.ProviderError(net.KIND_NOT_FOUND,
-                                    "作品没有可下载的页面：%s" % work_id)
+                "frames": frames,
+                "mime_type": str(meta.get("mime_type") or "image/jpeg"),
+            }
+            count = len(frames)
+        else:
+            rows = provider.work_pages(work_id, conf=conf)
+            for index, row in enumerate(rows or []):
+                url = str((row or {}).get("url") or "").strip()
+                if not url:
+                    raise net.ProviderError(net.KIND_NOT_FOUND,
+                                            "作品第 %d 页没有可下载的原图地址" % (index + 1))
+                ext = _page_extension(url)
+                pages.append({
+                    "index": index,
+                    "url": url,
+                    "ext": ext,
+                    "name": "%05d%s" % (index + 1, ext),
+                    "width": int((row or {}).get("width") or 0),
+                    "height": int((row or {}).get("height") or 0),
+                })
+            if not pages:
+                raise net.ProviderError(net.KIND_NOT_FOUND,
+                                        "作品没有可下载的页面：%s" % work_id)
+            count = len(pages)
         title = str(plan.title or detail.title or work_id).strip()
         author = str(plan.author or detail.author or "").strip()
         tag_names = []
@@ -132,14 +155,14 @@ class PixivBackend(DownloadBackend):
         task.merge_tags = ", ".join(tag_names)
         task.is_r18 = bool(getattr(detail, "is_r18", False))
         task.album_chapters = 1
-        task.album_pages = len(pages)
+        task.album_pages = count
         task.album_first_id = str(getattr(detail, "id", "") or work_id)
-        task.pages_total = len(pages)
+        task.pages_total = count
         task.pages_from_album = True
         task.cover_jpeg = cover_jpeg
         if not task.name:
             task.name = title or work_id
-        return {
+        out = {
             "source": self.source,
             "id": work_id,
             "kind": getattr(detail, "kind", "") or "",
@@ -148,25 +171,106 @@ class PixivBackend(DownloadBackend):
             "tags": tag_names,
             "r18": task.is_r18,
             "pages": pages,
-            "page_count": len(pages),
+            "page_count": count,
             "cover_jpeg": cover_jpeg,
         }
+        if ugoira is not None:
+            out["ugoira"] = ugoira
+        return out
+
+    def _run_ugoira(self, task, info, chapter_dir, conf, reporter, abort_check):
+        """动图下载：原样保存 originalSrc 压缩包 + 解出的原帧 + meta.json（全部原图，不生成 PDF）。"""
+        ugoira = info.get("ugoira") or {}
+        frames = list(ugoira.get("frames") or [])
+        title = str(task.merge_title or info.get("title") or task.album_id)
+        unit_id = str(task.album_id)
+        reporter.on_album_start_meta(title, len(frames), [chapter_dir])
+        try:
+            if abort_check():
+                return []
+            reporter.on_unit_start(chapter_dir, len(frames))
+            if abort_check():
+                return []
+            zip_path = os.path.join(chapter_dir, "ugoira.zip")
+            if not (os.path.isfile(zip_path) and zipfile.is_zipfile(zip_path)):
+                session = net.make_session(conf, headers=_IMAGE_HEADERS)
+                try:
+                    response = net.request_with_retry(
+                        session, "GET", ugoira["url"], source="pixiv", conf=conf,
+                        limiter=_IMAGE_LIMITER, max_retries=_PAGE_RETRIES)
+                    data = response.content or b""
+                finally:
+                    try:
+                        session.close()
+                    except Exception:
+                        pass
+                if not data:
+                    raise ValueError("动图原图压缩包为空")
+                tmp = zip_path + ".tmp"
+                with open(tmp, "wb") as file:
+                    file.write(data)
+                if not zipfile.is_zipfile(tmp):
+                    _remove_quietly(tmp)
+                    raise ValueError("动图原图压缩包校验失败（不是有效 zip）")
+                os.replace(tmp, zip_path)
+            with zipfile.ZipFile(zip_path) as archive:
+                by_name = {}
+                by_base = {}
+                for info_row in archive.infolist():
+                    if info_row.is_dir():
+                        continue
+                    by_name[info_row.filename] = info_row
+                    base = os.path.basename(info_row.filename.replace("\\", "/"))
+                    by_base.setdefault(base, info_row)
+                for frame in frames:
+                    if abort_check():
+                        return []
+                    raw_name = str(frame.get("file") or "").strip()
+                    base = os.path.basename(raw_name.replace("\\", "/"))
+                    if not base or base in (".", "..") or base.startswith("."):
+                        continue
+                    entry = by_name.get(raw_name) or by_base.get(base)
+                    if entry is None:
+                        raise ValueError("动图压缩包缺少帧文件：%s" % raw_name)
+                    target = os.path.join(chapter_dir, base)
+                    reporter.on_page_start(target, exists=False)
+                    tmp = target + ".tmp"
+                    with archive.open(entry) as source, open(tmp, "wb") as output:
+                        shutil.copyfileobj(source, output, length=256 * 1024)
+                    os.replace(tmp, target)
+                    reporter.on_page_done(target, is_new=True)
+            meta = {
+                "id": unit_id,
+                "title": title,
+                "mime_type": ugoira.get("mime_type") or "image/jpeg",
+                "frames": frames,
+                "frame_count": len(frames),
+                "source": "pixiv",
+            }
+            with open(os.path.join(chapter_dir, "meta.json"), "w", encoding="utf-8") as file:
+                json.dump(meta, file, ensure_ascii=False)
+            reporter.on_unit_done(chapter_dir)
+            return [[1, title, chapter_dir, "", unit_id]]
+        finally:
+            reporter.on_backend_end()
 
     # -------------------------------------------------- 下载
 
     def run(self, task, stage_dir, conf, reporter, abort_check):
-        """一次下载尝试：并发补齐缺失页 → 完整性校验 → 按需生成 PDF → 返回 stage_entries。"""
+        """一次下载尝试：动图走原图 zip 分支；静态作品并发补齐缺失页 → 完整性校验 → 按需生成 PDF → 返回 stage_entries。"""
         provider = self._provider()
         info = getattr(task, "plan_data", None) or {}
-        if not (isinstance(info, dict) and info.get("pages")):
+        if not (isinstance(info, dict) and (info.get("pages") or info.get("ugoira"))):
             info = self.plan(task, conf)
             task.plan_data = info
-        pages = list(info.get("pages") or [])
         title = str(task.merge_title or info.get("title") or task.album_id)
         unit_id = str(task.album_id)
         chapter_dir = os.path.join(stage_dir, album_info.safe_name(title) or unit_id)
         os.makedirs(chapter_dir, exist_ok=True)
         _clean_stale_tmp(chapter_dir)
+        if info.get("ugoira"):
+            return self._run_ugoira(task, info, chapter_dir, conf, reporter, abort_check)
+        pages = list(info.get("pages") or [])
         reporter.on_album_start_meta(title, len(pages), [chapter_dir])
         try:
             if abort_check():

@@ -1816,7 +1816,11 @@ class TaskQueue:
             pdfs.append(target_pdf)
         if task.discard_images and pdfs:
             # PDF 已生成 → 不保留图片：暂存目录里的各章图片目录随 _cleanup_stage 一并清理
+            for path in pdfs:
+                if not os.path.isfile(path):
+                    raise MergeFailedError("PDF 未落盘：%s" % path)
             self._record_output(task, "", pdfs)
+            self._log("下载输出已落盘（仅 PDF）：%s" % "、".join(pdfs))
             return pdfs
         target_dir = task.merge_target
         # 只有「上一轮残留、已有内容」的目录才清掉再重搬（避免编号错乱）。
@@ -1832,9 +1836,30 @@ class TaskQueue:
             except OSError:
                 pass
             raise MergeFailedError("合并后的图片文件夹里没有任何图片")
+        # 非图片附带文件（动图原图 zip / meta.json 等）一并搬到目标目录
+        for folder in folders:
+            try:
+                names = os.listdir(folder)
+            except OSError:
+                continue
+            for name in names:
+                src = os.path.join(folder, name)
+                dest = os.path.join(target_dir, name)
+                if os.path.isfile(src) and not os.path.exists(dest):
+                    try:
+                        shutil.move(src, dest)
+                    except Exception:
+                        pass
         if cover_jpeg:
             self._write_cover_file(target_dir, cover_jpeg)
         album_info.mark_image_folder(target_dir, series_id, source=task.source)
+        if not os.path.isdir(target_dir) or not os.listdir(target_dir):
+            raise MergeFailedError("整理后的图片目录未落盘：%s" % target_dir)
+        for path in pdfs:
+            if not os.path.isfile(path):
+                raise MergeFailedError("PDF 未落盘：%s" % path)
+        self._log("下载输出已落盘：目录=%s%s" % (
+            target_dir, ("；PDF=%s" % "、".join(pdfs)) if pdfs else ""))
         self._record_output(task, target_dir, pdfs)
         return pdfs
 
@@ -1885,6 +1910,7 @@ class TaskQueue:
             bundle = ""
         width = album_info.prefix_width(task.album_chapters)
         pdfs = []
+        moved_folders = []
         # 往同一个总文件夹里搬章节必须**串行**：同一本子的多个章节任务是并发跑的，
         # 若各算各的 `unique_path` 会撞名（一个覆盖另一个），所以按本子加锁。
         lock = self._album_lock(task.album_id, task.source) if multiple else None
@@ -1911,13 +1937,22 @@ class TaskQueue:
                 keep_images = not (task.discard_images and pdf_target)
                 if keep_images and folder and os.path.isdir(folder) and not os.path.exists(target):
                     os.replace(folder, target)
+                    moved_folders.append(target)
                     # 章节目录写进**该章节的 ID**：本地阅读时书签按章节归属
                     # （总文件夹里各章产物不参与资源管理器的类型筛选，标记只用于书签归属）
                     album_info.mark_image_folder(target, photo_id, source=task.source)
         finally:
             if lock is not None:
                 lock.release()
-        self._record_output(task, bundle, pdfs)
+        for path in pdfs:
+            if not os.path.isfile(path):
+                raise ValueError("PDF 未落盘：%s" % path)
+        for path in moved_folders:
+            if not os.path.isdir(path):
+                raise ValueError("图片目录未落盘：%s" % path)
+        if pdfs or moved_folders:
+            self._log("下载输出已落盘：%s" % "、".join(list(moved_folders) + list(pdfs)))
+        self._record_output(task, bundle or (moved_folders[0] if moved_folders else ""), pdfs)
         return pdfs
 
     def _ensure_bundle(self, task, download_dir, title):

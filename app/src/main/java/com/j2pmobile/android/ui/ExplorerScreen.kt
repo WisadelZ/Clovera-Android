@@ -102,6 +102,7 @@ import com.j2pmobile.android.ImportedPdf
 import com.j2pmobile.android.LibraryEntry
 import com.j2pmobile.android.LogBridge
 import com.j2pmobile.android.PdfMeta
+import com.j2pmobile.android.QueueBridge
 import com.j2pmobile.android.R
 import com.j2pmobile.android.ReaderSource
 import com.j2pmobile.android.ui.components.blurredBitmap
@@ -306,9 +307,13 @@ fun ExplorerScreen(
         }
     }
 
-    // 首次进入扫一次；之后由刷新按钮 / 搜索 / 排序触发
+    // 每次进入资源管理器都重新扫描（含从后台/其它页切回），避免新下载的产物看不见
     LaunchedEffect(Unit) {
-        if (!state.loaded && !state.loading) reload()
+        reload()
+    }
+    // 下载任务进入终态时自动重扫当前资源管理器
+    LaunchedEffect(Unit) {
+        QueueBridge.workRevision.collect { reload() }
     }
 
     /** 进入「总文件夹」看里面的章节产物（清掉搜索词与勾选，避免带着旧条件看新目录）。 */

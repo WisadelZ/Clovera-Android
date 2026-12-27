@@ -468,7 +468,7 @@ fun NovelDetailScreen(
         scope.launch {
             when (val result = ApiBridge.pixivArtistInfo(uid)) {
                 is ApiResult.Ok -> {
-                    authorAvatar = result.value.imageBig.ifBlank { result.value.avatarUrl }
+                    authorAvatar = result.value.avatarUrl.ifBlank { result.value.imageBig }
                     if (!cache.followState.containsKey(uid)) {
                         cache.setFollowed(uid, result.value.followed)
                     }
@@ -850,7 +850,7 @@ internal fun NovelDetailContent(
                     modifier = Modifier.size(16.dp),
                 )
                 Spacer(Modifier.width(4.dp))
-                Text(stringResource(R.string.btn_favorite), maxLines = 1)
+                Text(stringResource(if (liked) R.string.btn_liked else R.string.btn_like), maxLines = 1)
             }
             OutlinedButton(
                 onClick = onBookmarkClick,
@@ -865,7 +865,7 @@ internal fun NovelDetailContent(
                     modifier = Modifier.size(16.dp),
                 )
                 Spacer(Modifier.width(4.dp))
-                Text(stringResource(R.string.novel_bookmark), maxLines = 1)
+                Text(stringResource(R.string.btn_favorite), maxLines = 1)
             }
             OutlinedButton(
                 onClick = onToggleLater,
@@ -975,7 +975,12 @@ private fun NovelAuthorAvatar(
     size: Dp,
 ) {
     if (url.isNotBlank()) {
-        CoverImage(url = url, modifier = Modifier.size(size).clip(CircleShape))
+        CoverImage(
+            url = url,
+            modifier = Modifier.size(size).clip(CircleShape),
+            maxWidthPx = 256,
+            avatar = true,
+        )
     } else {
         PixivAuthorAvatar(name = name, authorId = authorId, size = size)
     }

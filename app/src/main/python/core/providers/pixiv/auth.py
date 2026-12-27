@@ -202,6 +202,32 @@ def fetch_write_credentials(client, lang="zh"):
     }
 
 
+def fetch_self_bundle(client, lang="zh"):
+    """一次 ``/ajax/user/self`` 取全登录摘要 + 写凭据；失败时退回旧的两步取法。"""
+    if hasattr(client, "self_bundle"):
+        try:
+            data = client.self_bundle(lang=lang)
+            if isinstance(data, dict):
+                return {
+                    "user_id": str(data.get("user_id") or ""),
+                    "nickname": str(data.get("nickname") or ""),
+                    "avatar": str(data.get("image") or ""),
+                    "premium": bool(data.get("premium")),
+                    "csrf_token": str(data.get("csrf_token") or ""),
+                }
+        except Exception:
+            pass
+    user = fetch_self_user(client, lang=lang)
+    creds = fetch_write_credentials(client, lang=lang)
+    return {
+        "user_id": user.get("user_id") or creds.get("user_id") or "",
+        "nickname": user.get("nickname") or "",
+        "avatar": "",
+        "premium": False,
+        "csrf_token": creds.get("csrf_token") or "",
+    }
+
+
 def _make_client(conf, header, client_factory=None):
     maker = client_factory or PixivClient
     return maker(conf, header)
@@ -236,17 +262,18 @@ def login_commit(cookie_header, conf=None, client_factory=None, illust_id=PROBE_
     try:
         if not probe_login(client, illust_id=illust_id):
             raise ProviderError(KIND_AUTH, "Cookie 无效或已过期，请重新登录后再试")
-        user = fetch_self_user(client)
-        creds = fetch_write_credentials(client)
+        bundle = fetch_self_bundle(client)
     finally:
         _close_quietly(client)
     now = int(time.time())
     record = {
-        "user_id": user.get("user_id") or creds.get("user_id") or "",
-        "nickname": user.get("nickname") or "",
+        "user_id": bundle.get("user_id") or "",
+        "nickname": bundle.get("nickname") or "",
+        "avatar": bundle.get("avatar") or "",
+        "premium": bool(bundle.get("premium")),
         "cookies": cookies,
         "cookie_header": header,
-        "csrf_token": creds.get("csrf_token") or "",
+        "csrf_token": bundle.get("csrf_token") or "",
         "saved_at": now,
         "last_ok_at": now,
     }
@@ -256,6 +283,8 @@ def login_commit(cookie_header, conf=None, client_factory=None, illust_id=PROBE_
         "logged_in": True,
         "user_id": str(saved.get("user_id") or ""),
         "nickname": str(saved.get("nickname") or ""),
+        "avatar": str(saved.get("avatar") or ""),
+        "premium": bool(saved.get("premium")),
         "saved_at": int(saved.get("saved_at") or now),
         "last_ok_at": int(saved.get("last_ok_at") or now),
     }
@@ -277,6 +306,8 @@ def login_state(conf=None, verify=True, client_factory=None, illust_id=PROBE_ILL
         "expired": False,
         "user_id": str((record or {}).get("user_id") or ""),
         "nickname": str((record or {}).get("nickname") or ""),
+        "avatar": str((record or {}).get("avatar") or ""),
+        "premium": bool((record or {}).get("premium")),
         "saved_at": int((record or {}).get("saved_at") or 0),
         "last_ok_at": int((record or {}).get("last_ok_at") or 0),
     }
@@ -293,19 +324,21 @@ def login_state(conf=None, verify=True, client_factory=None, illust_id=PROBE_ILL
             _apply_provider_cookie("")
             state["expired"] = True
             return state
-        user = fetch_self_user(client)
-        creds = fetch_write_credentials(client)
+        bundle = fetch_self_bundle(client)
     finally:
         _close_quietly(client)
     now = int(time.time())
     updated = dict(record or {})
     updated["cookie_header"] = header
-    if user.get("user_id") or creds.get("user_id"):
-        updated["user_id"] = user.get("user_id") or creds.get("user_id")
-    if user.get("nickname"):
-        updated["nickname"] = user["nickname"]
-    if creds.get("csrf_token"):
-        updated["csrf_token"] = creds["csrf_token"]
+    if bundle.get("user_id"):
+        updated["user_id"] = bundle["user_id"]
+    if bundle.get("nickname"):
+        updated["nickname"] = bundle["nickname"]
+    if bundle.get("avatar"):
+        updated["avatar"] = bundle["avatar"]
+    updated["premium"] = bool(bundle.get("premium"))
+    if bundle.get("csrf_token"):
+        updated["csrf_token"] = bundle["csrf_token"]
     updated["last_ok_at"] = now
     try:
         saved = account_mod.save_provider_record(PROVIDER, updated) or updated
@@ -317,6 +350,8 @@ def login_state(conf=None, verify=True, client_factory=None, illust_id=PROBE_ILL
         "verified": True,
         "user_id": str(saved.get("user_id") or state["user_id"]),
         "nickname": str(saved.get("nickname") or state["nickname"]),
+        "avatar": str(saved.get("avatar") or state.get("avatar") or ""),
+        "premium": bool(saved.get("premium")),
         "saved_at": int(saved.get("saved_at") or state["saved_at"]),
         "last_ok_at": int(saved.get("last_ok_at") or now),
     })

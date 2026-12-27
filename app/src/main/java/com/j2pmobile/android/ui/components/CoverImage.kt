@@ -39,25 +39,37 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import com.j2pmobile.android.CoverRequest
 import com.j2pmobile.android.NetConfig
+import com.j2pmobile.android.Platform
 import com.j2pmobile.android.R
 import com.j2pmobile.android.Socks5hClient
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.URL
+import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 
 /** 封面取图的全局并发闸：可见封面与空闲预取共用，避免一次涌出几十个请求被 CDN 限流。 */
 private const val COVER_CONCURRENCY = 8
+
+/** 头像单独一条并发闸（不跟大封面抢名额）。 */
+private const val AVATAR_CONCURRENCY = 6
 
 /** 空闲预取封面再收一道闸：保证它不会挤占可见封面的名额（可见的必须优先出图）。 */
 private const val PREFETCH_COVER_CONCURRENCY = 2
 
 private val coverGate = Semaphore(COVER_CONCURRENCY)
+private val avatarGate = Semaphore(AVATAR_CONCURRENCY)
 private val prefetchCoverGate = Semaphore(PREFETCH_COVER_CONCURRENCY)
+
+/** 同一 URL + 目标宽度在途去重：重复组合只发一次请求。 */
+private val coverInflight = ConcurrentHashMap<String, CompletableDeferred<Bitmap?>>()
 
 /**
  * 封面图内存缓存：按**字节数**计容量（约可用堆的 1/8，下限 4MB）。
@@ -81,6 +93,83 @@ object CoverCache {
 
     fun clear() {
         cache.evictAll()
+        try {
+            File(Platform.ctx().cacheDir, "img_cache").deleteRecursively()
+        } catch (_: Throwable) {
+            // ignore
+        }
+    }
+}
+
+private fun diskCacheFile(url: String): File {
+    val dir = File(Platform.ctx().cacheDir, "img_cache")
+    if (!dir.isDirectory) dir.mkdirs()
+    val digest = MessageDigest.getInstance("SHA-256").digest(url.toByteArray())
+    val name = digest.joinToString("") { "%02x".format(it) }
+    return File(dir, name)
+}
+
+private fun fetchCoverBytes(url: String): ByteArray? = try {
+    val headers = CoverRequest.headers(url)
+    val current = NetConfig.proxy
+    when {
+        current == null -> fetchThroughHttp(url, null, headers)
+        current.type == NetConfig.Type.HTTP -> fetchThroughHttp(
+            url,
+            Proxy(Proxy.Type.HTTP, InetSocketAddress(current.host, current.port)),
+            headers,
+        )
+        else -> Socks5hClient.fetch(url, current.host, current.port, headers)
+    }
+} catch (_: Throwable) {
+    null
+}
+
+private fun decodeSampled(bytes: ByteArray, maxWidthPx: Int): Bitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+    var sample = 1
+    val target = maxWidthPx.coerceAtLeast(64)
+    while (bounds.outWidth / (sample * 2) >= target) sample *= 2
+    return try {
+        BitmapFactory.decodeByteArray(
+            bytes, 0, bytes.size,
+            BitmapFactory.Options().apply { inSampleSize = sample },
+        )
+    } catch (_: Throwable) {
+        null
+    }
+}
+
+/** 磁盘 + 内存缓存 + 在途去重 + 降采样解码的封面/头像取图。 */
+private suspend fun loadCoverBitmap(url: String, maxWidthPx: Int, avatar: Boolean): Bitmap? {
+    if (url.isEmpty()) return null
+    CoverCache.get(url)?.let { return it }
+    val key = "$url|$maxWidthPx"
+    val deferred = CompletableDeferred<Bitmap?>()
+    val existing = coverInflight.putIfAbsent(key, deferred)
+    if (existing != null) return existing.await()
+    try {
+        val loaded = withContext(Dispatchers.IO) {
+            val disk = diskCacheFile(url)
+            val bytes = if (disk.isFile && disk.length() > 0) {
+                try { disk.readBytes() } catch (_: Throwable) { null }
+            } else {
+                null
+            } ?: fetchCoverBytes(url)?.also { data ->
+                try { disk.writeBytes(data) } catch (_: Throwable) { }
+            }
+            if (bytes != null && bytes.isNotEmpty()) decodeSampled(bytes, maxWidthPx) else null
+        }
+        if (loaded != null) CoverCache.put(url, loaded)
+        deferred.complete(loaded)
+        return loaded
+    } catch (_: Throwable) {
+        deferred.complete(null)
+        return null
+    } finally {
+        coverInflight.remove(key, deferred)
     }
 }
 
@@ -142,31 +231,35 @@ suspend fun warmCover(url: String) {
     prefetchCoverGate.withPermit {
         if (CoverCache.get(url) != null) return@withPermit
         coverGate.withPermit {
-            val loaded = withContext(Dispatchers.IO) { fetchCoverBitmap(url) }
-            if (loaded != null) CoverCache.put(url, loaded)
+            loadCoverBitmap(url, 512, avatar = false)
         }
     }
 }
 
 /**
- * 封面控件：命中缓存则立即显示，否则异步取图；取不到时显示占位图。
+ * 封面控件：命中缓存则立即显示，否则异步取图（磁盘缓存 + 在途去重 + 降采样）；取不到时显示占位图。
  *
  * 注意：**不做点击放大**（第 4 步的既定交互调整），点击行为由外层卡片统一处理。
  */
 @Composable
-fun CoverImage(url: String, modifier: Modifier = Modifier, blurred: Boolean = false) {
+fun CoverImage(
+    url: String,
+    modifier: Modifier = Modifier,
+    blurred: Boolean = false,
+    maxWidthPx: Int = 512,
+    avatar: Boolean = false,
+) {
     var bitmap by remember(url) { mutableStateOf(CoverCache.get(url)) }
 
-    LaunchedEffect(url) {
+    LaunchedEffect(url, maxWidthPx) {
         if (url.isNotEmpty() && bitmap == null) {
-            // 可见封面必须优先出图，所以走全局闸（预取只占其中 2 个名额）
-            val loaded = coverGate.withPermit {
-                withContext(Dispatchers.IO) { fetchCoverBitmap(url) }
+            // 头像走独立并发闸，避免排在大封面后面等待
+            val loaded = if (avatar) {
+                avatarGate.withPermit { loadCoverBitmap(url, maxWidthPx, avatar = true) }
+            } else {
+                coverGate.withPermit { loadCoverBitmap(url, maxWidthPx, avatar = false) }
             }
-            if (loaded != null) {
-                CoverCache.put(url, loaded)
-                bitmap = loaded
-            }
+            if (loaded != null) bitmap = loaded
         }
     }
 

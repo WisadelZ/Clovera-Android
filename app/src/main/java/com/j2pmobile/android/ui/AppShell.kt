@@ -49,6 +49,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -189,6 +190,7 @@ fun AppShell(onRecreate: () -> Unit) {
     var batchBookmarkBusy by remember { mutableStateOf(false) }
     var exploreSource by remember { mutableStateOf("jm") }
     var providers by remember { mutableStateOf<List<ProviderState>>(emptyList()) }
+    var pixivFilterOpen by remember { mutableStateOf(false) }
     val current = stack.last()
 
     // 批量入队只在浏览主页 / 搜索 / 榜单 / 画师页开放；离开这些页面时退出多选
@@ -605,6 +607,9 @@ fun AppShell(onRecreate: () -> Unit) {
         }
     }
 
+    // 启动即用本地账号记录预热 Pixiv 登录态缓存（纯本地，不发网络请求）
+    LaunchedEffect(Unit) { PixivSession.hydrateLocal() }
+
     // 启动公告：静默后台拉取；命中且未「下次更新前不再弹出」时提示一次
     LaunchedEffect(Unit) {
         delay(AUTO_UPDATE_DELAY_MS)
@@ -796,9 +801,18 @@ fun AppShell(onRecreate: () -> Unit) {
                                     overflow = TextOverflow.Ellipsis,
                                 )
 
-                                // 小说阅读器用小说标题当顶栏标题（取不到时退回通用标题）
-                                current == AppRoute.NovelReader && novelTitle.isNotEmpty() -> Text(
+                                // 小说阅读器 / 小说详情用小说标题当顶栏标题（取不到时退回通用标题）
+                                (current == AppRoute.NovelReader || current == AppRoute.NovelDetail) &&
+                                    novelTitle.isNotEmpty() -> Text(
                                     text = novelTitle,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+
+                                // Pixiv 详情按来源设计标题，不再套用禁漫的「本子详情」
+                                current == AppRoute.Album && albumSource == "pixiv" -> Text(
+                                    text = stringResource(R.string.pixiv_work_detail_title),
                                     style = MaterialTheme.typography.titleMedium,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
@@ -818,8 +832,14 @@ fun AppShell(onRecreate: () -> Unit) {
                             }
                         },
                         actions = {
-                            // Pixiv 探索主页：顶栏搜索入口（禁漫探索沿用页内搜索框，不在此重复）
+                            // Pixiv 探索主页：顶栏搜索入口 + 筛选图标菜单（SFW / 隐藏已下载收入其中）
                             if (current == AppRoute.Explore && exploreSource == "pixiv") {
+                                IconButton(onClick = { pixivFilterOpen = true }) {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_tune),
+                                        contentDescription = stringResource(R.string.pixiv_explore_options),
+                                    )
+                                }
                                 IconButton(onClick = { openPixivSearchLanding() }) {
                                     Icon(
                                         painter = painterResource(R.drawable.ic_search),
@@ -881,24 +901,9 @@ fun AppShell(onRecreate: () -> Unit) {
                 }
             },
             bottomBar = {
-                // 阅读器整屏都留给画面，底部导航收起（返回键回上一级）；
-                // 「阅读设置 / 书签」是阅读器的二级页，同样不显示底部导航
-                if (current != AppRoute.Reader &&
-                    current != AppRoute.NovelReader &&
-                    current != AppRoute.ReaderSettings &&
-                    current != AppRoute.Bookmarks &&
-                    current != AppRoute.WebLogin &&
-                    current != AppRoute.WebVerify &&
-                    // Task 3.5–3.10：账号来源详情页、Pixiv 个人首页 / 书签 / 收藏 / 关注粉丝 / 新作页按草稿无底部标签
-                    current != AppRoute.JmAccount &&
-                    current != AppRoute.PixivUserHome &&
-                    current != AppRoute.PixivBookmarks &&
-                    current != AppRoute.PixivBookmarkTags &&
-                    current != AppRoute.PixivCollection &&
-                    current != AppRoute.PixivFollowing &&
-                    current != AppRoute.PixivFollowers &&
-                    current != AppRoute.PixivNewWorks
-                ) {
+                // 二级压栈页面一律隐藏底栏（仅四个主 tab 显示）；多选操作条在任意允许页面保留
+                val showNavBar = stack.size == 1 && current in AppRoute.tabs
+                if (showNavBar || batch.selecting) {
                     Column {
                         // Task 4.7.3 批量入队操作条（多选模式才显示）
                         if (batch.selecting) {
@@ -910,22 +915,24 @@ fun AppShell(onRecreate: () -> Unit) {
                                 bookmarking = batchBookmarkBusy,
                             )
                         }
-                        NavigationBar {
-                            AppRoute.tabs.forEach { tab ->
-                                NavigationBarItem(
-                                    selected = current == tab,
-                                    onClick = {
-                                        sfw.allowedKey = null
-                                        stack = listOf(tab)
-                                    },
-                                    icon = {
-                                        Icon(
-                                            painter = painterResource(tabIconRes(tab)),
-                                            contentDescription = null,
-                                        )
-                                    },
-                                    label = { Text(stringResource(tab.titleRes)) },
-                                )
+                        if (showNavBar) {
+                            NavigationBar {
+                                AppRoute.tabs.forEach { tab ->
+                                    NavigationBarItem(
+                                        selected = current == tab,
+                                        onClick = {
+                                            sfw.allowedKey = null
+                                            stack = listOf(tab)
+                                        },
+                                        icon = {
+                                            Icon(
+                                                painter = painterResource(tabIconRes(tab)),
+                                                contentDescription = null,
+                                            )
+                                        },
+                                        label = { Text(stringResource(tab.titleRes)) },
+                                    )
+                                }
                             }
                         }
                     }
@@ -1441,6 +1448,8 @@ fun AppShell(onRecreate: () -> Unit) {
                         onFinished = {
                             // Task 5.1：登录 / 切号后作废插画主页缓存，避免沿用上一个身份的数据
                             pixivExplore.invalidateIllust()
+                            PixivSession.invalidateHome()
+                            scope.launch { PixivSession.onLoggedIn() }
                             popPage()
                             errorCenter.runAfterAuth()
                         },
@@ -1666,6 +1675,49 @@ fun AppShell(onRecreate: () -> Unit) {
                             text = stringResource(R.string.notice_mute_before_update),
                             style = MaterialTheme.typography.bodySmall,
                         )
+                    }
+                },
+            )
+        }
+
+        // Pixiv 探索页筛选菜单（SFW 安全模式 / 隐藏已下载收纳到顶栏图标）
+        if (pixivFilterOpen) {
+            AlertDialog(
+                onDismissRequest = { pixivFilterOpen = false },
+                title = { Text(stringResource(R.string.pixiv_explore_options)) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = stringResource(R.string.filter_pixiv_sfw),
+                                modifier = Modifier.weight(1f),
+                            )
+                            Switch(
+                                checked = sfw.enabled,
+                                onCheckedChange = { sfw.updateEnabled(it) },
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = stringResource(R.string.filter_hide_downloaded),
+                                modifier = Modifier.weight(1f),
+                            )
+                            Switch(
+                                checked = hideDownloaded,
+                                onCheckedChange = { onToggleHideDownloaded() },
+                            )
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { pixivFilterOpen = false }) {
+                        Text(stringResource(R.string.btn_confirm))
                     }
                 },
             )

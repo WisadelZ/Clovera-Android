@@ -224,9 +224,23 @@ class PixivProvider(Provider):
             self._auth_loaded = True
             if header != self._cookie_header:
                 self._cookie_header = header
-                self._csrf_token = ""
-                self._user_id = ""
                 self._key = None
+                if header:
+                    # 重新挂 Cookie（登录提交 / verify）时从账号记录恢复写凭据，避免把 csrf/user_id 清空
+                    csrf_token = ""
+                    user_id = ""
+                    try:
+                        from core import account as account_mod
+                        record = account_mod.load_provider_record("pixiv") or {}
+                        csrf_token = str(record.get("csrf_token") or "")
+                        user_id = str(record.get("user_id") or "")
+                    except Exception:
+                        pass
+                    self._csrf_token = csrf_token
+                    self._user_id = user_id
+                else:
+                    self._csrf_token = ""
+                    self._user_id = ""
 
     # ---- 客户端（按代理配置 / Cookie / 写凭据变化重建） ----
     def client(self, conf=None):
@@ -504,7 +518,7 @@ class PixivProvider(Provider):
         return fetch_image_bytes(conf if conf is not None else config_mod.load_conf(), url)
 
     def preview_pages(self, work_id, conf=None, limit=PREVIEW_LIMIT):
-        """详情页预览：前几页图片（regular 画质 + UA/Referer/代理），失败的页跳过。"""
+        """详情页预览：前几页图片（**original 原图优先** + UA/Referer/代理），失败的页跳过。"""
         conf = conf if conf is not None else config_mod.load_conf()
         client = self.client(conf)
         pages = client.illust_pages(work_id)[:max(1, int(limit))]
@@ -515,7 +529,7 @@ class PixivProvider(Provider):
             page = pages[index]
             urls = page.get("urls") if isinstance(page.get("urls"), dict) else {}
             url = ""
-            for key in ("regular", "small", "original", "thumb_mini"):
+            for key in ("original", "regular", "small", "thumb_mini"):
                 url = str(urls.get(key) or "").strip()
                 if url:
                     break

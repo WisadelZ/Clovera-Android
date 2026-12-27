@@ -587,16 +587,23 @@ def pixiv_logout():
 def pixiv_self_home():
     """Pixiv 个人首页资料（Task 3.6）：``/ajax/user/self`` 摘要 + 自己的 ``user/{self}?full=1``。
 
-    未登录或登录失效由 ``user_self`` 的 ``auth_required`` / 空 ``user_id`` 判定。
+    未登录或登录失效由 ``_pixiv_uid`` 判定；用户摘要与完整资料并行请求。
     """
     try:
+        from concurrent.futures import ThreadPoolExecutor
         from core.net import ProviderError, KIND_AUTH
         client = _provider("pixiv").client(config.load_conf())
-        me = client.user_self()
-        uid = str(me.get("user_id") or "").strip()
+        uid = _pixiv_uid(client)
         if not uid:
             raise ProviderError(KIND_AUTH, "需要登录 Pixiv")
-        profile = client.user_info(uid, full=1)
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="pixiv-self") as pool:
+            f_me = pool.submit(client.user_self)
+            f_profile = pool.submit(client.user_info, uid, 1)
+            try:
+                me = f_me.result() or {}
+            except Exception:
+                me = {}
+            profile = f_profile.result()
         return _ok(user=me, profile=_jsonable(profile), source="pixiv")
     except Exception as exc:
         return _fail(exc)
@@ -688,8 +695,21 @@ def _clear_server_bookmark_cache():
 
 
 def _pixiv_uid(client):
-    """当前登录 Pixiv 用户 ID（``/ajax/user/self``；取不到按未登录处理）。"""
+    """当前登录 Pixiv 用户 ID：优先用账号记录缓存（登录/校验时已保存），缺失再查 ``/ajax/user/self``。"""
     from core.net import ProviderError, KIND_AUTH
+    try:
+        from core import account as account_store
+        record = account_store.load_provider_record("pixiv") or {}
+        uid = str(record.get("user_id") or "").strip()
+    except Exception:
+        uid = ""
+    if uid:
+        try:
+            if not getattr(client, "user_id", ""):
+                client.user_id = uid
+        except Exception:
+            pass
+        return uid
     me = client.user_self()
     uid = str(me.get("user_id") or "").strip()
     if not uid:
@@ -1325,6 +1345,7 @@ def pixiv_home_illust():
     并在身份变化（登录/退出/切号）时作废缓存；接口结构待真机校准。
     """
     try:
+        from concurrent.futures import ThreadPoolExecutor
         client = _provider("pixiv").client(config.load_conf())
         identity = ""
         personalized = False
@@ -1336,19 +1357,25 @@ def pixiv_home_illust():
             except Exception:
                 identity = ""
         if identity:
-            try:
-                rows = client.discovery_artworks(mode="all", limit=10)
-                if rows:
-                    recommend = rows
-                    personalized = True
-            except Exception:
-                recommend = None
-            try:
-                top = client.top_illust(mode="all")
-                if top:
-                    top_items = top
-            except Exception:
-                top_items = None
+            def _discover():
+                try:
+                    rows = client.discovery_artworks(mode="all", limit=10)
+                    return rows or None
+                except Exception:
+                    return None
+
+            def _top():
+                try:
+                    return client.top_illust(mode="all") or None
+                except Exception:
+                    return None
+
+            with ThreadPoolExecutor(max_workers=2, thread_name_prefix="pixiv-home") as pool:
+                f_discover = pool.submit(_discover)
+                f_top = pool.submit(_top)
+                recommend = f_discover.result()
+                top_items = f_top.result()
+            personalized = recommend is not None
         if top_items:
             ranking_block = {
                 "date": "",
@@ -1356,6 +1383,7 @@ def pixiv_home_illust():
                 "items": [_work_json(item) for item in top_items],
                 "total": len(top_items),
             }
+            ranking = None
         else:
             ranking = client.ranking(content="illust", mode="daily", p=1)
             ranking_block = {
@@ -1364,9 +1392,23 @@ def pixiv_home_illust():
                 "items": [_work_json(item) for item in ranking.items],
                 "total": int(ranking.total or 0),
             }
-        if recommend is None:
-            recommend = client.illust_discovery(mode="all", limit=10)
-        suggestion = client.search_suggestion(word="")
+
+        def _fallback_recommend():
+            if recommend is not None:
+                return recommend
+            try:
+                return client.illust_discovery(mode="all", limit=10)
+            except Exception:
+                return []
+
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="pixiv-home2") as pool:
+            f_recommend = pool.submit(_fallback_recommend)
+            f_suggest = pool.submit(client.search_suggestion, "")
+            recommend = f_recommend.result()
+            try:
+                suggestion = f_suggest.result() or {}
+            except Exception:
+                suggestion = {}
         popular_tags = [row["tag"] for row in (suggestion.get("popular_tags", {}).get("illust") or []) if row.get("tag")]
         recommend_tags = [row["tag"] for row in (suggestion.get("recommend_tags", {}).get("illust") or []) if row.get("tag")]
         return _ok(
@@ -3521,6 +3563,23 @@ def ugoira_open(album_id, source="pixiv"):
             height=int(meta.get("height") or 0),
             frames=[{"file": f["file"], "delay": int(f["delay"])} for f in (meta.get("frames") or [])],
             frame_count=int(meta.get("frame_count") or len(meta.get("frames") or [])),
+            source="pixiv",
+        )
+    except Exception as exc:
+        return _fail(exc)
+
+
+def ugoira_gif(album_id, source="pixiv"):
+    """把动图原始帧按延迟本地拼成动画 GIF（原图 zip 不变），回传 base64。"""
+    try:
+        if str(source or "pixiv").strip().lower() != "pixiv":
+            raise ValueError("仅 Pixiv 支持动图")
+        from core.providers.pixiv import reader as pixiv_reader
+        result = pixiv_reader.ugoira_gif(album_id, conf=config.load_conf())
+        return _ok(
+            data=base64.b64encode(result["data"]).decode("ascii"),
+            frame_count=int(result.get("frame_count") or 0),
+            mime_type=str(result.get("mime_type") or "image/gif"),
             source="pixiv",
         )
     except Exception as exc:

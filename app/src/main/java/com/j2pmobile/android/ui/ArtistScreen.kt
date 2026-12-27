@@ -319,7 +319,7 @@ fun ArtistScreen(
                 ApiBridge.subscriptionsSubscribe(
                     state.uid,
                     profile?.name.orEmpty(),
-                    profile?.imageBig.orEmpty().ifBlank { profile?.avatarUrl.orEmpty() },
+                    profile?.avatarUrl.orEmpty().ifBlank { profile?.imageBig.orEmpty() },
                 )
             }
             when (result) {
@@ -802,7 +802,7 @@ private fun ArtistHeader(
                 Spacer(Modifier.height(ARTIST_AVATAR_TOP))
                 when {
                     profile != null -> ArtistAvatar(
-                        url = profile.imageBig.ifBlank { profile.avatarUrl },
+                        url = profile.avatarUrl.ifBlank { profile.imageBig },
                         name = profile.name,
                         size = ARTIST_AVATAR_SIZE,
                     )
@@ -1050,7 +1050,12 @@ private fun ArtistAvatar(
         border = BorderStroke(2.dp, MaterialTheme.colorScheme.surface),
     ) {
         if (url.isNotBlank()) {
-            CoverImage(url = url, modifier = Modifier.fillMaxSize().clip(CircleShape))
+            CoverImage(
+                url = url,
+                modifier = Modifier.fillMaxSize().clip(CircleShape),
+                maxWidthPx = 256,
+                avatar = true,
+            )
         } else {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Text(
@@ -1329,7 +1334,7 @@ private fun ArtistProfileDialog(
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 ArtistAvatar(
-                    url = profile.imageBig.ifBlank { profile.avatarUrl },
+                    url = profile.avatarUrl.ifBlank { profile.imageBig },
                     name = profile.name,
                     size = 44.dp,
                 )

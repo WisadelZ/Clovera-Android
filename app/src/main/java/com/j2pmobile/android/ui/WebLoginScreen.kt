@@ -58,7 +58,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.j2pmobile.android.ApiBridge
 import com.j2pmobile.android.ApiResult
-import com.j2pmobile.android.CHROME_UA
 import com.j2pmobile.android.PixivLoginState
 import com.j2pmobile.android.R
 import kotlinx.coroutines.launch
@@ -198,7 +197,9 @@ fun WebLoginScreen(
                     WebView(ctx).apply {
                         settings.javaScriptEnabled = true
                         settings.domStorageEnabled = true
-                        settings.userAgentString = CHROME_UA
+                        // 使用系统默认的 Android WebView UA（移动版页面），避免桌面布局需手动缩放
+                        settings.useWideViewPort = true
+                        settings.loadWithOverviewMode = true
                         CookieManager.getInstance().setAcceptCookie(true)
                         CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
                         webViewClient = object : WebViewClient() {

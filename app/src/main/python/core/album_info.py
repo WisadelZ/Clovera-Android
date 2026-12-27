@@ -75,8 +75,12 @@ def _norm_source(source):
 
 
 def safe_name(text):
-    """把章节名 / 本子名里的路径分隔符与非法字符去掉。"""
-    return "".join(ch for ch in str(text or "") if ch not in '\\/:*?"<>|').strip()
+    """把章节名 / 本子名里的路径分隔符、控制字符与结尾点/空格去掉（Android 外置存储不允许）。"""
+    cleaned = "".join(
+        ch for ch in str(text or "")
+        if ch not in '\\/:*?"<>|' and ord(ch) >= 32
+    ).strip()
+    return cleaned.rstrip(". ")
 
 
 def series_name(album):

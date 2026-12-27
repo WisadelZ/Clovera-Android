@@ -31,6 +31,7 @@ Chrome UA（``core.net`` 统一注入）+ ``Referer: https://www.pixiv.net/`` +
 """
 
 import re
+import threading
 import urllib.parse
 from dataclasses import replace
 
@@ -71,6 +72,27 @@ COMMENT_PAGE_SIZE = 5          # 评论区根评论每页条数（官方前端�
 
 # 图片请求不共用 AJAX 的串行限流桶（阅读器预取是并发的，由配置的图片并发数约束）
 _IMAGE_LIMITER = net.RateLimiter(0)
+# 每线程复用图片会话（keep-alive，避免每张图重新 TLS 握手）；代理变化时重建
+_IMAGE_LOCAL = threading.local()
+
+
+def _image_session(conf, headers, timeout):
+    try:
+        proxy = net.proxy_url(conf) or ""
+    except Exception:
+        proxy = ""
+    session = getattr(_IMAGE_LOCAL, "session", None)
+    key = getattr(_IMAGE_LOCAL, "key", None)
+    if session is None or key != proxy:
+        if session is not None:
+            try:
+                session.close()
+            except Exception:
+                pass
+        session = net.make_session(conf, headers=headers, timeout=timeout)
+        _IMAGE_LOCAL.session = session
+        _IMAGE_LOCAL.key = proxy
+    return session
 
 _ID_RE = re.compile(r"^\d+$")
 _BR_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
@@ -566,16 +588,10 @@ def fetch_image_bytes(conf, url, timeout=net.DEFAULT_TIMEOUT):
         "Referer": REFERER,
         "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
     }
-    session = net.make_session(conf, headers=headers, timeout=timeout)
-    try:
-        resp = net.request_with_retry(session, "GET", target, source="pixiv", conf=conf,
-                                      limiter=_IMAGE_LIMITER)
-        return resp.content
-    finally:
-        try:
-            session.close()
-        except Exception:
-            pass
+    session = _image_session(conf, headers, timeout)
+    resp = net.request_with_retry(session, "GET", target, source="pixiv", conf=conf,
+                                  limiter=_IMAGE_LIMITER)
+    return resp.content
 
 
 def _sensitive_flag(row):
@@ -656,7 +672,9 @@ class PixivClient(object):
         self.cookie_header = str(cookie_header or "")
         self.csrf_token = str(csrf_token or "")
         self.user_id = str(user_id or "")
-        self._session = None
+        self._local = threading.local()
+        self._sessions = []
+        self._sessions_lock = threading.Lock()
 
     # ---- 会话与统一出口 ----
     def conf(self):
@@ -665,20 +683,29 @@ class PixivClient(object):
         return self._conf
 
     def _session_or_create(self):
-        if self._session is None:
-            self._session = net.make_session(self.conf(), headers={
+        """每线程一个 requests.Session（连接复用且避免多线程共用 Session 的竞态）。"""
+        session = getattr(self._local, "session", None)
+        if session is None:
+            session = net.make_session(self.conf(), headers={
                 "Referer": REFERER,
                 "Accept": "application/json",
                 "Accept-Language": ACCEPT_LANGUAGE,
             })
-        return self._session
+            self._local.session = session
+            with self._sessions_lock:
+                self._sessions.append(session)
+        return session
 
     def close(self):
-        if self._session is not None:
+        with self._sessions_lock:
+            sessions = list(self._sessions)
+            self._sessions = []
+        for session in sessions:
             try:
-                self._session.close()
-            finally:
-                self._session = None
+                session.close()
+            except Exception:
+                pass
+        self._local.session = None
 
     def _headers(self, auth=False, csrf=None):
         """每次请求附带的头：``auth=True`` 且已挂 Cookie 时带 ``Cookie``；
@@ -780,13 +807,31 @@ class PixivClient(object):
         CSRF token 不对外返回（由 :meth:`write_credentials` 内部使用）。
         """
         body, data, _token = self._self_fields(lang)
-        image = str(data.get("image") or data.get("profileImageUrl")
+        image = str(data.get("image") or data.get("profileImg") or data.get("profileImageUrl")
                     or body.get("image") or "").replace("\\/", "/")
         return {
             "user_id": str(data.get("userId") or data.get("id") or body.get("userId") or ""),
             "nickname": str(data.get("name") or data.get("nickname") or body.get("name") or ""),
             "image": image,
             "premium": bool(data.get("premium") or data.get("isPremium")),
+        }
+
+    def self_bundle(self, lang="zh"):
+        """一次 ``/ajax/user/self`` 取全登录摘要 + 写凭据（user_id / nickname / avatar / premium / csrf）。"""
+        body, data, token = self._self_fields(lang)
+        uid = str(data.get("userId") or data.get("id") or body.get("userId") or "").strip()
+        image = str(data.get("image") or data.get("profileImg") or data.get("profileImageUrl")
+                    or body.get("image") or "").replace("\\/", "/")
+        if token and not self.csrf_token:
+            self.csrf_token = token
+        if uid and not self.user_id:
+            self.user_id = uid
+        return {
+            "user_id": uid,
+            "nickname": str(data.get("name") or data.get("nickname") or body.get("name") or ""),
+            "image": image,
+            "premium": bool(data.get("premium") or data.get("isPremium")),
+            "csrf_token": self.csrf_token or token,
         }
 
     def write_credentials(self, lang="zh"):
@@ -1783,23 +1828,34 @@ class PixivClient(object):
                        work_tag="", order="", start_date="", end_date="", rest="show", lang="zh"):
         """服务端书签列表（需登录）：``/ajax/user/{uid}/illusts|novels/bookmarks``。
 
-        参数按官方前端公开记录（``tag/offset/limit/rest/work_tag/order``）先实现；
-        ``order``（拟议 ``date_d``/``date_a``）与时间段参数（``start_date``/``end_date``）
-        的枚举待登录态抓包校准。``kind``：``illust``（插画+漫画）或 ``novel``。
+        2026-12-27 登录态实测确认：官方 Web 参数为 ``tag/offset/limit/rest=show/order=desc|asc/mode=all``
+        （缺 ``mode=all`` 或 ``order=date_d`` 会 400；``rest=public|private`` 也 400）。
+        ``kind``：``illust``（插画+漫画）或 ``novel``。
         """
         user_id = _require_id(uid, "用户 ID")
         category = self._bookmark_category(kind)
         offset = max(0, int(offset))
         limit = max(1, min(int(limit or BOOKMARK_PAGE_SIZE), 200))
+        order_raw = str(order or "").strip().lower()
+        order_val = {
+            "latest": "desc",
+            "oldest": "asc",
+            "desc": "desc",
+            "asc": "asc",
+            "date_d": "desc",
+            "date_a": "asc",
+        }.get(order_raw, order_raw or "desc")
         params = {
             "tag": str(tag or ""),
             "offset": offset,
             "limit": limit,
-            "rest": str(rest or "show"),
-            "work_tag": str(work_tag or ""),
-            "order": str(order or ""),
+            "rest": "show",
+            "order": order_val,
+            "mode": "all",
             "lang": lang,
         }
+        if str(work_tag or "").strip():
+            params["work_tag"] = str(work_tag).strip()
         if str(start_date or "").strip():
             params["start_date"] = str(start_date).strip()
         if str(end_date or "").strip():

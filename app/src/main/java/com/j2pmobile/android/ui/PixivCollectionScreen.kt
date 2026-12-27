@@ -140,23 +140,13 @@ fun PixivCollectionScreen(
         state.hasMore = false
         val kind = state.kind
         scope.launch {
-            when (val login = ApiBridge.pixivLoginState(verify = true)) {
-                is ApiResult.Err -> {
-                    if (token != state.epoch()) return@launch
-                    state.loading = false
-                    state.error = login.message.ifBlank { login.code }
-                    onPixivError?.invoke(login) { loadFirst() }
-                    return@launch
-                }
-
-                is ApiResult.Ok -> {
-                    if (token != state.epoch()) return@launch
-                    if (!login.value.loggedIn || login.value.expired) {
-                        state.loading = false
-                        state.loggedOut = true
-                        return@launch
-                    }
-                }
+            PixivSession.hydrateLocal()
+            val loginState = PixivSession.refreshLogin()
+            if (token != state.epoch()) return@launch
+            if (loginState == null || !loginState.loggedIn || loginState.expired) {
+                state.loading = false
+                state.loggedOut = true
+                return@launch
             }
             when (val result = ApiBridge.pixivCollectionBookmarks(kind, 0, COLLECTION_PAGE_SIZE)) {
                 is ApiResult.Err -> {

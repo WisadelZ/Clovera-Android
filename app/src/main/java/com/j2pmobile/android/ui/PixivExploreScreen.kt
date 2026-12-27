@@ -252,23 +252,6 @@ fun PixivExploreScreen(
             selected = state.category,
             onSelect = state::selectCategory,
         )
-        if (onToggleSfw != null || onToggleHideDownloaded != null) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = 12.dp, end = 12.dp, bottom = 4.dp),
-                horizontalArrangement = Arrangement.End,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (onToggleSfw != null) {
-                    SfwChip(checked = sfwEnabled, onToggle = onToggleSfw)
-                    if (onToggleHideDownloaded != null) Spacer(Modifier.width(8.dp))
-                }
-                if (onToggleHideDownloaded != null) {
-                    HideDownloadedChip(checked = hideDownloaded, onToggle = onToggleHideDownloaded)
-                }
-            }
-        }
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 16.dp),

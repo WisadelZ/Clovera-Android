@@ -16,20 +16,30 @@
  */
 package com.j2pmobile.android.ui
 
+import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.Build
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.rememberTransformableState
+import androidx.compose.foundation.gestures.transformable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -55,6 +65,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -75,8 +87,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
@@ -92,6 +107,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.j2pmobile.android.AlbumDetail
 import com.j2pmobile.android.AlbumItem
 import com.j2pmobile.android.ApiBridge
@@ -117,11 +135,16 @@ import com.j2pmobile.android.ui.components.formatCount
 import com.j2pmobile.android.ui.components.isUgoiraWork
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 
 /** 详情页贴边预览的解码目标像素宽（沿用「够用就好」的降采样策略，5 页不至于撑爆内存）。 */
@@ -425,8 +448,17 @@ fun PixivAlbumScreen(
                 val bytes = ArrayList<ByteArray>()
                 val bitmaps = ArrayList<Bitmap?>()
                 var failure: String? = null
-                for (index in pageMetas.indices) {
-                    when (val page = ApiBridge.albumPreviewPage(albumId, index, "pixiv")) {
+                // 原图页并行取回（最多 3 并发，避免占用过多内存与触发限流）
+                val sem = Semaphore(3)
+                val pages = coroutineScope {
+                    pageMetas.indices.map { index ->
+                        async(Dispatchers.IO) {
+                            sem.withPermit { ApiBridge.albumPreviewPage(albumId, index, "pixiv") }
+                        }
+                    }.awaitAll()
+                }
+                for (page in pages) {
+                    when (page) {
                         is ApiResult.Ok -> {
                             val bitmap = withContext(Dispatchers.IO) {
                                 decodePixivSampled(page.value.data, PIXIV_PREVIEW_TARGET_PX)
@@ -836,12 +868,52 @@ internal fun PixivAlbumDetailContent(
 ) {
     val context = LocalContext.current
     val scrollState = rememberScrollState()
+    val saveScope = rememberCoroutineScope()
     var zoomIndex by remember(albumId) { mutableStateOf(-1) }
     var drawerOpen by remember(albumId) { mutableStateOf(initialDrawerOpen) }
     var sheetTopInContent by remember(albumId) { mutableStateOf(Float.POSITIVE_INFINITY) }
     var viewportHeightPx by remember(albumId) { mutableStateOf(0) }
     var previewBottomPx by remember(albumId) { mutableStateOf(0) }
     val isUgoira = isPixivUgoira(detail)
+    var saveDialogIndex by remember(albumId) { mutableStateOf(-1) }
+    var pendingSaveIndex by remember(albumId) { mutableStateOf(-1) }
+
+    // 保存当前页原图到相册（与浏览层 ⋮ 菜单共用）
+    fun performSave(index: Int) {
+        val data = previewBytes.getOrNull(index)
+        if (data == null) {
+            Toast.makeText(context, context.getString(R.string.pixiv_save_image_failed, "图片尚未加载"), Toast.LENGTH_SHORT).show()
+            return
+        }
+        saveScope.launch {
+            val outcome = withContext(Dispatchers.IO) {
+                runCatching { GallerySaver.save(context, "pixiv-${albumId}-${index + 1}", data) }
+            }
+            val text = outcome.fold(
+                onSuccess = { context.getString(R.string.pixiv_save_image_done, it) },
+                onFailure = { context.getString(R.string.pixiv_save_image_failed, it.message.orEmpty()) },
+            )
+            Toast.makeText(context, text, Toast.LENGTH_SHORT).show()
+        }
+    }
+    val savePermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val idx = pendingSaveIndex
+        pendingSaveIndex = -1
+        if (granted && idx >= 0) performSave(idx)
+        else if (!granted) {
+            Toast.makeText(context, R.string.pixiv_save_image_no_permission, Toast.LENGTH_SHORT).show()
+        }
+    }
+    fun requestSave(index: Int) {
+        if (GallerySaver.hasPermission(context)) {
+            performSave(index)
+        } else {
+            pendingSaveIndex = index
+            savePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        }
+    }
 
     val sheetEntered by remember(albumId) {
         derivedStateOf {
@@ -901,6 +973,7 @@ internal fun PixivAlbumDetailContent(
                             totalPages = detail.pages,
                             onRetry = onRetryPreview,
                             onPageClick = { index -> zoomIndex = index },
+                            onPageLongClick = { index -> saveDialogIndex = index },
                         )
                     }
                 }
@@ -994,19 +1067,39 @@ internal fun PixivAlbumDetailContent(
             }
 
             if (zoomIndex in previewBytes.indices) {
-                PixivZoomOverlay(
-                    bytes = previewBytes[zoomIndex],
-                    index = zoomIndex,
-                    count = previewBytes.size,
-                    onPrev = { if (zoomIndex > 0) zoomIndex -= 1 },
-                    onNext = { if (zoomIndex < previewBytes.lastIndex) zoomIndex += 1 },
-                    onClose = { zoomIndex = -1 },
+                PixivViewerDialog(
+                    bytes = previewBytes,
+                    initialIndex = zoomIndex,
+                    onDismiss = { zoomIndex = -1 },
+                    onSave = { index -> requestSave(index) },
                 )
             }
         }
     }
+    if (saveDialogIndex in previewBytes.indices) {
+        AlertDialog(
+            onDismissRequest = { saveDialogIndex = -1 },
+            title = { Text(stringResource(R.string.pixiv_save_image)) },
+            text = {
+                Text(stringResource(R.string.pixiv_work_pages, previewBytes.size) + " · " + (saveDialogIndex + 1))
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val idx = saveDialogIndex
+                    saveDialogIndex = -1
+                    requestSave(idx)
+                }) { Text(stringResource(R.string.pixiv_save_image)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { saveDialogIndex = -1 }) {
+                    Text(stringResource(R.string.btn_cancel))
+                }
+            },
+        )
+    }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun PixivPreviewSection(
     metas: List<PreviewPageMeta>,
@@ -1016,6 +1109,7 @@ private fun PixivPreviewSection(
     totalPages: Int,
     onRetry: () -> Unit,
     onPageClick: (Int) -> Unit,
+    onPageLongClick: (Int) -> Unit = {},
 ) {
     when {
         loading -> SkeletonBox(
@@ -1056,7 +1150,11 @@ private fun PixivPreviewSection(
                         .fillMaxWidth()
                         .aspectRatio(ratio)
                         .background(MaterialTheme.colorScheme.surfaceVariant)
-                        .clickable(enabled = bitmap != null) { onPageClick(index) },
+                        .combinedClickable(
+                            enabled = bitmap != null,
+                            onClick = { onPageClick(index) },
+                            onLongClick = { onPageLongClick(index) },
+                        ),
                     contentAlignment = Alignment.Center,
                 ) {
                     if (bitmap != null) {
@@ -1171,12 +1269,15 @@ private fun PixivUgoiraPlayer(
     onPixivError: PixivErrorReporter? = null,
 ) {
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
     var state by remember(albumId) { mutableStateOf(UgoiraPlayState.IDLE) }
     var ugoiraMeta by remember(albumId) { mutableStateOf<UgoiraMetaData?>(null) }
     var frameIndex by remember(albumId) { mutableStateOf(0) }
     var frameBitmap by remember(albumId) { mutableStateOf<Bitmap?>(null) }
     var errorText by remember(albumId) { mutableStateOf<String?>(null) }
     var widthPx by remember(albumId) { mutableStateOf(0) }
+    var saveGifDialog by remember(albumId) { mutableStateOf(false) }
+    var saveGifBusy by remember(albumId) { mutableStateOf(false) }
     val store = remember(albumId) { UgoiraFrameStore(albumId) }
     val errorDesc = stringResource(R.string.ugoira_load_failed)
 
@@ -1273,8 +1374,51 @@ private fun PixivUgoiraPlayer(
                 UgoiraPlayState.LOADING -> Unit
             }
         },
+        onLongClick = {
+            if (state != UgoiraPlayState.LOADING) saveGifDialog = true
+        },
         modifier = modifier.onSizeChanged { widthPx = it.width },
     )
+    if (saveGifDialog) {
+        AlertDialog(
+            onDismissRequest = { if (!saveGifBusy) saveGifDialog = false },
+            title = { Text(stringResource(R.string.pixiv_save_image)) },
+            text = { Text(stringResource(R.string.pixiv_save_gif_hint)) },
+            confirmButton = {
+                TextButton(
+                    enabled = !saveGifBusy,
+                    onClick = {
+                        if (saveGifBusy) return@TextButton
+                        saveGifBusy = true
+                        scope.launch {
+                            val result = withContext(Dispatchers.IO) {
+                                runCatching {
+                                    when (val gif = ApiBridge.ugoiraGif(albumId, "pixiv")) {
+                                        is ApiResult.Ok -> GallerySaver.save(
+                                            context, "pixiv-${albumId}-ugoira", gif.value
+                                        )
+                                        is ApiResult.Err -> throw IllegalStateException(gif.message.ifBlank { gif.code })
+                                    }
+                                }
+                            }
+                            saveGifBusy = false
+                            saveGifDialog = false
+                            val text = result.fold(
+                                onSuccess = { context.getString(R.string.pixiv_save_image_done, it) },
+                                onFailure = { context.getString(R.string.pixiv_save_image_failed, it.message.orEmpty()) },
+                            )
+                            Toast.makeText(context, text, Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                ) { Text(stringResource(R.string.pixiv_save_image)) }
+            },
+            dismissButton = {
+                TextButton(enabled = !saveGifBusy, onClick = { saveGifDialog = false }) {
+                    Text(stringResource(R.string.btn_cancel))
+                }
+            },
+        )
+    }
 }
 
 /**
@@ -1284,6 +1428,7 @@ private fun PixivUgoiraPlayer(
  * - LOADING：居中 40dp 半透明圆底 + 22dp 轻量进度圈（不遮首帧）
  * - PLAYING：右下角常驻 32dp 半透明暂停按钮（距边缘 12dp，居中播放按钮淡出）
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun UgoiraPreviewSurface(
     bitmap: Bitmap?,
@@ -1293,17 +1438,20 @@ internal fun UgoiraPreviewSurface(
     onPause: () -> Unit,
     onSurfaceClick: () -> Unit,
     modifier: Modifier = Modifier,
+    onLongClick: () -> Unit = {},
 ) {
     val clickEnabled = state != UgoiraPlayState.LOADING
     val loadingDesc = stringResource(R.string.ugoira_loading)
     Box(
         modifier = modifier
             .background(MaterialTheme.colorScheme.surfaceVariant)
-            .clickable(
+            .combinedClickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
                 enabled = clickEnabled,
-            ) { onSurfaceClick() },
+                onClick = onSurfaceClick,
+                onLongClick = onLongClick,
+            ),
         contentAlignment = Alignment.Center,
     ) {
         if (bitmap != null) {
@@ -1920,7 +2068,7 @@ private fun PixivActionBar(
     ) {
         PixivActionTile(
             iconRes = if (detail.liked) R.drawable.ic_favorite else R.drawable.ic_favorite_border,
-            label = stringResource(R.string.pixiv_detail_favorite),
+            label = stringResource(if (detail.liked) R.string.btn_liked else R.string.btn_like),
             extra = if (detail.likesCount > 0) formatCount(detail.likesCount) else null,
             onClick = onLike,
             modifier = Modifier.weight(1f),
@@ -1929,7 +2077,7 @@ private fun PixivActionBar(
         )
         PixivActionTile(
             iconRes = R.drawable.ic_bookmark,
-            label = stringResource(R.string.pixiv_detail_bookmark),
+            label = stringResource(R.string.pixiv_detail_favorite),
             extra = if (detail.bookmarks > 0) formatCount(detail.bookmarks) else null,
             onClick = onBookmark,
             modifier = Modifier.weight(1f),
@@ -2349,71 +2497,144 @@ private fun PixivDetailError(
     }
 }
 
-/** 放大查看层：暗底铺满内容区，右上关闭，两侧在已加载预览页间切换；当前页现解全尺寸。 */
+/**
+ * 图片浏览层（独立全屏页）：左上返回、右上 ⋮ 菜单（保存画像）、左右滑动翻页；
+ * 双击放大后可在放大层内双指缩放/平移，此时暂禁翻页；点暗色区域不退出。
+ */
 @Composable
-private fun PixivZoomOverlay(
-    bytes: ByteArray,
-    index: Int,
-    count: Int,
-    onPrev: () -> Unit,
-    onNext: () -> Unit,
-    onClose: () -> Unit,
+private fun PixivViewerDialog(
+    bytes: List<ByteArray>,
+    initialIndex: Int,
+    onDismiss: () -> Unit,
+    onSave: (Int) -> Unit,
 ) {
-    var bitmap by remember(bytes) { mutableStateOf<Bitmap?>(null) }
-    LaunchedEffect(bytes) {
-        bitmap = withContext(Dispatchers.IO) {
-            try {
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-            } catch (_: Throwable) {
-                null
+    if (bytes.isEmpty()) return
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false,
+        ),
+    ) {
+        val pagerState = rememberPagerState(
+            initialPage = initialIndex.coerceIn(0, bytes.lastIndex),
+        ) { bytes.size }
+        var zoomedPage by remember { mutableStateOf(-1) }
+        var menuOpen by remember { mutableStateOf(false) }
+        Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
+            HorizontalPager(
+                state = pagerState,
+                modifier = Modifier.fillMaxSize(),
+                userScrollEnabled = zoomedPage != pagerState.currentPage,
+                beyondViewportPageCount = 1,
+            ) { page ->
+                ZoomablePage(
+                    bytes = bytes[page],
+                    onZoomChanged = { zoomed ->
+                        if (zoomed) zoomedPage = page else if (zoomedPage == page) zoomedPage = -1
+                    },
+                )
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.TopCenter)
+                    .padding(top = 8.dp, start = 4.dp, end = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                IconButton(onClick = onDismiss) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_arrow_back),
+                        contentDescription = stringResource(R.string.btn_back),
+                        tint = Color.White,
+                    )
+                }
+                Spacer(Modifier.weight(1f))
+                Box {
+                    IconButton(onClick = { menuOpen = true }) {
+                        Text(text = "⋮", color = Color.White, fontSize = 26.sp)
+                    }
+                    DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.pixiv_save_image)) },
+                            onClick = {
+                                menuOpen = false
+                                onSave(pagerState.currentPage)
+                            },
+                        )
+                    }
+                }
             }
         }
     }
-    Box(modifier = Modifier.fillMaxSize().background(PIXIV_ZOOM_SCRIM)) {
-        IconButton(
-            onClick = onClose,
-            modifier = Modifier.align(Alignment.TopEnd).padding(8.dp),
-        ) {
-            Icon(
-                painter = painterResource(R.drawable.ic_close),
-                contentDescription = stringResource(R.string.btn_close),
-                tint = Color.White,
-            )
+}
+
+@Composable
+private fun ZoomablePage(
+    bytes: ByteArray,
+    onZoomChanged: (Boolean) -> Unit,
+) {
+    var bitmap by remember(bytes) { mutableStateOf<Bitmap?>(null) }
+    LaunchedEffect(bytes) {
+        bitmap = withContext(Dispatchers.IO) { decodePixivSampled(bytes, 2048) }
+    }
+    var zoomed by remember(bytes) { mutableStateOf(false) }
+    var scale by remember(bytes) { mutableStateOf(1f) }
+    var offset by remember(bytes) { mutableStateOf(Offset.Zero) }
+    val transformState = rememberTransformableState { zoomChange, panChange, _ ->
+        val next = (scale * zoomChange).coerceIn(1f, 5f)
+        scale = next
+        offset = if (next <= 1f) {
+            Offset.Zero
+        } else {
+            Offset(offset.x + panChange.x, offset.y + panChange.y)
         }
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .fillMaxHeight()
-                .padding(horizontal = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            IconButton(onClick = onPrev, enabled = index > 0) {
-                Icon(
-                    painter = painterResource(R.drawable.ic_chevron_left),
-                    contentDescription = stringResource(R.string.btn_prev_page),
-                    tint = Color.White,
+        val nowZoomed = next > 1f
+        if (nowZoomed != zoomed) {
+            zoomed = nowZoomed
+            onZoomChanged(nowZoomed)
+        }
+    }
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black)
+            .pointerInput(zoomed) {
+                detectTapGestures(
+                    onDoubleTap = {
+                        if (zoomed) {
+                            scale = 1f
+                            offset = Offset.Zero
+                            zoomed = false
+                            onZoomChanged(false)
+                        } else {
+                            scale = 2f
+                            zoomed = true
+                            onZoomChanged(true)
+                        }
+                    },
                 )
-            }
-            Box(modifier = Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.Center) {
-                val current = bitmap
-                if (current != null) {
-                    Image(
-                        bitmap = current.asImageBitmap(),
-                        contentDescription = null,
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier.fillMaxSize(),
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        val current = bitmap
+        if (current != null) {
+            Image(
+                bitmap = current.asImageBitmap(),
+                contentDescription = null,
+                contentScale = ContentScale.Fit,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer(
+                        scaleX = scale,
+                        scaleY = scale,
+                        translationX = offset.x,
+                        translationY = offset.y,
                     )
-                } else {
-                    CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp)
-                }
-            }
-            IconButton(onClick = onNext, enabled = index < count - 1) {
-                Icon(
-                    painter = painterResource(R.drawable.ic_chevron_right),
-                    contentDescription = stringResource(R.string.btn_next_page),
-                    tint = Color.White,
-                )
-            }
+                    .then(if (zoomed) Modifier.transformable(state = transformState) else Modifier),
+            )
+        } else {
+            CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp)
         }
     }
 }

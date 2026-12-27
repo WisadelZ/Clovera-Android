@@ -58,8 +58,8 @@ fun SourceBadge(source: String, modifier: Modifier = Modifier, label: String? = 
 fun NeutralBadge(text: String, modifier: Modifier = Modifier) {
     BadgePill(
         text = text,
-        background = Color(0xFFF1F3F6),
-        foreground = Color(0xFF94A0B0),
+        background = MaterialTheme.colorScheme.surfaceVariant,
+        foreground = MaterialTheme.colorScheme.onSurfaceVariant,
         modifier = modifier,
     )
 }

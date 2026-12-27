@@ -2987,6 +2987,21 @@ object ApiBridge {
         )
     }
 
+    /** 把动图原始帧本地拼成动画 GIF（返回 GIF 字节；原图 zip 不变）。 */
+    suspend fun ugoiraGif(
+        albumId: String,
+        source: String = "pixiv",
+    ): ApiResult<ByteArray> = withContext(Dispatchers.IO) {
+        val result = PythonBridge.call("ugoira_gif", albumId, source)
+        if (!result.optBoolean("ok")) return@withContext result.toErr(source)
+        val data = try {
+            Base64.decode(result.optString("data"), Base64.DEFAULT)
+        } catch (_: Throwable) {
+            return@withContext ApiResult.Err("动图 GIF 解码失败", source = source)
+        }
+        ApiResult.Ok(data)
+    }
+
     /** 按需取动图某一帧（需先调 [ugoiraOpen] 准备缓存）。 */
     suspend fun ugoiraFrame(
         albumId: String,
@@ -3330,6 +3345,8 @@ data class PixivLoginState(
     val expired: Boolean = false,
     val userId: String = "",
     val nickname: String = "",
+    val avatar: String = "",
+    val premium: Boolean = false,
     val savedAt: Long = 0L,
     val lastOkAt: Long = 0L,
 )
@@ -3341,6 +3358,8 @@ private fun JSONObject.toPixivLoginState(): PixivLoginState = PixivLoginState(
     expired = optBoolean("expired", false),
     userId = optString("user_id"),
     nickname = optString("nickname"),
+    avatar = optString("avatar"),
+    premium = optBoolean("premium", false),
     savedAt = optLong("saved_at", 0L),
     lastOkAt = optLong("last_ok_at", 0L),
 )

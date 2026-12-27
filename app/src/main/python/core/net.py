@@ -278,8 +278,8 @@ def classify_error(resp):
 
 # 每源限流/重试默认值（conf.providers[source].rate_limit 可覆盖；取值与 config 模板一致）
 _RATE_DEFAULTS = {
-    "jm": {"min_interval_ms": 0, "max_retries": 3, "base_delay_ms": 800, "max_delay_ms": 20000},
-    "pixiv": {"min_interval_ms": 400, "max_retries": 4, "base_delay_ms": 1000, "max_delay_ms": 30000},
+    "jm": {"min_interval_ms": 0, "max_retries": 3, "base_delay_ms": 800, "max_delay_ms": 20000, "burst": 1},
+    "pixiv": {"min_interval_ms": 250, "max_retries": 4, "base_delay_ms": 1000, "max_delay_ms": 30000, "burst": 4},
 }
 
 
@@ -300,20 +300,24 @@ def rate_limit_conf(conf, source):
         out[key] = max(0, value)
     if out["max_delay_ms"] <= 0:
         out["max_delay_ms"] = defaults["max_delay_ms"]
+    if out["burst"] <= 0:
+        out["burst"] = 1
     return out
 
 
 class RateLimiter(object):
-    """每源最小间隔限流器（线程安全）。
+    """每源限流器（线程安全）：令牌桶，允许最多 ``burst`` 个突发请求，之后按 ``min_interval`` 匀速放行。
 
-    等价于容量 1 的令牌桶：每次放行后要等满 ``min_interval`` 才允许下一次；
-    多线程并发时按预约时间片排队，不会挤在同一时刻发出。
+    ``burst=1`` 时与旧行为完全一致（严格间隔序列）；多线程并发时按预约时间片排队。
     """
 
-    def __init__(self, min_interval_ms=0):
+    def __init__(self, min_interval_ms=0, burst=1):
         self.min_interval = max(0.0, float(min_interval_ms or 0) / 1000.0)
+        self.burst = max(1, int(burst or 1))
         self._lock = threading.Lock()
         self._next_at = 0.0
+        self._tokens = float(self.burst)
+        self._last = 0.0
 
     def acquire(self, sleep_fn=time.sleep, monotonic_fn=time.monotonic):
         """阻塞到可以发请求为止；返回本次等待秒数。"""
@@ -321,8 +325,22 @@ class RateLimiter(object):
             return 0.0
         with self._lock:
             now = monotonic_fn()
-            wait = max(0.0, self._next_at - now)
-            self._next_at = max(now, self._next_at) + self.min_interval
+            if self._last <= 0.0:
+                self._last = now
+                self._tokens = float(self.burst)
+            base = max(now, self._last)
+            elapsed = base - self._last
+            self._tokens = min(float(self.burst), self._tokens + elapsed / self.min_interval)
+            self._last = base
+            if self._tokens >= 1.0:
+                self._tokens -= 1.0
+                wait = 0.0
+            else:
+                need = 1.0 - self._tokens
+                wait = need * self.min_interval
+                self._last = base + wait
+                self._tokens = 0.0
+            self._next_at = self._last + self.min_interval
         if wait > 0:
             sleep_fn(wait)
         return wait
@@ -330,6 +348,8 @@ class RateLimiter(object):
     def reset(self):
         with self._lock:
             self._next_at = 0.0
+            self._last = 0.0
+            self._tokens = float(self.burst)
 
 
 _limiters_lock = threading.Lock()
@@ -337,13 +357,16 @@ _limiters = {}      # source -> RateLimiter
 
 
 def get_limiter(conf, source):
-    """取某源的限流器（按配置的 ``min_interval_ms`` 复用，配置变了自动重建）。"""
+    """取某源的限流器（按配置的 ``min_interval_ms`` / ``burst`` 复用，配置变了自动重建）。"""
     source = str(source or "jm")
-    interval = rate_limit_conf(conf, source)["min_interval_ms"]
+    rate = rate_limit_conf(conf, source)
+    interval = rate["min_interval_ms"]
+    burst = rate["burst"]
     with _limiters_lock:
         limiter = _limiters.get(source)
-        if limiter is None or int(round(limiter.min_interval * 1000)) != interval:
-            limiter = RateLimiter(interval)
+        if limiter is None or int(round(limiter.min_interval * 1000)) != interval \
+                or int(getattr(limiter, "burst", 1)) != burst:
+            limiter = RateLimiter(interval, burst=burst)
             _limiters[source] = limiter
         return limiter
 

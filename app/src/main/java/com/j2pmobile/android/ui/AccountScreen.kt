@@ -214,7 +214,7 @@ fun AccountScreen(
 ) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
-    var pixivLogin by remember { mutableStateOf<PixivLoginState?>(null) }
+    val pixivLogin = PixivSession.login
 
     // JMComic 摘要卡：首次进入读一次本地账号状态（读加密文件，不走网络）
     LaunchedEffect(Unit) {
@@ -232,15 +232,10 @@ fun AccountScreen(
         state.loading = false
     }
 
-    // Pixiv 摘要卡：进入主屏即联网校验登录态；联网失败（网络 / 风控等）退回本地记录，不打断卡片展示
+    // Pixiv 摘要卡：先用本地账号记录即时展示，再按 TTL 后台校验（失败保留本地记录，不打断卡片）
     LaunchedEffect(state.previewSeq) {
-        when (val result = ApiBridge.pixivLoginState(verify = true)) {
-            is ApiResult.Ok -> pixivLogin = result.value
-            is ApiResult.Err -> when (val local = ApiBridge.pixivLoginState(verify = false)) {
-                is ApiResult.Ok -> pixivLogin = local.value
-                is ApiResult.Err -> pixivLogin = null
-            }
-        }
+        PixivSession.hydrateLocal()
+        PixivSession.refreshLogin(force = state.previewSeq > 0)
     }
 
     // tag 收藏预览（本地存储，与账号无关）：进账号中心就拉一次，只展示前 8 个
@@ -447,7 +442,7 @@ fun AccountCenterContent(
             SourceAccountCard(
                 title = pixivTitle,
                 subtitle = pixivSubtitle,
-                avatarUrl = "",
+                avatarUrl = pixiv?.avatar.orEmpty(),
                 source = "pixiv",
                 badgeLabel = stringResource(R.string.source_name_pixiv),
                 onClick = onOpenPixivAccount,
@@ -519,7 +514,7 @@ private fun SubscriptionsEntryRow(onClick: () -> Unit) {
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
             .background(MaterialTheme.colorScheme.surface)
-            .border(1.dp, Color(0xFFEEF1F5), RoundedCornerShape(12.dp))
+            .border(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
             .clickable(onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -570,7 +565,7 @@ private fun SourceAccountCard(
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
             .background(MaterialTheme.colorScheme.surface)
-            .border(1.dp, Color(0xFFEEF1F5), RoundedCornerShape(12.dp))
+            .border(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
             .clickable(onClick = onClick)
             .padding(12.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -611,17 +606,20 @@ private fun SourceAccountCard(
     }
 }
 
-/** 「规划中」占位来源卡：灰色虚线边框、不可点、无箭头。 */
+/** 「规划中」占位来源卡：虚线边框、不可点、无箭头（颜色走主题，深色模式跟随）。 */
 @Composable
 private fun PlannedSourceCard(modifier: Modifier = Modifier) {
+    val surfaceVariant = MaterialTheme.colorScheme.surfaceVariant
+    val outlineVariant = MaterialTheme.colorScheme.outlineVariant
+    val onSurfaceVariant = MaterialTheme.colorScheme.onSurfaceVariant
     Row(
         modifier = modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
-            .background(Color(0xFFFAFBFC))
+            .background(surfaceVariant.copy(alpha = 0.45f))
             .drawBehind {
                 drawRoundRect(
-                    color = Color(0xFFEEF1F5),
+                    color = outlineVariant,
                     style = Stroke(
                         width = 1.dp.toPx(),
                         pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 6f)),
@@ -637,13 +635,13 @@ private fun PlannedSourceCard(modifier: Modifier = Modifier) {
             modifier = Modifier
                 .size(ACCOUNT_SOURCE_AVATAR)
                 .clip(CircleShape)
-                .background(Color(0xFFF1F3F6)),
+                .background(surfaceVariant),
             contentAlignment = Alignment.Center,
         ) {
             Icon(
                 painter = painterResource(R.drawable.ic_person),
                 contentDescription = null,
-                tint = Color(0xFF94A0B0),
+                tint = onSurfaceVariant,
                 modifier = Modifier.size(20.dp),
             )
         }
@@ -656,7 +654,7 @@ private fun PlannedSourceCard(modifier: Modifier = Modifier) {
                     text = stringResource(R.string.account_plan_name),
                     fontSize = 14.sp,
                     fontWeight = FontWeight.Bold,
-                    color = Color(0xFF94A0B0),
+                    color = onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false),
@@ -667,7 +665,7 @@ private fun PlannedSourceCard(modifier: Modifier = Modifier) {
             Text(
                 text = stringResource(R.string.account_plan_sub),
                 fontSize = 11.sp,
-                color = Color(0xFF94A0B0),
+                color = onSurfaceVariant,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )

@@ -261,6 +261,14 @@
     <string name="pixiv_user_local_history">Browsing history (local)</string>
     <string name="pixiv_user_local_tag">Local</string>
     <string name="pixiv_user_bookmarks">Bookmarks</string>
+    <string name="pixiv_explore_options">Explore options</string>
+    <string name="pixiv_work_detail_title">Artwork details</string>
+    <string name="pixiv_save_image">Save image</string>
+    <string name="pixiv_save_image_done">Saved to gallery: %1$s</string>
+    <string name="pixiv_save_image_failed">Save failed: %1$s</string>
+    <string name="pixiv_save_image_no_permission">Storage permission denied; cannot save to gallery</string>
+    <string name="pixiv_save_gif_hint">The animation will be stitched from the original frames into an animated GIF in the gallery (original zip/frames stay unchanged)</string>
+    <string name="pixiv_history_premium_only">Pixiv browsing history is a Premium-only feature; the current account is not Premium, so the official server history cannot be read.</string>
     <string name="pixiv_user_group_mine">Mine</string>
     <string name="pixiv_user_group_other">Other</string>
     <string name="pixiv_user_following">Following</string>
