@@ -80,6 +80,7 @@ import com.j2pmobile.android.NovelDetailData
 import com.j2pmobile.android.R
 import com.j2pmobile.android.TagRef
 import com.j2pmobile.android.ui.components.CoverImage
+import com.j2pmobile.android.ui.components.coverTargetPx
 import com.j2pmobile.android.ui.components.SkeletonBox
 import com.j2pmobile.android.ui.components.TagCollectDialog
 import com.j2pmobile.android.ui.components.WorkCardSkeleton
@@ -331,7 +332,7 @@ fun NovelDetailScreen(
         if (bookmarked) {
             if (bookmarkId.isEmpty()) {
                 writeBusy = false
-                setStatus(R.string.pixiv_bookmark_id_missing, StatusKind.ERR)
+                setStatus(R.string.pixiv_novel_bookmark_id_missing, StatusKind.ERR)
                 return
             }
             applyDetail(
@@ -350,7 +351,7 @@ fun NovelDetailScreen(
                         handleWriteError(
                             result,
                             retry = { performBookmarkToggle(PixivActionScope) },
-                            failRes = R.string.pixiv_bookmark_failed,
+                            failRes = R.string.pixiv_novel_bookmark_failed,
                         )
                     }
                 }
@@ -381,7 +382,7 @@ fun NovelDetailScreen(
                         handleWriteError(
                             result,
                             retry = { performBookmarkToggle(PixivActionScope) },
-                            failRes = R.string.pixiv_bookmark_failed,
+                            failRes = R.string.pixiv_novel_bookmark_failed,
                         )
                     }
                 }
@@ -978,7 +979,7 @@ private fun NovelAuthorAvatar(
         CoverImage(
             url = url,
             modifier = Modifier.size(size).clip(CircleShape),
-            maxWidthPx = 256,
+            maxWidthPx = coverTargetPx(size),
             avatar = true,
         )
     } else {

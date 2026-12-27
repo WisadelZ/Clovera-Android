@@ -56,6 +56,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -125,6 +126,7 @@ import com.j2pmobile.android.R
 import com.j2pmobile.android.TagRef
 import com.j2pmobile.android.UgoiraMetaData
 import com.j2pmobile.android.ui.components.CoverImage
+import com.j2pmobile.android.ui.components.coverTargetPx
 import com.j2pmobile.android.ui.components.TagCollectDialog
 import com.j2pmobile.android.ui.components.HorizontalWorkCard
 import com.j2pmobile.android.ui.components.SkeletonBox
@@ -147,8 +149,15 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 
-/** 详情页贴边预览的解码目标像素宽（沿用「够用就好」的降采样策略，5 页不至于撑爆内存）。 */
-private const val PIXIV_PREVIEW_TARGET_PX = 320
+/** 详情首屏预览解码长边上限：原图长边不超过该值时零降采样。 */
+private const val PIXIV_PREVIEW_MAX_LONG_SIDE_PX = 2048
+
+/** 浏览层/放大仅在单文件超过该字节数或长边超过 [PIXIV_ZOOM_DOWNSAMPLE_LONG_SIDE_PX] 时降采样。 */
+private const val PIXIV_ZOOM_DOWNSAMPLE_BYTES = 40L * 1024 * 1024
+private const val PIXIV_ZOOM_DOWNSAMPLE_LONG_SIDE_PX = 8192
+
+/** 浏览层/放大降采样后的长边上限。 */
+private const val PIXIV_ZOOM_MAX_LONG_SIDE_PX = 4096
 
 /** 作者卡作品缩略图与相关推荐卡宽度。 */
 private val PIXIV_AUTHOR_THUMB = 112.dp
@@ -461,7 +470,7 @@ fun PixivAlbumScreen(
                     when (page) {
                         is ApiResult.Ok -> {
                             val bitmap = withContext(Dispatchers.IO) {
-                                decodePixivSampled(page.value.data, PIXIV_PREVIEW_TARGET_PX)
+                                decodePixivPreview(page.value.data)
                             }
                             bytes.add(page.value.data)
                             bitmaps.add(bitmap)
@@ -1596,7 +1605,7 @@ private fun PixivPinnedCard(
                 modifier = Modifier.size(20.dp),
             )
             Spacer(Modifier.width(8.dp))
-            PixivAuthorAvatar(detail.author, detail.authorId, 34.dp)
+            PixivAuthorAvatar(detail.author, detail.authorId, 34.dp, url = detail.authorImage)
             Spacer(Modifier.width(10.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(
@@ -1673,6 +1682,8 @@ private fun PixivDetailSheet(
                 onLike = onLike,
                 onBookmark = onBookmark,
                 writeBusy = writeBusy,
+                inLater = inLater,
+                onToggleLater = onToggleLater,
                 statusRes = statusRes,
                 statusArg = statusArg,
                 statusKind = statusKind,
@@ -1701,8 +1712,6 @@ private fun PixivDetailSheet(
             Spacer(Modifier.height(10.dp))
             PixivSecondaryActionBar(
                 detail = detail,
-                inLater = inLater,
-                onToggleLater = onToggleLater,
                 onOpenSeries = onOpenSeries,
                 modifier = Modifier.padding(horizontal = 14.dp),
             )
@@ -1795,7 +1804,7 @@ private fun PixivDetailDrawer(
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                PixivAuthorAvatar(detail.author, detail.authorId, 36.dp)
+                PixivAuthorAvatar(detail.author, detail.authorId, 36.dp, url = detail.authorImage)
                 Spacer(Modifier.width(10.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
@@ -1828,6 +1837,8 @@ private fun PixivDetailDrawer(
                 onLike = onLike,
                 onBookmark = onBookmark,
                 writeBusy = writeBusy,
+                inLater = inLater,
+                onToggleLater = onToggleLater,
                 statusRes = statusRes,
                 statusArg = statusArg,
                 statusKind = statusKind,
@@ -1856,8 +1867,6 @@ private fun PixivDetailDrawer(
             Spacer(Modifier.height(10.dp))
             PixivSecondaryActionBar(
                 detail = detail,
-                inLater = inLater,
-                onToggleLater = onToggleLater,
                 onOpenSeries = onOpenSeries,
                 modifier = Modifier.padding(horizontal = 14.dp),
             )
@@ -1891,6 +1900,7 @@ private fun PixivDetailHeader(
             authorId = detail.authorId,
             size = 36.dp,
             modifier = Modifier.clickable(enabled = artistClickable) { onOpenArtist(detail.authorId) },
+            url = detail.authorImage,
         )
         Spacer(Modifier.width(10.dp))
         Column(modifier = Modifier.weight(1f)) {
@@ -1928,6 +1938,8 @@ private fun PixivDetailInfo(
     statusArg: String?,
     statusKind: StatusKind,
     modifier: Modifier = Modifier,
+    inLater: Boolean = false,
+    onToggleLater: () -> Unit = {},
     onTagLongClick: (String) -> Unit = {},
 ) {
     Column(modifier = modifier.fillMaxWidth()) {
@@ -1958,6 +1970,8 @@ private fun PixivDetailInfo(
             onLike = onLike,
             onBookmark = onBookmark,
             writeBusy = writeBusy,
+            inLater = inLater,
+            onToggleLater = onToggleLater,
             modifier = Modifier.padding(top = 12.dp),
         )
         if (statusKind != StatusKind.IDLE) {
@@ -2046,8 +2060,8 @@ private fun PixivTagFlow(
 }
 
 /**
- * 主操作栏（Task 3.11.2 裁决「主四枚 + 次级行」）：收藏（点赞，单向）/ 书签 / 下载 / 官网 一排四枚；
- * 待读与查看系列移到作者卡下方的 [PixivSecondaryActionBar]。
+ * 主操作栏（2026-12-27 第二轮口径）：收藏（点赞，单向）/ 书签（收藏）/ 待读 / 下载 / 官网；
+ * 待读已从作者卡下方移回本栏「收藏之后」第 3 枚，[PixivSecondaryActionBar] 只留「查看系列」。
  */
 @Composable
 private fun PixivActionBar(
@@ -2057,6 +2071,8 @@ private fun PixivActionBar(
     onLike: () -> Unit,
     onBookmark: () -> Unit,
     writeBusy: Boolean = false,
+    inLater: Boolean = false,
+    onToggleLater: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val caps = detail.capabilities
@@ -2084,6 +2100,16 @@ private fun PixivActionBar(
             active = detail.favorited,
             enabled = !writeBusy,
         )
+        PixivActionTile(
+            iconRes = R.drawable.ic_bookmark,
+            label = stringResource(
+                if (inLater) R.string.later_added_tile else R.string.later_tile
+            ),
+            extra = null,
+            onClick = onToggleLater,
+            modifier = Modifier.weight(1f),
+            active = inLater,
+        )
         if (canDownload) {
             PixivActionTile(
                 iconRes = R.drawable.ic_download,
@@ -2109,39 +2135,26 @@ private fun PixivActionBar(
     }
 }
 
-/** 次级操作行（作者卡下方）：待读双态 + 查看系列（有系列时）。 */
+/** 次级操作行（作者卡下方）：只留「查看系列」（待读已移回主操作栏第 3 枚）；无系列时不显示。 */
 @Composable
 private fun PixivSecondaryActionBar(
     detail: AlbumDetail,
-    inLater: Boolean,
-    onToggleLater: () -> Unit,
     onOpenSeries: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val seriesId = detail.seriesNav["seriesId"]?.toString()?.trim().orEmpty()
+    if (seriesId.isEmpty()) return
     Row(
         modifier = modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         PixivActionTile(
-            iconRes = R.drawable.ic_bookmark,
-            label = stringResource(
-                if (inLater) R.string.later_added_tile else R.string.later_tile
-            ),
+            iconRes = R.drawable.ic_bookmarks,
+            label = stringResource(R.string.series_view),
             extra = null,
-            onClick = onToggleLater,
+            onClick = { onOpenSeries(seriesId) },
             modifier = Modifier.weight(1f),
-            active = inLater,
         )
-        if (seriesId.isNotEmpty()) {
-            PixivActionTile(
-                iconRes = R.drawable.ic_bookmarks,
-                label = stringResource(R.string.series_view),
-                extra = null,
-                onClick = { onOpenSeries(seriesId) },
-                modifier = Modifier.weight(1f),
-            )
-        }
     }
 }
 
@@ -2224,7 +2237,7 @@ private fun PixivAuthorCard(
                 .clickable(enabled = artistClickable) { onOpenArtist(detail.authorId) },
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            PixivAuthorAvatar(detail.author, detail.authorId, 40.dp)
+            PixivAuthorAvatar(detail.author, detail.authorId, 40.dp, url = detail.authorImage)
             Spacer(Modifier.width(10.dp))
             Text(
                 text = detail.author,
@@ -2437,6 +2450,8 @@ internal fun PixivAuthorAvatar(
     authorId: String,
     size: Dp,
     modifier: Modifier = Modifier,
+    /** 作者头像 URL（170px 大档）；为空或加载失败时回退首字头像。 */
+    url: String = "",
 ) {
     val palette = listOf(
         MaterialTheme.colorScheme.primaryContainer to MaterialTheme.colorScheme.onPrimaryContainer,
@@ -2454,6 +2469,15 @@ internal fun PixivAuthorAvatar(
             fontWeight = FontWeight.SemiBold,
             color = pair.second,
         )
+        if (url.isNotBlank()) {
+            CoverImage(
+                url = url,
+                modifier = Modifier.matchParentSize().clip(CircleShape),
+                maxWidthPx = coverTargetPx(size),
+                avatar = true,
+                placeholder = {},
+            )
+        }
     }
 }
 
@@ -2539,6 +2563,7 @@ private fun PixivViewerDialog(
                 modifier = Modifier
                     .fillMaxWidth()
                     .align(Alignment.TopCenter)
+                    .statusBarsPadding()
                     .padding(top = 8.dp, start = 4.dp, end = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -2576,7 +2601,7 @@ private fun ZoomablePage(
 ) {
     var bitmap by remember(bytes) { mutableStateOf<Bitmap?>(null) }
     LaunchedEffect(bytes) {
-        bitmap = withContext(Dispatchers.IO) { decodePixivSampled(bytes, 2048) }
+        bitmap = withContext(Dispatchers.IO) { decodePixivZoom(bytes) }
     }
     var zoomed by remember(bytes) { mutableStateOf(false) }
     var scale by remember(bytes) { mutableStateOf(1f) }
@@ -2636,6 +2661,48 @@ private fun ZoomablePage(
         } else {
             CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp)
         }
+    }
+}
+
+/** 按 2 的幂计算降采样倍率，使结果长边不超过 [targetLongSide]；长边本就不超时返回 1（零降采样）。 */
+internal fun pixivSampleSizeForLongSide(longSide: Int, targetLongSide: Int): Int {
+    if (longSide <= 0 || targetLongSide <= 0) return 1
+    var sample = 1
+    while (longSide > targetLongSide * sample) sample *= 2
+    return sample
+}
+
+/** 浏览层/放大：原图零降采样，仅单文件 >40MB 或长边 >8192px 时降到长边 ≤4096px。 */
+internal fun pixivZoomSampleSize(longSide: Int, byteCount: Long): Int =
+    if (byteCount > PIXIV_ZOOM_DOWNSAMPLE_BYTES || longSide > PIXIV_ZOOM_DOWNSAMPLE_LONG_SIDE_PX) {
+        pixivSampleSizeForLongSide(longSide, PIXIV_ZOOM_MAX_LONG_SIDE_PX)
+    } else {
+        1
+    }
+
+/** 详情首屏预览：长边 min(原图长边, 2048px)，原图 ≤2048px 零降采样。 */
+private fun decodePixivPreview(bytes: ByteArray): Bitmap? =
+    decodePixivByLongSide(bytes) { longSide ->
+        pixivSampleSizeForLongSide(longSide, PIXIV_PREVIEW_MAX_LONG_SIDE_PX)
+    }
+
+private fun decodePixivZoom(bytes: ByteArray): Bitmap? =
+    decodePixivByLongSide(bytes) { longSide ->
+        pixivZoomSampleSize(longSide, bytes.size.toLong())
+    }
+
+private inline fun decodePixivByLongSide(bytes: ByteArray, sampleFor: (Int) -> Int): Bitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+    val sample = sampleFor(maxOf(bounds.outWidth, bounds.outHeight))
+    return try {
+        BitmapFactory.decodeByteArray(
+            bytes, 0, bytes.size,
+            BitmapFactory.Options().apply { inSampleSize = sample },
+        )
+    } catch (_: Throwable) {
+        null
     }
 }
 

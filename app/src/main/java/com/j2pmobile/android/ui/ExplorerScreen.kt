@@ -104,6 +104,7 @@ import com.j2pmobile.android.LogBridge
 import com.j2pmobile.android.PdfMeta
 import com.j2pmobile.android.QueueBridge
 import com.j2pmobile.android.R
+import com.j2pmobile.android.metaIdLabelRes
 import com.j2pmobile.android.ReaderSource
 import com.j2pmobile.android.ui.components.blurredBitmap
 import kotlinx.coroutines.Dispatchers
@@ -796,7 +797,10 @@ fun ExplorerScreen(
                         else -> {
                             val value = meta!!
                             MetaRow(stringResource(R.string.meta_title), value.title)
-                            MetaRow(stringResource(R.string.meta_album_id), value.albumId)
+                            MetaRow(
+                                stringResource(metaIdLabelRes(value.source, value.kind, value.idKey)),
+                                value.albumId,
+                            )
                             MetaRow(stringResource(R.string.meta_author), value.author)
                             MetaRow(stringResource(R.string.meta_tags), value.tags)
                             MetaRow(stringResource(R.string.meta_pages), value.pages)

@@ -61,7 +61,7 @@ def _fail(exc):
         "traceback": traceback.format_exc(),
     }
     # Provider 统一错误分类随 JSON 回传给界面（code：auth_required / challenge_required /
-    # rate_limited / not_found / network / unsupported；429 另带 retry_after 秒数）
+    # rate_limited / not_found / bad_request / network / unsupported；429 另带 retry_after 秒数）
     try:
         from core.net import ProviderError
         if isinstance(exc, ProviderError):
@@ -1934,6 +1934,7 @@ def _detail_extra_json(detail):
         "media_type": media_type,
         "author_id": detail.author_id or "",
         "author_url": detail.author_url or "",
+        "author_image": str(extra.get("author_image") or ""),
         "description": detail.description or "",
         "tags_detail": [tag.to_dict() for tag in (detail.tags or [])],
         "bookmarks": int(detail.bookmarks or 0),
@@ -1973,6 +1974,7 @@ def novel_detail(album_id, source="pixiv"):
             "author": nd.author or "",
             "author_id": nd.author_id or "",
             "author_url": ("https://www.pixiv.net/users/%s" % nd.author_id) if nd.author_id else "",
+            "author_image": str((nd.extra or {}).get("author_image") or ""),
             "url": "https://www.pixiv.net/novel/show.php?id=%s" % nd.id,
             "content": nd.content or "",
             "blocks": list(nd.text_blocks or []),
@@ -3467,6 +3469,9 @@ def reader_meta(handle):
         tags = ""
         chapter = ""
         pages = str(int(getattr(doc, "page_count", 0) or 0))
+        source = str(getattr(doc, "source", "") or "")
+        kind = str(getattr(doc, "kind", "") or "")
+        id_key = ""
         if getattr(doc, "kind", "") == "pdf":
             from core import pdf_metadata
             meta = pdf_metadata.read_metadata(getattr(doc, "path", "")) or {}
@@ -3476,7 +3481,14 @@ def reader_meta(handle):
             tags = meta.get("tags") or ""
             pages = str(meta.get("pages") or pages)
             chapter = str(meta.get("chapter") or "")
+            source = str(meta.get("source") or source or "jm")
+            id_key = str(meta.get("id_key") or "")
+            if id_key == pdf_metadata._KEY_PIXIV_NOVEL_ID:
+                kind = "novel"
+            elif id_key == pdf_metadata._KEY_PIXIV_WORK_ID:
+                kind = "illust"
         else:
+            source = source or "jm"
             album = getattr(doc, "_album", None)
             if album is not None:
                 title = str(getattr(album, "name", "") or title)
@@ -3496,6 +3508,9 @@ def reader_meta(handle):
             "tags": tags,
             "pages": pages,
             "chapter": chapter,
+            "source": source,
+            "kind": kind,
+            "id_key": id_key,
         })
     except Exception as exc:
         return _fail(exc)

@@ -64,6 +64,7 @@ import com.j2pmobile.android.ApiResult
 import com.j2pmobile.android.R
 import com.j2pmobile.android.UserProfile
 import com.j2pmobile.android.ui.components.CoverImage
+import com.j2pmobile.android.ui.components.coverTargetPx
 import com.j2pmobile.android.ui.components.SkeletonBox
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
@@ -199,9 +200,8 @@ fun UserListScreen(
                     state.total = page.total
                     state.offset = page.offset + page.items.size
                     state.hasMore = page.hasMore && page.items.isNotEmpty()
-                    if (page.total > 0) {
-                        state.totals = state.totals + (kind to page.total)
-                    }
+                    state.totals = state.totals +
+                        (kind to userListDisplayTotal(page.items.size, page.total))
                 }
             }
         }
@@ -423,6 +423,10 @@ fun UserListContent(
     }
 }
 
+/** 列表为空时按 0 计数（官方粉丝接口可能 total>0 但 users 为空，例如全部隐藏/不可见）。 */
+internal fun userListDisplayTotal(itemCount: Int, total: Int): Int =
+    if (itemCount > 0) total else 0
+
 /** 顶部居中「关注 / 粉丝」tabs：选中主色 + 下划线；有总数时在 tab 上显示数字。 */
 @Composable
 private fun UserListTabRow(
@@ -508,7 +512,12 @@ private fun UserListItemRow(
             contentAlignment = Alignment.Center,
         ) {
             if (user.avatarUrl.isNotBlank()) {
-                CoverImage(url = user.avatarUrl, modifier = Modifier.fillMaxSize())
+                CoverImage(
+                    url = user.avatarUrl,
+                    modifier = Modifier.fillMaxSize(),
+                    maxWidthPx = coverTargetPx(44.dp),
+                    avatar = true,
+                )
             } else {
                 Text(
                     text = user.name.take(1).ifBlank { "?" },

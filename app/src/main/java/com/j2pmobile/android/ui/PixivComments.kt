@@ -53,6 +53,7 @@ import com.j2pmobile.android.ApiResult
 import com.j2pmobile.android.PixivCommentItem
 import com.j2pmobile.android.R
 import com.j2pmobile.android.ui.components.CoverImage
+import com.j2pmobile.android.ui.components.coverTargetPx
 import kotlinx.coroutines.launch
 
 /** 详情页展示的根评论条数（Task 3.14 主人裁决：前 3 条）。 */
@@ -101,7 +102,12 @@ internal fun pixivCommentBody(item: PixivCommentItem): String {
 @Composable
 private fun PixivCommentAvatar(item: PixivCommentItem, size: Dp, modifier: Modifier = Modifier) {
     if (item.image.isNotBlank()) {
-        CoverImage(url = item.image, modifier = modifier.size(size).clip(CircleShape))
+        CoverImage(
+            url = item.image,
+            modifier = modifier.size(size).clip(CircleShape),
+            maxWidthPx = coverTargetPx(size),
+            avatar = true,
+        )
     } else {
         PixivAuthorAvatar(name = item.userName, authorId = item.userId, size = size, modifier = modifier)
     }

@@ -65,8 +65,13 @@ def clear_pdf_paths():
         _pdf_paths.clear()
 
 
-# Keywords 里的五段前缀
+# Keywords 里的前缀
+# 2026-12-27：按来源区分 ID 键（jm_album_id / pixiv_work_id / pixiv_novel_id）；
+# 旧键 id 仅保留读取兼容（旧版本生成的 PDF）。
 _KEY_ID = "id"
+_KEY_JM_ID = "jm_album_id"
+_KEY_PIXIV_WORK_ID = "pixiv_work_id"
+_KEY_PIXIV_NOVEL_ID = "pixiv_novel_id"
 _KEY_PAGES = "pages"
 _KEY_CHAPTER = "chapter"
 _KEY_SOURCE = "source"
@@ -78,6 +83,15 @@ DEFAULT_SOURCE = "jm"
 
 def _norm_source(source):
     return str(source or "").strip().lower() or DEFAULT_SOURCE
+
+
+def id_key_for(source, kind=""):
+    """按来源（与媒体类型）取写入用的 ID 键名：禁漫→jm_album_id、Pixiv 插画/漫画→pixiv_work_id、Pixiv 小说→pixiv_novel_id。"""
+    src = _norm_source(source)
+    if src == "pixiv":
+        media = str(kind or "").strip().lower()
+        return _KEY_PIXIV_NOVEL_ID if media in ("novel", "novels") else _KEY_PIXIV_WORK_ID
+    return _KEY_JM_ID
 
 
 def build_docinfo(album, photo):
@@ -106,7 +120,7 @@ def build_docinfo(album, photo):
         "creator": "Clovera %s" % APP_VERSION,
         # keywords 必须是 list，且元素内不能有逗号：img2pdf 内部用逗号拼接
         "keywords": [
-            "%s:%s" % (_KEY_ID, str(getattr(photo, "photo_id", "") or "")),
+            "%s:%s" % (_KEY_JM_ID, str(getattr(photo, "photo_id", "") or "")),
             "%s:%d" % (_KEY_PAGES, len(photo)),
             "%s:%d" % (_KEY_CHAPTER, photo.album_index),
             "%s:%s" % (_KEY_SOURCE, _norm_source(getattr(photo, "source", DEFAULT_SOURCE))),
@@ -119,13 +133,14 @@ def build_docinfo(album, photo):
 
 
 def album_docinfo(title, author="", tags="", album_id="", pages=0, source=DEFAULT_SOURCE,
-                  r18=False):
+                  r18=False, kind=""):
     """整本（多章节合并）PDF 的 DocInfo：用**整本**的资料，而不是某一章的资料。
 
     字段直接给（作者 / 标签可为列表或已拼好的字符串），这样「合并失败后重试」时
     不必再联网取一次本子详情。合并出的 PDF 没有「章节序号」这一项，因此不写
     ``chapter:``，资源管理器的元数据面板会显示为「—」。``source`` 缺省 ``jm``；
     ``r18`` 为真时追加 ``r18:1`` 关键字（false 时输出与旧版完全一致）。
+    ID 键按来源写入：禁漫 ``jm_album_id``、Pixiv 插画/漫画 ``pixiv_work_id``、Pixiv 小说 ``pixiv_novel_id``。
     """
     def joined(value):
         if isinstance(value, (list, tuple)):
@@ -133,7 +148,7 @@ def album_docinfo(title, author="", tags="", album_id="", pages=0, source=DEFAUL
         return str(value or "")
 
     keywords = [
-        "%s:%s" % (_KEY_ID, album_id),
+        "%s:%s" % (id_key_for(source, kind), album_id),
         "%s:%d" % (_KEY_PAGES, int(pages)),
         "%s:%s" % (_KEY_SOURCE, _norm_source(source)),
     ]
@@ -181,7 +196,6 @@ def read_metadata(pdf_path):
     reader = PdfReader(pdf_path)
     info = reader.metadata or {}
     docinfo = {str(key): value for key, value in info.items()}
-    page_count = len(reader.pages)
 
     title = _text(docinfo.get("/Title"))
     author = _text(docinfo.get("/Author"))
@@ -189,14 +203,25 @@ def read_metadata(pdf_path):
     fields = _parse_keywords(_text(docinfo.get("/Keywords")))
     if not any((title, author, tags, fields)):
         return None
+    pages_value = fields.get(_KEY_PAGES)
+    if not pages_value:
+        # 只在元数据缺 pages 时才解析页树（生成 PDF 都写入了 pages，省掉一次页树解析）
+        pages_value = str(len(reader.pages))
+    # ID 键：优先按来源区分的新键（pixiv_work_id / pixiv_novel_id / jm_album_id），旧 PDF 回退 id
+    id_key = ""
+    for candidate in (_KEY_PIXIV_WORK_ID, _KEY_PIXIV_NOVEL_ID, _KEY_JM_ID, _KEY_ID):
+        if fields.get(candidate):
+            id_key = candidate
+            break
     return {
         "title": title,
         "author": author,
         "tags": tags,
-        "album_id": fields.get(_KEY_ID, ""),
+        "album_id": fields.get(id_key, "") if id_key else "",
+        "id_key": id_key,
         "chapter": fields.get(_KEY_CHAPTER, ""),
         # 元数据里没有 pages 时退回 PDF 的实际页数
-        "pages": fields.get(_KEY_PAGES) or str(page_count),
+        "pages": pages_value,
         # 旧 PDF 没有 source: 关键字时按禁漫识别
         "source": _norm_source(fields.get(_KEY_SOURCE)),
         # 旧 PDF 没有 r18: 关键字时按 False（非 R18）
@@ -223,7 +248,7 @@ def write_import_metadata(pdf_path, album_id, fallback_title=""):
         "title": title,
         "creator": "Clovera %s" % APP_VERSION,
         "keywords": [
-            "%s:%s" % (_KEY_ID, album_id),
+            "%s:%s" % (_KEY_JM_ID, album_id),
             "%s:%d" % (_KEY_PAGES, len(reader.pages)),
             "%s:%d" % (_KEY_CHAPTER, 1),
             "%s:%s" % (_KEY_SOURCE, DEFAULT_SOURCE),

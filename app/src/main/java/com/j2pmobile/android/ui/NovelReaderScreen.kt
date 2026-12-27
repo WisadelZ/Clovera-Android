@@ -22,6 +22,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -38,6 +39,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -296,7 +298,7 @@ fun NovelReaderScreen(
             Toast.makeText(
                 context,
                 context.getString(
-                    R.string.pixiv_bookmark_failed,
+                    R.string.pixiv_novel_bookmark_failed,
                     err.message.ifBlank { err.code },
                 ),
                 Toast.LENGTH_SHORT,
@@ -316,7 +318,7 @@ fun NovelReaderScreen(
         if (bookmarked) {
             if (bookmarkId.isEmpty()) {
                 writeBusy = false
-                Toast.makeText(context, R.string.pixiv_bookmark_id_missing, Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, R.string.pixiv_novel_bookmark_id_missing, Toast.LENGTH_SHORT).show()
                 return
             }
             applyDetail(
@@ -575,6 +577,7 @@ fun NovelReaderScreen(
                     if (!immersive) {
                         NovelReaderControls(
                             progress = progress,
+                            items = items,
                             fontSp = fontSize,
                             lineSpacing = lineSpacing,
                             background = background,
@@ -584,6 +587,15 @@ fun NovelReaderScreen(
                             onJumpProgress = { target ->
                                 val index = fractionToIndex(target, items.size)
                                 scope.launch { listState.scrollToItem(index) }
+                            },
+                            onStepParagraph = { delta ->
+                                val cur = fractionToIndex(progress, items.size)
+                                var target = cur + delta
+                                while (target in items.indices && items[target] is NovelRenderItem.Gap) {
+                                    target += delta
+                                }
+                                target = target.coerceIn(0, items.lastIndex.coerceAtLeast(0))
+                                scope.launch { listState.scrollToItem(target) }
                             },
                             onFontMinus = {
                                 val next = (fontSize - NOVEL_FONT_STEP).coerceAtLeast(NOVEL_FONT_MIN)
@@ -616,9 +628,21 @@ fun NovelReaderScreen(
 }
 
 /** 百分比 → 列表项下标（0..lastIndex）。 */
-private fun fractionToIndex(fraction: Float, size: Int): Int {
+internal fun fractionToIndex(fraction: Float, size: Int): Int {
     if (size <= 1) return 0
     return (fraction.coerceIn(0f, 1f) * (size - 1)).roundToInt().coerceIn(0, size - 1)
+}
+
+/** 拖到某进度时的目标信息：百分比 + 估算段落位置（1 基，用于拖动气泡提示）。 */
+internal data class NovelJumpInfo(val percent: Int, val paragraph: Int, val paragraphs: Int)
+
+internal fun novelJumpInfo(fraction: Float, items: List<NovelRenderItem>): NovelJumpInfo {
+    val total = items.count { it is NovelRenderItem.Para }
+    val percent = (fraction.coerceIn(0f, 1f) * 100f).roundToInt()
+    if (total == 0 || items.isEmpty()) return NovelJumpInfo(percent, 0, 0)
+    val index = fractionToIndex(fraction, items.size)
+    val ordinal = items.take(index + 1).count { it is NovelRenderItem.Para }.coerceIn(1, total)
+    return NovelJumpInfo(percent, ordinal, total)
 }
 
 /** 首可见项下标 → 百分比（最后一项 = 100%）。 */
@@ -642,14 +666,16 @@ private fun novelPalette(background: NovelBackground): NovelPalette = when (back
 }
 
 /**
- * 阅读器底部两行控制区（从漫画阅读器 [ReaderControls] 改，主人补充裁决⑦）。
+ * 阅读器底部两行控制区（2026-12-27 第二轮口径）：字体缩放移到第 2 行，进度条独占第 1 行。
  *
- * 第 1 行：进度 x% + 进度滑杆 + 字号 A− / 当前字号 / A+；
- * 第 2 行：行距（3 档循环）/ 背景（日间・夜间・护眼）/ 书签 / 上一话・下一话（有系列时）。
+ * 第 1 行：进度百分比 + 全宽进度滑杆（拖动时显示气泡：目标百分比 + 估算段落位置）；
+ * 第 2 行（可横向滚动）：字号 A− / 当前字号 / A+、行距、背景（日间・夜间・护眼）、
+ * 上一段/下一段微调、书签、上一话・下一话（有系列时）。
  */
 @Composable
 private fun NovelReaderControls(
     progress: Float,
+    items: List<NovelRenderItem>,
     fontSp: Int,
     lineSpacing: NovelLineSpacing,
     background: NovelBackground,
@@ -657,6 +683,7 @@ private fun NovelReaderControls(
     statusRes: Int,
     statusKind: StatusKind,
     onJumpProgress: (Float) -> Unit,
+    onStepParagraph: (Int) -> Unit,
     onFontMinus: () -> Unit,
     onFontPlus: () -> Unit,
     onCycleSpacing: () -> Unit,
@@ -668,6 +695,7 @@ private fun NovelReaderControls(
     var dragging by remember { mutableStateOf<Float?>(null) }
     val sliderValue = dragging ?: progress
     val percent = (progress.coerceIn(0f, 1f) * 100f).roundToInt()
+    val jumpInfo = dragging?.let { novelJumpInfo(it, items) }
 
     Surface(tonalElevation = 3.dp) {
         Column(
@@ -676,7 +704,29 @@ private fun NovelReaderControls(
                 .padding(horizontal = 12.dp, vertical = 4.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-            // 第 1 行：进度 + 滑杆 + 字号
+            // 拖动气泡：目标百分比 + 估算段落位置
+            if (jumpInfo != null) {
+                Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.inverseSurface,
+                        contentColor = MaterialTheme.colorScheme.inverseOnSurface,
+                    ) {
+                        Text(
+                            text = stringResource(
+                                R.string.novel_reader_jump_bubble,
+                                jumpInfo.percent,
+                                jumpInfo.paragraph,
+                                jumpInfo.paragraphs,
+                            ),
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        )
+                    }
+                }
+            }
+            // 第 1 行：进度 + 全宽滑杆
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     text = stringResource(R.string.novel_reader_progress, percent),
@@ -695,6 +745,15 @@ private fun NovelReaderControls(
                     },
                     modifier = Modifier.weight(1f),
                 )
+            }
+            // 第 2 行：字号 / 行距 / 背景 / 段落微调 / 书签 / 上下话（可横向滚动，窄屏不挤丢）
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
                 IconButton(
                     onClick = onFontMinus,
                     enabled = fontSp > NOVEL_FONT_MIN,
@@ -716,12 +775,6 @@ private fun NovelReaderControls(
                 ) {
                     Text("A+", style = MaterialTheme.typography.labelMedium)
                 }
-            }
-            // 第 2 行：行距 / 背景三段 / 书签 / 上下话
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
                 TextButton(
                     onClick = onCycleSpacing,
                     contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
@@ -740,7 +793,18 @@ private fun NovelReaderControls(
                         )
                     }
                 }
-                Spacer(Modifier.weight(1f))
+                TextButton(
+                    onClick = { onStepParagraph(-1) },
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                ) {
+                    Text(stringResource(R.string.novel_reader_step_prev), maxLines = 1)
+                }
+                TextButton(
+                    onClick = { onStepParagraph(1) },
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                ) {
+                    Text(stringResource(R.string.novel_reader_step_next), maxLines = 1)
+                }
                 IconButton(onClick = onBookmark, modifier = Modifier.size(36.dp)) {
                     Icon(
                         painter = painterResource(R.drawable.ic_bookmark),

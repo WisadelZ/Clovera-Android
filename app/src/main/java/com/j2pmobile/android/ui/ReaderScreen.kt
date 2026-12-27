@@ -1778,8 +1778,34 @@ private fun pageLabel(state: ReaderState, page: Int): String {
     return state.names[page] ?: "%d / %d".format(page + 1, state.pageCount)
 }
 
+/** 阅读器单页解码：常规页零降采样；仅单文件 >40MB 或长边 >8192px 时降到长边 ≤4096px（与详情浏览层同口径）。 */
+private const val READER_PAGE_DOWNSAMPLE_BYTES = 40L * 1024 * 1024
+private const val READER_PAGE_DOWNSAMPLE_LONG_SIDE = 8192
+private const val READER_PAGE_MAX_LONG_SIDE = 4096
+
+internal fun readerPageSampleSize(longSide: Int, byteCount: Long): Int {
+    if (longSide <= 0) return 1
+    if (byteCount <= READER_PAGE_DOWNSAMPLE_BYTES && longSide <= READER_PAGE_DOWNSAMPLE_LONG_SIDE) return 1
+    var sample = 1
+    while (longSide > READER_PAGE_MAX_LONG_SIDE * sample) sample *= 2
+    return sample
+}
+
 private fun decodePage(bytes: ByteArray): Bitmap? = try {
-    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+        null
+    } else {
+        val sample = readerPageSampleSize(
+            maxOf(bounds.outWidth, bounds.outHeight),
+            bytes.size.toLong(),
+        )
+        BitmapFactory.decodeByteArray(
+            bytes, 0, bytes.size,
+            BitmapFactory.Options().apply { inSampleSize = sample },
+        )
+    }
 } catch (_: Throwable) {
     null
 }

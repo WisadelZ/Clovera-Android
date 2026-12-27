@@ -355,7 +355,27 @@ class PixivProvider(Provider):
         raise ValueError("不支持的榜单类别：%s" % content)
 
     # ---- 详情 ----
-    def _illust_detail_from_body(self, body, work_id):
+    def _author_avatar_url(self, client, user_id):
+        """详情作者头像（170px 大档）：复用列表见过的作者头像缓存，缺失时按 uid 查一次 user_info 并缓存；失败留空。"""
+        from core.providers.pixiv.client import cached_author_avatar, remember_author_avatar
+        uid = str(user_id or "").strip()
+        if not uid:
+            return ""
+        cached = cached_author_avatar(uid)
+        if cached:
+            return cached
+        url = ""
+        if client is not None:
+            try:
+                profile = client.user_info(uid)
+                url = str((profile.extra or {}).get("image_big") or profile.avatar_url or "")
+            except Exception:
+                url = ""
+        if url:
+            remember_author_avatar(uid, url)
+        return url
+
+    def _illust_detail_from_body(self, body, work_id, client=None):
         from core.providers.pixiv.client import _tags_from_detail
         wid = str(body.get("illustId") or work_id)
         illust_type = int(body.get("illustType") or 0)
@@ -413,6 +433,7 @@ class PixivProvider(Provider):
                 "is_login_only": bool(body.get("isLoginOnly")),
                 "sl": body.get("sl"),
                 "x_restrict": int(body.get("xRestrict") or 0),
+                "author_image": self._author_avatar_url(client, user_id),
             },
         )
 
@@ -470,6 +491,7 @@ class PixivProvider(Provider):
                 "is_original": bool(extra.get("is_original")),
                 "series_nav": extra.get("series_nav"),
                 "x_restrict": int(extra.get("restrict") or 0),
+                "author_image": self._author_avatar_url(client, user_id),
             },
         )
 
@@ -492,10 +514,15 @@ class PixivProvider(Provider):
                 if novel_exc.kind == KIND_NOT_FOUND:
                     raise exc
                 raise
-        return self._illust_detail_from_body(body, wid)
+        return self._illust_detail_from_body(body, wid, client)
 
     def novel_detail(self, work_id, conf=None):
-        return self.client(conf).novel_detail(work_id)
+        client = self.client(conf)
+        nd = client.novel_detail(work_id)
+        extra = dict(nd.extra or {})
+        extra["author_image"] = self._author_avatar_url(client, nd.author_id)
+        nd.extra = extra
+        return nd
 
     # ---- 封面 / 预览 / 阅读 ----
     def cover_url(self, work_id, variant="thumb", conf=None, media="illust"):
@@ -521,7 +548,13 @@ class PixivProvider(Provider):
         """详情页预览：前几页图片（**original 原图优先** + UA/Referer/代理），失败的页跳过。"""
         conf = conf if conf is not None else config_mod.load_conf()
         client = self.client(conf)
-        pages = client.illust_pages(work_id)[:max(1, int(limit))]
+        try:
+            pages = client.illust_pages(work_id)[:max(1, int(limit))]
+        except ProviderError as exc:
+            # 真实 404（已删除/失效作品）给出明确提示，界面保留条目并允许用户手动移除
+            if exc.kind == KIND_NOT_FOUND:
+                raise ProviderError(KIND_NOT_FOUND, "作品已失效或已删除")
+            raise
         if not pages:
             raise ProviderError(KIND_NOT_FOUND, "作品没有可预览的页面：%s" % work_id)
 

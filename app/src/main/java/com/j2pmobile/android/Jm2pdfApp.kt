@@ -57,6 +57,13 @@ class Jm2pdfApp : Application() {
                 AppLocale.language = language
                 AppLocale.save(this, language)
             }
+            // 主题缓存同理：与 conf.yml 校准，供下次冷启动首帧同步读取
+            val themeMode = result.optJSONObject("config")
+                ?.optJSONObject("app")
+                ?.optString("theme_mode")
+            if (!themeMode.isNullOrEmpty() && themeMode != AppTheme.load(this)) {
+                AppTheme.save(this, themeMode)
+            }
             // 启动时的自动签到：设置了「自动登录并签到」且本机已登录才会真的执行；
             // 未登录 / 今天已签到 / 请求失败都静默（详见 bridge.auto_checkin）。
             PythonBridge.call("auto_checkin")

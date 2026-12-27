@@ -37,13 +37,16 @@ object ThemeMode {
     val all = listOf(LIGHT, DARK, SYSTEM)
 }
 
+internal val ThemeLightBackground = Color(0xFFF6F7F9)
+internal val ThemeDarkBackground = Color(0xFF111316)
+
 private val LightScheme = lightColorScheme(
     primary = Color(0xFF1F6FEB),
     onPrimary = Color.White,
     primaryContainer = Color(0xFFD6E4FF),
     onPrimaryContainer = Color(0xFF0A2A5E),
     secondary = Color(0xFF4F6180),
-    background = Color(0xFFF6F7F9),
+    background = ThemeLightBackground,
     surface = Color(0xFFFFFFFF),
     surfaceVariant = Color(0xFFE6EAF0),
     onSurfaceVariant = Color(0xFF4A5462),
@@ -56,21 +59,24 @@ private val DarkScheme = darkColorScheme(
     primaryContainer = Color(0xFF1B3A66),
     onPrimaryContainer = Color(0xFFD6E4FF),
     secondary = Color(0xFFB2BFD6),
-    background = Color(0xFF111316),
+    background = ThemeDarkBackground,
     surface = Color(0xFF191C20),
     surfaceVariant = Color(0xFF2A2F36),
     onSurfaceVariant = Color(0xFFC2CAD6),
     error = Color(0xFFE57373),
 )
 
+/** 按 [mode] 与系统明暗解析最终是否深色（`system` 跟随系统）。 */
+internal fun isDarkTheme(mode: String, systemDark: Boolean): Boolean = when (mode) {
+    ThemeMode.LIGHT -> false
+    ThemeMode.DARK -> true
+    else -> systemDark
+}
+
 /** 按 [mode] 套用明暗主题；`system` 跟随系统。 */
 @Composable
 fun Jm2pdfTheme(mode: String, content: @Composable () -> Unit) {
-    val dark = when (mode) {
-        ThemeMode.LIGHT -> false
-        ThemeMode.DARK -> true
-        else -> isSystemInDarkTheme()
-    }
+    val dark = isDarkTheme(mode, isSystemInDarkTheme())
     MaterialTheme(
         colorScheme = if (dark) DarkScheme else LightScheme,
         content = content,

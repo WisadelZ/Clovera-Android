@@ -192,6 +192,8 @@
     <string name="album_load_failed">Failed to load details: %1$s</string>
     <string name="meta_title">Title</string>
     <string name="meta_album_id">Comic ID</string>
+    <string name="meta_work_id">Work ID</string>
+    <string name="meta_novel_id">Novel ID</string>
     <string name="meta_author">Author</string>
     <string name="meta_tags">Tags</string>
     <string name="meta_likes">Likes</string>
@@ -260,7 +262,7 @@
     <string name="pixiv_user_collection">Bookmarks</string>
     <string name="pixiv_user_local_history">Browsing history</string>
     <string name="pixiv_user_local_tag">Local</string>
-    <string name="pixiv_user_bookmarks">Bookmarks</string>
+    <string name="pixiv_user_bookmarks">Novel bookmarks</string>
     <string name="pixiv_explore_options">Explore options</string>
     <string name="pixiv_work_detail_title">Artwork details</string>
     <string name="pixiv_save_image">Save image</string>
@@ -302,6 +304,11 @@
     <string name="pixiv_bookmark_load_failed">Failed to load bookmarks: %1$s</string>
     <string name="pixiv_bookmark_guest_title">Sign in to Pixiv to view bookmarks</string>
     <string name="pixiv_bookmark_guest_desc">Sign in to your Pixiv account to view server bookmarks</string>
+    <string name="pixiv_novel_bookmark_empty">No novel bookmarks yet</string>
+    <string name="pixiv_novel_bookmark_empty_filtered">No novel bookmarks match the current filters</string>
+    <string name="pixiv_novel_bookmark_load_failed">Failed to load novel bookmarks: %1$s</string>
+    <string name="pixiv_novel_bookmark_guest_title">Sign in to Pixiv to view novel bookmarks</string>
+    <string name="pixiv_novel_bookmark_guest_desc">Sign in to your Pixiv account to view server novel bookmarks</string>
     <string name="pixiv_collection_empty">No favorites yet</string>
     <string name="pixiv_collection_load_failed">Failed to load favorites: %1$s</string>
     <string name="pixiv_collection_guest_title">Sign in to Pixiv to view favorites</string>
@@ -557,8 +564,9 @@
     <string name="reader_save_page_failed">Failed to save: %1$s</string>
     <string name="reader_save_page_pending">This page is not loaded yet, please try again</string>
     <string name="reader_save_page_no_permission">Storage permission denied, cannot save to gallery</string>
-    <string name="source_switch">Switch loading source</string>
-    <string name="source_dialog_title">Switch loading source</string>
+    <string name="source_switch">JM load source</string>
+    <string name="source_dialog_title">JM load source</string>
+    <string name="source_jm_desc">Only affects JM API domains and nodes; Pixiv is unaffected</string>
     <string name="source_node">Node %1$d</string>
     <string name="source_delay">%1$d ms</string>
     <string name="btn_source_test">Latency test</string>
@@ -877,6 +885,9 @@
     <string name="novel_reader_bg_eye">Eye care</string>
     <string name="novel_reader_prev">Prev</string>
     <string name="novel_reader_next">Next</string>
+    <string name="novel_reader_jump_bubble">%1$d%% · Paragraph %2$d/%3$d</string>
+    <string name="novel_reader_step_prev">Prev paragraph</string>
+    <string name="novel_reader_step_next">Next paragraph</string>
     <string name="work_badge_downloaded">Downloaded</string>
     <string name="work_badge_bookmarked">Bookmarked</string>
     <string name="work_badge_read">Read</string>
@@ -999,6 +1010,10 @@
     <string name="pixiv_bookmark_tag_delete_title">Delete tag</string>
     <string name="pixiv_bookmark_tag_delete_message">Remove "%1$s" from all bookmarks?</string>
     <string name="pixiv_bookmark_tag_empty">No bookmark tags yet</string>
+    <string name="pixiv_novel_bookmark_failed">Bookmark action failed: %1$s</string>
+    <string name="pixiv_novel_bookmark_id_missing">Bookmark ID is missing; refresh the details and try again</string>
+    <string name="pixiv_novel_bookmark_tag_delete_message">Remove "%1$s" from all novel bookmarks?</string>
+    <string name="pixiv_novel_bookmark_tag_empty">No novel bookmark tags yet</string>
     <string name="pixiv_bookmark_tag_failed">Action failed: %1$s</string>
     <string name="pixiv_bookmark_tag_renamed">Tag renamed</string>
     <string name="pixiv_bookmark_tag_deleted">Tag deleted</string>

@@ -73,6 +73,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -89,6 +90,7 @@ import com.j2pmobile.android.PixivArtistTag
 import com.j2pmobile.android.R
 import com.j2pmobile.android.UserProfile
 import com.j2pmobile.android.ui.components.CoverImage
+import com.j2pmobile.android.ui.components.coverTargetPx
 import com.j2pmobile.android.ui.components.HideDownloadedChip
 import com.j2pmobile.android.ui.components.ImageFirstWorkCard
 import com.j2pmobile.android.ui.components.SkeletonBox
@@ -793,6 +795,7 @@ private fun ArtistHeader(
                 CoverImage(
                     url = profile.backgroundUrl,
                     modifier = Modifier.fillMaxWidth().height(ARTIST_BANNER_HEIGHT),
+                    maxWidthPx = coverTargetPx(LocalConfiguration.current.screenWidthDp.dp),
                 )
             }
             Column(
@@ -1053,7 +1056,7 @@ private fun ArtistAvatar(
             CoverImage(
                 url = url,
                 modifier = Modifier.fillMaxSize().clip(CircleShape),
-                maxWidthPx = 256,
+                maxWidthPx = coverTargetPx(size),
                 avatar = true,
             )
         } else {

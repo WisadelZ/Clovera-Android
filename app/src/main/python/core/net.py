@@ -150,6 +150,7 @@ KIND_CHALLENGE = "challenge_required"  # 403/503 HTML 验证页（Cloudflare 等
 KIND_RATE_LIMITED = "rate_limited"     # 429
 KIND_NOT_FOUND = "not_found"           # 404 / 内容不存在
 KIND_NETWORK = "network"               # 5xx / 连接失败 / 超时
+KIND_BAD_REQUEST = "bad_request"       # 400 请求参数/语义错误（不重试、不弹网络异常）
 KIND_UNSUPPORTED = "unsupported"       # 能力未实现
 
 # 403/503 响应体里出现这些特征时视为验证挑战页（Cloudflare 等）
@@ -246,6 +247,7 @@ def classify_error(resp):
     - 403 非 HTML → ``challenge_required``（访问被拒同样按风控/门禁处理）
     - 429 → ``rate_limited``（带 Retry-After 时解析进 ``retry_after``）
     - 404 → ``not_found``
+    - 400 → ``bad_request``（请求参数错误，不归网络、不重试）
     - 其他 5xx / 4xx → ``network``
     """
     status = int(getattr(resp, "status_code", 0) or 0)
@@ -267,6 +269,8 @@ def classify_error(resp):
         return ProviderError(KIND_RATE_LIMITED, "请求过于频繁（429）", retry_after=retry_after, status=status)
     if status == 404:
         return ProviderError(KIND_NOT_FOUND, "内容不存在（404）", status=status)
+    if status == 400:
+        return ProviderError(KIND_BAD_REQUEST, "请求参数错误（400）", status=status)
     if status >= 500:
         return ProviderError(KIND_NETWORK, "服务端错误（%d）" % status, retry_after=retry_after, status=status)
     return ProviderError(KIND_NETWORK, "请求失败（%d）" % status, status=status)
@@ -395,7 +399,7 @@ def backoff_delay(attempt, rate, rng=None, retry_after=None):
     return min(cap, delay + jitter)
 
 
-# 可自动重试的错误类型：429 与 5xx/连接/超时（401、403 挑战、404 一律不重试）
+# 可自动重试的错误类型：429 与 5xx/连接/超时（400、401、403 挑战、404 一律不重试）
 _RETRYABLE_KINDS = (KIND_RATE_LIMITED, KIND_NETWORK)
 
 

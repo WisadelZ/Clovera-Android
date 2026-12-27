@@ -63,6 +63,8 @@ data class AlbumItem(
     val seriesTitle: String = "",
     /** 作品创建时间原文（Pixiv `createDate` / 通用 `create_date`；JM 为空）。 */
     val createdAt: String = "",
+    /** 作者头像 URL（Pixiv `profile_image_url`，已升级为 170px 大档；JM 为空）。 */
+    val avatarUrl: String = "",
 )
 
 /** 探索 / 搜索 / 榜单的一页结果（含非禁漫的分页与截断元信息）。 */
@@ -249,6 +251,8 @@ data class AlbumDetail(
     val mediaType: String = "images",
     val authorId: String = "",
     val authorUrl: String = "",
+    /** 作者头像 URL（Pixiv 170px 大档；缺失时界面回退首字头像）。 */
+    val authorImage: String = "",
     val description: String = "",
     val tagsDetail: List<TagRef> = emptyList(),
     val bookmarks: Int = 0,
@@ -527,7 +531,20 @@ data class PdfMeta(
     val pages: String,
     val chapter: String,
     val source: String = "jm",
+    /** 元数据里的 ID 键名：`jm_album_id` / `pixiv_work_id` / `pixiv_novel_id`（旧 PDF 为 `id` 或空）。 */
+    val idKey: String = "",
+    /** 媒体类型（Pixiv `illust` / `novel` 等；PDF 由 idKey 推出，其余可为空）。 */
+    val kind: String = "",
 )
+
+/** 元数据里的 ID 标签按来源区分：禁漫「本子 ID」、Pixiv 插画/漫画「作品 ID」、Pixiv 小说「小说 ID」。 */
+internal fun metaIdLabelRes(source: String, kind: String = "", idKey: String = ""): Int = when {
+    idKey == "pixiv_work_id" -> R.string.meta_work_id
+    idKey == "pixiv_novel_id" -> R.string.meta_novel_id
+    source == "pixiv" && kind == MediaKind.NOVEL -> R.string.meta_novel_id
+    source == "pixiv" -> R.string.meta_work_id
+    else -> R.string.meta_album_id
+}
 
 /**
  * Python 调用的结果封装：失败时只带一条可读错误，不让 JSON / 异常穿到 UI。
@@ -1491,6 +1508,8 @@ object ApiBridge {
                 pages = meta.optString("pages"),
                 chapter = meta.optString("chapter"),
                 source = meta.optString("source").ifEmpty { "jm" },
+                idKey = meta.optString("id_key"),
+                kind = meta.optString("kind"),
             )
         )
     }
@@ -1651,6 +1670,8 @@ object ApiBridge {
                 pages = meta.optString("pages"),
                 chapter = meta.optString("chapter"),
                 source = meta.optString("source").ifEmpty { "jm" },
+                idKey = meta.optString("id_key"),
+                kind = meta.optString("kind"),
             )
         )
     }
@@ -3181,6 +3202,7 @@ internal fun JSONObject.toAlbumItem(): AlbumItem {
         rank = optIntOrNull("rank"),
         seriesTitle = optString("series_title"),
         createdAt = optString("create_date"),
+        avatarUrl = optString("profile_image_url"),
     )
 }
 
@@ -3274,6 +3296,7 @@ internal fun JSONObject.toAlbumDetailData(defaultSource: String): AlbumDetail {
         mediaType = optString("media_type").ifEmpty { "images" },
         authorId = optString("author_id"),
         authorUrl = optString("author_url"),
+        authorImage = optString("author_image"),
         description = optString("description"),
         tagsDetail = optJSONArray("tags_detail").toTagRefs(),
         bookmarks = optInt("bookmarks"),

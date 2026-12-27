@@ -108,6 +108,8 @@ class Reader:
         self.path = path
         self.name = os.path.basename(path)
         self.kind = "pdf" if is_pdf(path) else "images"
+        # PDF 元数据只读一次复用（此前 id / source / r18 各读一次 = 重复解析 3 遍）
+        self._meta = self._load_pdf_meta()
         # 本子 ID：保存单页 / 书签归属时用来标识这一本（PDF 取元数据里的 id）
         self.album_id = self._resolve_album_id()
         # 来源：非禁漫书签 key 需要按来源加前缀（旧产物缺省禁漫）
@@ -138,20 +140,25 @@ class Reader:
     def page_count(self):
         return len(self._files) if self.kind == "images" else len(self._pdf.pages)
 
+    def _load_pdf_meta(self):
+        """PDF 元数据只读一次（失败不影响浏览，按空字典处理）。"""
+        if self.kind != "pdf":
+            return {}
+        try:
+            from core import pdf_metadata
+
+            return pdf_metadata.read_metadata(self.path) or {}
+        except Exception:
+            return {}
+
     def _resolve_album_id(self):
         """本子 ID：PDF 优先取元数据里的 id，图片文件夹取内置标记 / 整本资料里的 id，
         都取不到才退回文件 / 文件夹名（旧产物只能这样兜底）。
         """
         if self.kind == "pdf":
-            try:
-                from core import pdf_metadata
-
-                meta = pdf_metadata.read_metadata(self.path) or {}
-                album = str(meta.get("album_id") or "").strip()
-                if album:
-                    return album
-            except Exception:
-                pass          # 读元数据只是为了让命名更准确，失败不影响浏览
+            album = str(self._meta.get("album_id") or "").strip()
+            if album:
+                return album
             return os.path.splitext(self.name)[0]
         # 图片文件夹：合并下载的文件夹在标记文件里写了系列 ID；
         # 多章节总文件夹在自己的 album.json 里写了整本 ID；单独下载的章节目录写了章节 ID。
@@ -174,9 +181,7 @@ class Reader:
         try:
             from core import album_info
             if self.kind == "pdf":
-                from core import pdf_metadata
-                meta = pdf_metadata.read_metadata(self.path) or {}
-                return str(meta.get("source") or album_info.DEFAULT_SOURCE)
+                return str(self._meta.get("source") or album_info.DEFAULT_SOURCE)
             folder = self.path
             if album_info.is_bundle_folder(folder):
                 return album_info.bundle_source(folder)
@@ -189,9 +194,7 @@ class Reader:
         try:
             from core import album_info
             if self.kind == "pdf":
-                from core import pdf_metadata
-                meta = pdf_metadata.read_metadata(self.path) or {}
-                return bool(meta.get("r18"))
+                return bool(self._meta.get("r18"))
             meta = album_info.read_bundle_meta(self.path) or {}
             return bool(meta.get("r18"))
         except Exception:
@@ -324,29 +327,52 @@ class Reader:
 
 
 def _encode_png(obj):
-    """非 JPEG 内嵌的图片：解码成像素后重新编码为 PNG。"""
+    """非 JPEG 内嵌的图片：解码成像素后重新编码为 PNG（兼容 16bit、ICCBased、CalRGB、CMYK）。"""
     data = bytes(obj.get_data())            # pypdf 按 Filter 解压
     width, height = int(obj.get("/Width")), int(obj.get("/Height"))
     bits = int(obj.get("/BitsPerComponent", 8))
     mode, palette = _pixel_mode(obj.get("/ColorSpace"))
-    if mode is None or bits != _BITS_PER_COMPONENT:
+    if mode is None or bits not in (8, 16):
         raise ReaderError("不支持的图片编码，无法显示该页")
+    if bits == 16:
+        # 16 位大端样本：取每个样本的高字节降到 8 位（每 2 字节取 1 字节）
+        data = data[::2]
     image = Image.frombytes(mode, (width, height), data)
     if palette is not None:
         image.putpalette(palette)
+    if image.mode == "CMYK":
+        image = image.convert("RGB")        # PNG 不支持 CMYK，转 RGB 再编码
     buffer = io.BytesIO()
     image.save(buffer, "PNG")
     return buffer.getvalue()
 
 
 def _pixel_mode(space):
-    """把 PDF 色彩空间映射成 Pillow 像素模式，返回 ``(模式, 调色板或 None)``。"""
+    """把 PDF 色彩空间映射成 Pillow 像素模式，返回 ``(模式, 调色板或 None)``。
+
+    - ``/ICCBased``：按 ICC 流里的 ``/N`` 分量数取基础模式（此前误把流对象当名字解析导致失败）；
+    - ``/CalRGB`` / ``/CalGray``：按 RGB / 灰度处理；
+    - ``/Indexed``：取调色板返回 ``P``。
+    """
     space = _resolve(space)
     if isinstance(space, NameObject) or isinstance(space, str):
-        return _COLOR_MODES.get(str(space)), None
+        name = str(space)
+        if name == "/CalRGB":
+            return "RGB", None
+        if name == "/CalGray":
+            return "L", None
+        return _COLOR_MODES.get(name), None
     if isinstance(space, ArrayObject) or isinstance(space, (list, tuple)):
         if len(space) >= 2:
-            if str(_resolve(space[0])) == "/Indexed" and len(space) >= 4:
+            head = str(_resolve(space[0]))
+            if head == "/Indexed" and len(space) >= 4:
                 return "P", bytes(_resolve(space[3]))   # /Indexed [基础空间 上限 调色板]
-            return _pixel_mode(space[1])                # ICCBased 等：按基础空间处理
+            if head == "/ICCBased":
+                icc = _resolve(space[1])
+                try:
+                    components = int(icc.get("/N") or 0) if icc is not None else 0
+                except Exception:
+                    components = 0
+                return {1: "L", 3: "RGB", 4: "CMYK"}.get(components), None
+            return _pixel_mode(space[1])
     return None, None

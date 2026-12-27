@@ -87,6 +87,7 @@ import com.j2pmobile.android.LocalWorkStatesData
 import com.j2pmobile.android.LogBridge
 import com.j2pmobile.android.PreviewPageMeta
 import com.j2pmobile.android.R
+import com.j2pmobile.android.metaIdLabelRes
 import com.j2pmobile.android.ReaderSource
 import com.j2pmobile.android.TagFolder
 import com.j2pmobile.android.ui.components.CoverImage
@@ -1192,7 +1193,7 @@ private fun AlbumInfo(
         SelectionContainer {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 InfoRow(stringResource(R.string.meta_title), detail.title)
-                InfoRow(stringResource(R.string.meta_album_id), detail.id)
+                InfoRow(stringResource(metaIdLabelRes(detail.source, detail.kind)), detail.id)
             }
         }
         ChipRow(

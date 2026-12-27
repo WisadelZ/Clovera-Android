@@ -190,6 +190,8 @@
     <string name="album_load_failed">取得詳情失敗：%1$s</string>
     <string name="meta_title">標題</string>
     <string name="meta_album_id">本子 ID</string>
+    <string name="meta_work_id">作品 ID</string>
+    <string name="meta_novel_id">小說 ID</string>
     <string name="meta_author">作者</string>
     <string name="meta_tags">標籤</string>
     <string name="meta_likes">點讚數</string>
@@ -258,7 +260,7 @@
     <string name="pixiv_user_collection">收藏</string>
     <string name="pixiv_user_local_history">瀏覽紀錄</string>
     <string name="pixiv_user_local_tag">本機</string>
-    <string name="pixiv_user_bookmarks">收藏</string>
+    <string name="pixiv_user_bookmarks">書籤</string>
     <string name="pixiv_explore_options">探索頁選項</string>
     <string name="pixiv_work_detail_title">作品詳情</string>
     <string name="pixiv_save_image">儲存畫像</string>
@@ -300,6 +302,11 @@
     <string name="pixiv_bookmark_load_failed">收藏載入失敗：%1$s</string>
     <string name="pixiv_bookmark_guest_title">登入 Pixiv 後查看收藏</string>
     <string name="pixiv_bookmark_guest_desc">需要登入 Pixiv 帳號才能查看伺服器收藏</string>
+    <string name="pixiv_novel_bookmark_empty">還沒有書籤</string>
+    <string name="pixiv_novel_bookmark_empty_filtered">目前篩選下沒有書籤</string>
+    <string name="pixiv_novel_bookmark_load_failed">書籤載入失敗：%1$s</string>
+    <string name="pixiv_novel_bookmark_guest_title">登入 Pixiv 後查看書籤</string>
+    <string name="pixiv_novel_bookmark_guest_desc">需要登入 Pixiv 帳號才能查看伺服器書籤</string>
     <string name="pixiv_collection_empty">還沒有收藏</string>
     <string name="pixiv_collection_load_failed">收藏載入失敗：%1$s</string>
     <string name="pixiv_collection_guest_title">登入 Pixiv 後查看收藏</string>
@@ -555,8 +562,9 @@
     <string name="reader_save_page_failed">儲存失敗：%1$s</string>
     <string name="reader_save_page_pending">該頁尚未載入完成，請稍後重試</string>
     <string name="reader_save_page_no_permission">未取得儲存權限，無法儲存到相簿</string>
-    <string name="source_switch">切換載入來源</string>
-    <string name="source_dialog_title">切換載入來源</string>
+    <string name="source_switch">禁漫（JM）載入源</string>
+    <string name="source_dialog_title">禁漫（JM）載入源</string>
+    <string name="source_jm_desc">僅影響禁漫（JM）介面網域與節點，不影響 Pixiv</string>
     <string name="source_node">節點 %1$d</string>
     <string name="source_delay">%1$d ms</string>
     <string name="btn_source_test">延遲測試</string>
@@ -875,6 +883,9 @@
     <string name="novel_reader_bg_eye">護眼</string>
     <string name="novel_reader_prev">上一話</string>
     <string name="novel_reader_next">下一話</string>
+    <string name="novel_reader_jump_bubble">%1$d%% · 段落 %2$d/%3$d</string>
+    <string name="novel_reader_step_prev">上一段</string>
+    <string name="novel_reader_step_next">下一段</string>
     <string name="work_badge_downloaded">已下載</string>
     <string name="work_badge_bookmarked">已收藏</string>
     <string name="work_badge_read">已讀</string>
@@ -997,6 +1008,10 @@
     <string name="pixiv_bookmark_tag_delete_title">刪除標籤</string>
     <string name="pixiv_bookmark_tag_delete_message">將從所有收藏中移除「%1$s」，確定嗎？</string>
     <string name="pixiv_bookmark_tag_empty">暫無收藏標籤</string>
+    <string name="pixiv_novel_bookmark_failed">書籤操作失敗：%1$s</string>
+    <string name="pixiv_novel_bookmark_id_missing">缺少書籤 ID，請重新整理詳情後重試</string>
+    <string name="pixiv_novel_bookmark_tag_delete_message">將從所有書籤中移除「%1$s」，確定嗎？</string>
+    <string name="pixiv_novel_bookmark_tag_empty">暫無書籤標籤</string>
     <string name="pixiv_bookmark_tag_failed">操作失敗：%1$s</string>
     <string name="pixiv_bookmark_tag_renamed">已重新命名標籤</string>
     <string name="pixiv_bookmark_tag_deleted">已刪除標籤</string>

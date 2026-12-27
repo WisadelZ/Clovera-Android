@@ -26,6 +26,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -34,6 +35,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
@@ -65,14 +67,17 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
 import com.j2pmobile.android.AlbumItem
 import com.j2pmobile.android.ApiBridge
 import com.j2pmobile.android.ApiResult
+import com.j2pmobile.android.AppTheme
 import com.j2pmobile.android.DownloadJob
 import com.j2pmobile.android.DownloadMode
 import com.j2pmobile.android.MediaKind
@@ -83,6 +88,7 @@ import com.j2pmobile.android.PdfMeta
 import com.j2pmobile.android.Platform
 import com.j2pmobile.android.QueueBridge
 import com.j2pmobile.android.R
+import com.j2pmobile.android.metaIdLabelRes
 import com.j2pmobile.android.ReaderSource
 import com.j2pmobile.android.ShelfItem
 import com.j2pmobile.android.SourceNode
@@ -116,10 +122,14 @@ import java.io.File
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun AppShell(onRecreate: () -> Unit) {
+fun AppShell(
+    onRecreate: () -> Unit,
+    /** 启动时同步读到的主题缓存（见 [AppTheme]），首帧即按最终主题绘制。 */
+    initialThemeMode: String = ThemeMode.SYSTEM,
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var themeMode by remember { mutableStateOf(ThemeMode.SYSTEM) }
+    var themeMode by remember { mutableStateOf(initialThemeMode) }
     var stack by remember { mutableStateOf(listOf(AppRoute.Explore)) }
     val explore = remember { ExploreState() }
     val pixivExplore = remember { PixivExploreState() }
@@ -132,6 +142,8 @@ fun AppShell(onRecreate: () -> Unit) {
     val pixivSearch = remember { PixivSearchState() }
     val pixivResults = remember { PixivSearchResultsState() }
     val pixivBookmarks = remember { PixivBookmarksState() }
+    // 书签页入口锁定：收藏=插画·漫画（illust），书签=小说（novel）；两者不混排
+    var bookmarkLockKind by remember { mutableStateOf<String?>(null) }
     val pixivCollection = remember { PixivCollectionState() }
     val pixivUserList = remember { PixivUserListState() }
     val pixivNewWorks = remember { PixivNewWorksState() }
@@ -569,7 +581,10 @@ fun AppShell(onRecreate: () -> Unit) {
         val config = ApiBridge.loadConfig()
         val app = config.optJSONObject("config")?.optJSONObject("app")
         val mode = app?.optString("theme_mode")
-        if (mode != null && mode in ThemeMode.all) themeMode = mode
+        if (mode != null && mode in ThemeMode.all) {
+            themeMode = mode
+            AppTheme.save(context, mode)
+        }
         // Pixiv SFW：读 providers.pixiv.sfw（旧配置缺字段视为关闭）
         val pixivConf = config.optJSONObject("config")?.optJSONObject("providers")
             ?.optJSONObject("pixiv")
@@ -763,6 +778,16 @@ fun AppShell(onRecreate: () -> Unit) {
 
     BackHandler(enabled = stack.size > 1) { popPage() }
 
+    // edge-to-edge 下系统栏图标明暗跟随应用主题（而非只跟随系统）
+    val darkTheme = isDarkTheme(themeMode, isSystemInDarkTheme())
+    val windowView = LocalView.current
+    LaunchedEffect(darkTheme) {
+        ViewCompat.getWindowInsetsController(windowView)?.let { controller ->
+            controller.isAppearanceLightStatusBars = !darkTheme
+            controller.isAppearanceLightNavigationBars = !darkTheme
+        }
+    }
+
     CompositionLocalProvider(LocalSfw provides sfw, LocalPixivBatch provides batch) {
     Jm2pdfTheme(themeMode) {
         Scaffold(
@@ -813,6 +838,15 @@ fun AppShell(onRecreate: () -> Unit) {
                                 // Pixiv 详情按来源设计标题，不再套用禁漫的「本子详情」
                                 current == AppRoute.Album && albumSource == "pixiv" -> Text(
                                     text = stringResource(R.string.pixiv_work_detail_title),
+                                    style = MaterialTheme.typography.titleMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+
+                                // 书签页按入口显示标题：收藏（插画·漫画） / 书签（小说）
+                                current == AppRoute.PixivBookmarks &&
+                                    bookmarkLockKind == MediaKind.ILLUST -> Text(
+                                    text = stringResource(R.string.pixiv_user_collection),
                                     style = MaterialTheme.typography.titleMedium,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
@@ -944,6 +978,7 @@ fun AppShell(onRecreate: () -> Unit) {
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(padding)
+                    .imePadding()
             ) {
                 when (current) {
                     AppRoute.Explore -> ExploreHubScreen(
@@ -1160,13 +1195,15 @@ fun AppShell(onRecreate: () -> Unit) {
                             stack = stack + AppRoute.PixivNewWorks
                         },
                         onOpenCollection = {
-                            // Task 3.8：进入服务端收藏页时重置为默认分段并重新加载
-                            pixivCollection.reset()
-                            stack = stack + AppRoute.PixivCollection
+                            // 收藏 = 插画·漫画服务端书签（只显示插画·漫画列表，不混排小说）
+                            bookmarkLockKind = MediaKind.ILLUST
+                            pixivBookmarks.reset(MediaKind.ILLUST)
+                            stack = stack + AppRoute.PixivBookmarks
                         },
                         onOpenBookmarks = {
-                            // Task 3.7：进入服务端书签页时重置为默认筛选并重新加载
-                            pixivBookmarks.reset()
+                            // 书签 = 小说服务端书签（只显示小说列表，不混排插画·漫画）
+                            bookmarkLockKind = MediaKind.NOVEL
+                            pixivBookmarks.reset(MediaKind.NOVEL)
                             stack = stack + AppRoute.PixivBookmarks
                         },
                         onOpenFollowing = {
@@ -1199,7 +1236,7 @@ fun AppShell(onRecreate: () -> Unit) {
                         onPixivError = reportPixivError,
                     )
 
-                    // Task 3.7：Pixiv 服务端书签页（个人首页「书签」入口的二级页）
+                    // Task 3.7：Pixiv 服务端书签页（个人首页「收藏」=插画·漫画、「书签」=小说的二级页）
                     AppRoute.PixivBookmarks -> PixivBookmarksScreen(
                         state = pixivBookmarks,
                         onOpenAlbum = { id, r18, title -> openAlbum("pixiv", id, r18, title) },
@@ -1214,6 +1251,7 @@ fun AppShell(onRecreate: () -> Unit) {
                             bookmarkTagKind = pixivBookmarks.kind
                             stack = stack + AppRoute.PixivBookmarkTags
                         },
+                        lockedKind = bookmarkLockKind,
                     )
 
                     // Task 3.11.2：书签标签管理页（书签页「管理 ›」入口）
@@ -1388,7 +1426,10 @@ fun AppShell(onRecreate: () -> Unit) {
 
                     AppRoute.Settings -> SettingsScreen(
                         themeMode = themeMode,
-                        onThemeModeChange = { themeMode = it },
+                        onThemeModeChange = {
+                            themeMode = it
+                            AppTheme.save(context, it)
+                        },
                         onRecreate = onRecreate,
                         onClearCache = {
                             // 「清除缓存」只清运行期缓存：不动登录态、配置与下载任务。
@@ -1526,7 +1567,10 @@ fun AppShell(onRecreate: () -> Unit) {
                             else -> {
                                 val value = readerMeta!!
                                 ReaderMetaRow(stringResource(R.string.meta_title), value.title)
-                                ReaderMetaRow(stringResource(R.string.meta_album_id), value.albumId)
+                                ReaderMetaRow(
+                                    stringResource(metaIdLabelRes(value.source, value.kind, value.idKey)),
+                                    value.albumId,
+                                )
                                 ReaderMetaRow(stringResource(R.string.meta_author), value.author)
                                 ReaderMetaRow(stringResource(R.string.meta_tags), value.tags)
                                 ReaderMetaRow(stringResource(R.string.meta_pages), value.pages)
@@ -1772,9 +1816,14 @@ private fun showsSourceButton(
     }
     val readerPage = route == AppRoute.Reader || route == AppRoute.ReaderSettings ||
         route == AppRoute.Bookmarks
-    if (readerPage) return reader.source?.online == true
+    // 阅读相关页面只在「禁漫（JM）在线本子」上下文显示（Pixiv 在线阅读器隐藏）
+    if (readerPage) return isJmReaderSource(reader.source?.source, reader.source?.online == true)
     return true
 }
+
+/** 阅读器上下文是否属于禁漫（JM）在线本子：加载源弹窗只在这个上下文显示。 */
+internal fun isJmReaderSource(source: String?, online: Boolean): Boolean =
+    online && source == "jm"
 
 /**
  * 「切换加载源」弹窗：列出可用节点（只显示序号与延迟，不显示域名）、延迟测试、切换、退出。
@@ -1824,6 +1873,12 @@ private fun SourceDialog(onClose: () -> Unit) {
                     .heightIn(max = 260.dp)
                     .verticalScroll(rememberScrollState()),
             ) {
+                Text(
+                    text = stringResource(R.string.source_jm_desc),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(bottom = 8.dp),
+                )
                 if (nodes.isEmpty()) {
                     Text(
                         text = stringResource(R.string.source_empty),

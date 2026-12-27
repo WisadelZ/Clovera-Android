@@ -36,6 +36,7 @@ import androidx.compose.ui.draw.blur
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import com.j2pmobile.android.CoverRequest
 import com.j2pmobile.android.NetConfig
@@ -85,10 +86,19 @@ object CoverCache {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
     }
 
-    fun get(url: String): Bitmap? = if (url.isEmpty()) null else cache.get(url)
+    fun get(url: String, maxWidthPx: Int): Bitmap? {
+        if (url.isEmpty()) return null
+        cache.get(coverCacheKey(url, maxWidthPx))?.let { return it }
+        return cache.get(coverWildcardKey(url))
+    }
 
+    fun put(url: String, maxWidthPx: Int, bitmap: Bitmap) {
+        if (url.isNotEmpty()) cache.put(coverCacheKey(url, maxWidthPx), bitmap)
+    }
+
+    /** 不限宽度的播种入口（预览测试直接塞占位位图用）；生产代码一律走带 [maxWidthPx] 的重载。 */
     fun put(url: String, bitmap: Bitmap) {
-        if (url.isNotEmpty()) cache.put(url, bitmap)
+        if (url.isNotEmpty()) cache.put(coverWildcardKey(url), bitmap)
     }
 
     fun clear() {
@@ -100,6 +110,19 @@ object CoverCache {
         }
     }
 }
+
+/** 解码目标宽度的分桶（64 起按 2 倍递增）：同一 URL 的不同解码尺寸互不串用缓存。 */
+internal fun coverWidthBucket(maxWidthPx: Int): Int {
+    var bucket = 64
+    while (bucket < maxWidthPx && bucket < 4096) bucket *= 2
+    return bucket
+}
+
+/** 内存缓存 / 在途去重 key：URL + 宽度分桶（修复小尺寸解码被大控件复用导致糊）。 */
+internal fun coverCacheKey(url: String, maxWidthPx: Int): String =
+    "$url|${coverWidthBucket(maxWidthPx)}"
+
+private fun coverWildcardKey(url: String): String = "$url|*"
 
 private fun diskCacheFile(url: String): File {
     val dir = File(Platform.ctx().cacheDir, "img_cache")
@@ -145,8 +168,8 @@ private fun decodeSampled(bytes: ByteArray, maxWidthPx: Int): Bitmap? {
 /** 磁盘 + 内存缓存 + 在途去重 + 降采样解码的封面/头像取图。 */
 private suspend fun loadCoverBitmap(url: String, maxWidthPx: Int, avatar: Boolean): Bitmap? {
     if (url.isEmpty()) return null
-    CoverCache.get(url)?.let { return it }
-    val key = "$url|$maxWidthPx"
+    CoverCache.get(url, maxWidthPx)?.let { return it }
+    val key = coverCacheKey(url, maxWidthPx)
     val deferred = CompletableDeferred<Bitmap?>()
     val existing = coverInflight.putIfAbsent(key, deferred)
     if (existing != null) return existing.await()
@@ -162,7 +185,7 @@ private suspend fun loadCoverBitmap(url: String, maxWidthPx: Int, avatar: Boolea
             }
             if (bytes != null && bytes.isNotEmpty()) decodeSampled(bytes, maxWidthPx) else null
         }
-        if (loaded != null) CoverCache.put(url, loaded)
+        if (loaded != null) CoverCache.put(url, maxWidthPx, loaded)
         deferred.complete(loaded)
         return loaded
     } catch (_: Throwable) {
@@ -226,19 +249,25 @@ private fun fetchThroughHttp(url: String, proxy: Proxy?, headers: Map<String, St
  *
  * 走**预取专用闸**（并发 2），不会跟可见封面抢名额；失败静默（封面只是点缀）。
  */
-suspend fun warmCover(url: String) {
-    if (url.isEmpty() || CoverCache.get(url) != null) return
+suspend fun warmCover(url: String, maxWidthPx: Int = 512) {
+    if (url.isEmpty() || CoverCache.get(url, maxWidthPx) != null) return
     prefetchCoverGate.withPermit {
-        if (CoverCache.get(url) != null) return@withPermit
+        if (CoverCache.get(url, maxWidthPx) != null) return@withPermit
         coverGate.withPermit {
-            loadCoverBitmap(url, 512, avatar = false)
+            loadCoverBitmap(url, maxWidthPx, avatar = false)
         }
     }
 }
 
+/** 把控件尺寸换算为像素解码目标宽度（至少 64px），避免固定小尺寸把头像/封面压糊。 */
+@Composable
+internal fun coverTargetPx(size: androidx.compose.ui.unit.Dp): Int =
+    with(LocalDensity.current) { size.roundToPx().coerceAtLeast(64) }
+
 /**
  * 封面控件：命中缓存则立即显示，否则异步取图（磁盘缓存 + 在途去重 + 降采样）；取不到时显示占位图。
  *
+ * [placeholder] 可自定义取不到图时的占位（如头像回退到首字）；传空实现即保留底层内容。
  * 注意：**不做点击放大**（第 4 步的既定交互调整），点击行为由外层卡片统一处理。
  */
 @Composable
@@ -248,8 +277,9 @@ fun CoverImage(
     blurred: Boolean = false,
     maxWidthPx: Int = 512,
     avatar: Boolean = false,
+    placeholder: (@Composable () -> Unit)? = null,
 ) {
-    var bitmap by remember(url) { mutableStateOf(CoverCache.get(url)) }
+    var bitmap by remember(url, maxWidthPx) { mutableStateOf(CoverCache.get(url, maxWidthPx)) }
 
     LaunchedEffect(url, maxWidthPx) {
         if (url.isNotEmpty() && bitmap == null) {
@@ -273,6 +303,8 @@ fun CoverImage(
             modifier = if (blurred) modifier.blur(24.dp) else modifier,
             contentScale = ContentScale.Crop,
         )
+    } else if (placeholder != null) {
+        placeholder()
     } else {
         Box(
             modifier = modifier.background(MaterialTheme.colorScheme.surfaceVariant),

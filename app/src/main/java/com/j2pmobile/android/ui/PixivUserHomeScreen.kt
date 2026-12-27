@@ -65,6 +65,7 @@ import com.j2pmobile.android.ApiResult
 import com.j2pmobile.android.R
 import com.j2pmobile.android.UserProfile
 import com.j2pmobile.android.ui.components.CoverImage
+import com.j2pmobile.android.ui.components.coverTargetPx
 
 /** Pixiv 个人首页（Task 3.6）四态。 */
 sealed interface PixivUserHomeLoad {
@@ -322,6 +323,12 @@ fun PixivUserHomeContent(
                         icon = "收",
                         style = RowIconStyle.PINK,
                         label = stringResource(R.string.pixiv_user_collection),
+                        onClick = onOpenCollection,
+                    )
+                    HomeRow(
+                        icon = "签",
+                        style = RowIconStyle.ORANGE,
+                        label = stringResource(R.string.pixiv_user_bookmarks),
                         onClick = onOpenBookmarks,
                     )
                     HomeRow(
@@ -413,6 +420,8 @@ private fun UserHeadCard(
                 modifier = Modifier
                     .size(56.dp)
                     .clip(CircleShape),
+                maxWidthPx = coverTargetPx(56.dp),
+                avatar = true,
             )
         } else {
             Box(

@@ -50,6 +50,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.j2pmobile.android.ApiBridge
 import com.j2pmobile.android.ApiResult
+import com.j2pmobile.android.MediaKind
 import com.j2pmobile.android.PixivBookmarkTag
 import com.j2pmobile.android.R
 import kotlinx.coroutines.launch
@@ -195,7 +196,12 @@ fun PixivBookmarkTagManageScreen(
             }
 
             tags.isEmpty() -> item(key = "empty") {
-                PixivEmptyBlock(text = stringResource(R.string.pixiv_bookmark_tag_empty))
+                PixivEmptyBlock(
+                    text = stringResource(
+                        if (kind == MediaKind.NOVEL) R.string.pixiv_novel_bookmark_tag_empty
+                        else R.string.pixiv_bookmark_tag_empty
+                    )
+                )
             }
 
             else -> items(items = tags, key = { it.tag }) { row ->
@@ -283,7 +289,15 @@ fun PixivBookmarkTagManageScreen(
         AlertDialog(
             onDismissRequest = { if (!busy) deleteTarget = null },
             title = { Text(stringResource(R.string.pixiv_bookmark_tag_delete_title)) },
-            text = { Text(stringResource(R.string.pixiv_bookmark_tag_delete_message, tag)) },
+            text = {
+                Text(
+                    stringResource(
+                        if (kind == MediaKind.NOVEL) R.string.pixiv_novel_bookmark_tag_delete_message
+                        else R.string.pixiv_bookmark_tag_delete_message,
+                        tag,
+                    )
+                )
+            },
             confirmButton = {
                 TextButton(onClick = { submitDelete() }, enabled = !busy) {
                     Text(

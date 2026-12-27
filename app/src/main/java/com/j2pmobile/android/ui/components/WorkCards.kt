@@ -334,7 +334,7 @@ private fun MiniTag(text: String, modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun AuthorAvatar(author: String) {
+private fun AuthorAvatar(author: String, avatarUrl: String = "") {
     Box(
         modifier = Modifier
             .size(18.dp)
@@ -348,6 +348,15 @@ private fun AuthorAvatar(author: String) {
             color = MaterialTheme.colorScheme.onPrimaryContainer,
             maxLines = 1,
         )
+        if (avatarUrl.isNotBlank()) {
+            CoverImage(
+                url = avatarUrl,
+                modifier = Modifier.matchParentSize().clip(CircleShape),
+                maxWidthPx = coverTargetPx(18.dp),
+                avatar = true,
+                placeholder = {},
+            )
+        }
     }
 }
 
@@ -573,7 +582,7 @@ fun NovelRankCard(
                 }
                 Spacer(Modifier.height(6.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    AuthorAvatar(item.author)
+                    AuthorAvatar(item.author, item.avatarUrl)
                     Spacer(Modifier.width(5.dp))
                     Text(
                         text = item.author,

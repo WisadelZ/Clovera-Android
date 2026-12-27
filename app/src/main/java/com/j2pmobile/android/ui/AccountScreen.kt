@@ -90,6 +90,7 @@ import com.j2pmobile.android.ShelfItem
 import com.j2pmobile.android.TagItem
 import com.j2pmobile.android.ui.components.AlbumCard
 import com.j2pmobile.android.ui.components.CoverImage
+import com.j2pmobile.android.ui.components.coverTargetPx
 import com.j2pmobile.android.ui.components.NeutralBadge
 import com.j2pmobile.android.ui.components.ShelfGridRows
 import com.j2pmobile.android.ui.components.SourceBadge
@@ -682,6 +683,8 @@ private fun SourceAvatar(url: String) {
             modifier = Modifier
                 .size(ACCOUNT_SOURCE_AVATAR)
                 .clip(CircleShape),
+            maxWidthPx = coverTargetPx(ACCOUNT_SOURCE_AVATAR),
+            avatar = true,
         )
     } else {
         Box(
@@ -1255,6 +1258,8 @@ private fun Avatar(profile: AccountProfile) {
             modifier = Modifier
                 .size(AVATAR_SIZE)
                 .clip(CircleShape),
+            maxWidthPx = coverTargetPx(AVATAR_SIZE),
+            avatar = true,
         )
     } else {
         Box(

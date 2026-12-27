@@ -39,6 +39,7 @@ from core import config as config_mod
 from core import net
 from core.net import (
     KIND_AUTH,
+    KIND_BAD_REQUEST,
     KIND_NETWORK,
     KIND_NOT_FOUND,
     KIND_UNSUPPORTED,
@@ -191,17 +192,56 @@ def _iter_works(raw):
     return []
 
 
+def _big_avatar_url(url):
+    """头像统一取官方最大档：``..._50.jpg|png|gif|webp`` → ``..._170.jpg|png|gif|webp``（2026-12-27 实测
+    用户搜索 ``image``/``imageBig`` 与用户资料 ``image``/``imageBig`` 为同一路径的 50/170 两档）。"""
+    text = str(url or "").strip()
+    if not text:
+        return ""
+    for small, big in (
+        ("_50.jpg", "_170.jpg"),
+        ("_50.png", "_170.png"),
+        ("_50.gif", "_170.gif"),
+        ("_50.webp", "_170.webp"),
+    ):
+        if small in text:
+            return text.replace(small, big)
+    if text.endswith("_50"):
+        return text[:-3] + "_170"
+    return text
+
+
 def _profile_image(row):
-    return str(row.get("profileImageUrl") or row.get("profile_img") or "")
+    return _big_avatar_url(row.get("profileImageUrl") or row.get("profile_img") or "")
+
+
+# 进程内作者头像缓存（uid -> 官方最大档头像 URL）：列表项里见过的头像先记下，
+# 详情页缺少头像字段时优先复用，未见过再按 uid 查一次 user_info 并回填。
+_PROFILE_AVATAR_CACHE = {}
+_PROFILE_AVATAR_CACHE_LIMIT = 256
+
+
+def remember_author_avatar(user_id, url):
+    uid = str(user_id or "").strip()
+    text = _big_avatar_url(url)
+    if not uid or not text:
+        return
+    if len(_PROFILE_AVATAR_CACHE) >= _PROFILE_AVATAR_CACHE_LIMIT:
+        _PROFILE_AVATAR_CACHE.clear()
+    _PROFILE_AVATAR_CACHE[uid] = text
+
+
+def cached_author_avatar(user_id):
+    return _PROFILE_AVATAR_CACHE.get(str(user_id or "").strip(), "")
 
 
 def _user_item(row):
     """关注 / 粉丝列表行 → ``UserProfile``（字段名按公开口径容错，待登录态抓包校准）。"""
     image = ""
-    for key in ("profileImageUrl", "profileImage", "avatar", "image", "userImage"):
+    for key in ("imageBig", "profileImageUrl", "profileImage", "avatar", "image", "userImage"):
         value = str(row.get(key) or "").strip()
         if value:
-            image = value
+            image = _big_avatar_url(value)
             break
     followed_raw = row.get("isFollowed")
     if followed_raw is None:
@@ -238,6 +278,7 @@ def _illust_item(row, source="pixiv"):
     }
     if "bookmarkCount" in row:
         extra["bookmark_count"] = _int(row.get("bookmarkCount"))
+    remember_author_avatar(row.get("userId"), extra["profile_image_url"])
     return WorkItem(
         source=source,
         id=str(row.get("id") or ""),
@@ -278,6 +319,7 @@ def _novel_item(row, source="pixiv"):
         "series_id": str(row.get("seriesId") or ""),
         "series_title": str(row.get("seriesTitle") or ""),
     }
+    remember_author_avatar(row.get("userId"), extra["profile_image_url"])
     return WorkItem(
         source=source,
         id=str(row.get("id") or ""),
@@ -615,7 +657,7 @@ def _comment_item(row):
         "user_name": str(row.get("userName") or ""),
         "pixiv_id": str(row.get("pixivId") or ""),
         "is_deleted_user": bool(row.get("isDeletedUser")),
-        "img": str(row.get("img") or "").replace("\\/", "/"),
+        "img": _big_avatar_url(str(row.get("img") or "").replace("\\/", "/")),
         "comment": str(row.get("comment") or ""),
         "stamp_id": str(row.get("stampId") or ""),
         "stamp_link": str(row.get("stampLink") or ""),
@@ -783,6 +825,8 @@ class PixivClient(object):
                     kind = KIND_AUTH
                 elif ("不存在" in message) or ("not found" in lower) or ("不是动图" in message):
                     kind = KIND_NOT_FOUND
+                elif ("不正确" in message) or ("invalid" in lower) or ("bad request" in lower):
+                    kind = KIND_BAD_REQUEST
                 else:
                     kind = KIND_NETWORK
             raise ProviderError(kind, "Pixiv：%s" % (message or "请求失败"), status=resp.status_code)
@@ -823,8 +867,10 @@ class PixivClient(object):
         CSRF token 不对外返回（由 :meth:`write_credentials` 内部使用）。
         """
         body, data, _token = self._self_fields(lang)
-        image = str(data.get("image") or data.get("profileImg") or data.get("profileImageUrl")
-                    or body.get("image") or "").replace("\\/", "/")
+        image = _big_avatar_url(str(
+            data.get("imageBig") or data.get("profileImgBig") or data.get("image")
+            or data.get("profileImg") or data.get("profileImageUrl")
+            or body.get("imageBig") or body.get("image") or "").replace("\\/", "/"))
         return {
             "user_id": str(data.get("userId") or data.get("id") or body.get("userId") or ""),
             "nickname": str(data.get("name") or data.get("nickname") or body.get("name") or ""),
@@ -836,8 +882,10 @@ class PixivClient(object):
         """一次 ``/ajax/user/self`` 取全登录摘要 + 写凭据（user_id / nickname / avatar / premium / csrf）。"""
         body, data, token = self._self_fields(lang)
         uid = str(data.get("userId") or data.get("id") or body.get("userId") or "").strip()
-        image = str(data.get("image") or data.get("profileImg") or data.get("profileImageUrl")
-                    or body.get("image") or "").replace("\\/", "/")
+        image = _big_avatar_url(str(
+            data.get("imageBig") or data.get("profileImgBig") or data.get("image")
+            or data.get("profileImg") or data.get("profileImageUrl")
+            or body.get("imageBig") or body.get("image") or "").replace("\\/", "/"))
         if token and not self.csrf_token:
             self.csrf_token = token
         if uid and not self.user_id:
@@ -882,8 +930,13 @@ class PixivClient(object):
         return body
 
     def illust_pages(self, work_id, lang="zh"):
+        """作品页面列表：``/ajax/illust/{id}/pages``。
+
+        2026-12-27 登录态实测：R18 作品匿名请求 ``/pages`` 会 404，带登录 Cookie 才 200；
+        因此统一附带登录态（未登录或非 pixiv 域名时 ``_headers`` 不会带 Cookie，CDN 图片仍不带）。
+        """
         wid = _require_id(work_id, "作品 ID")
-        payload = self.get("/ajax/illust/%s/pages" % wid, params={"lang": lang})
+        payload = self.get("/ajax/illust/%s/pages" % wid, params={"lang": lang}, auth=True)
         body = payload.get("body")
         if not isinstance(body, list):
             raise ProviderError(KIND_NOT_FOUND, "作品页面列表不存在：%s" % wid)
@@ -893,7 +946,7 @@ class PixivClient(object):
         """动图元数据（``/ajax/illust/{id}/ugoira_meta``）：src / originalSrc / frames。"""
         wid = _require_id(work_id, "动图 ID")
         payload = self.get("/ajax/illust/%s/ugoira_meta" % wid, params={"lang": lang},
-                           error_kind=KIND_NOT_FOUND)
+                           auth=True, error_kind=KIND_NOT_FOUND)
         body = payload.get("body")
         if not isinstance(body, dict):
             raise ProviderError(KIND_NOT_FOUND, "动图元数据不存在：%s" % wid)
@@ -1644,12 +1697,13 @@ class PixivClient(object):
         background_raw = body.get("background")
         background_url = (str(background_raw.get("url") or "")
                           if isinstance(background_raw, dict) else str(background_raw or ""))
+        image_big = _big_avatar_url(str(body.get("imageBig") or body.get("image") or ""))
         return UserProfile(
             source="pixiv",
             id=str(body.get("userId") or user_id),
             name=str(body.get("name") or ""),
             account=str(body.get("pixivId") or ""),
-            avatar_url=str(body.get("image") or ""),
+            avatar_url=image_big,
             background_url=background_url,
             comment=str(body.get("comment") or ""),
             webpage=str(body.get("webpage") or ""),
@@ -1659,7 +1713,7 @@ class PixivClient(object):
             premium=bool(body.get("premium")),
             followed=bool(body.get("isFollowed")),
             extra={
-                "image_big": str(body.get("imageBig") or body.get("image") or ""),
+                "image_big": image_big,
                 "comment_html": str(body.get("commentHtml") or ""),
                 "social": body.get("social") if isinstance(body.get("social"), dict) else {},
                 "mypixiv_count": _int(body.get("mypixivCount")),
@@ -1988,12 +2042,19 @@ class PixivClient(object):
 
     def user_following(self, uid, offset=0, limit=USER_FOLLOW_PAGE_SIZE, rest="show",
                        tag="", accepting_requests=""):
-        """关注列表（需登录）：``/ajax/user/{uid}/following``。"""
-        return self._user_relation_list("following", uid, offset, limit, {
-            "rest": str(rest or "show"),
-            "tag": str(tag or ""),
-            "acceptingRequests": str(accepting_requests or ""),
-        })
+        """关注列表（需登录）：``/ajax/user/{uid}/following``。
+
+        2026-12-27 登录态实测：``tag`` / ``acceptingRequests`` 为空时**必须省略**（带空值会 400
+        「不正确的请求。」）；官方 Web 仅带 ``rest=show&offset=&limit=&lang=``。
+        """
+        params = {"rest": str(rest or "show")}
+        tag_text = str(tag or "").strip()
+        if tag_text:
+            params["tag"] = tag_text
+        accepting = str(accepting_requests or "").strip()
+        if accepting:
+            params["acceptingRequests"] = accepting
+        return self._user_relation_list("following", uid, offset, limit, params)
 
     def user_followers(self, uid, offset=0, limit=USER_FOLLOW_PAGE_SIZE):
         """粉丝列表（需登录）：``/ajax/user/{uid}/followers``。"""

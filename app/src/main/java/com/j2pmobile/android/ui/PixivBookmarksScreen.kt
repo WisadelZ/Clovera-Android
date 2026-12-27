@@ -119,10 +119,10 @@ class PixivBookmarksState {
 
     private var loadEpoch = 0
 
-    /** 进入页面时重置为默认筛选（插画 / 全部标签 / 最新 / 全部时间段），触发一次全新加载。 */
-    fun reset() {
+    /** 进入页面时重置为默认筛选（默认插画；可按入口锁定 [kind]，如小说书签页），触发一次全新加载。 */
+    fun reset(kind: String = MediaKind.ILLUST) {
         loadEpoch += 1
-        kind = MediaKind.ILLUST
+        this.kind = kind
         tag = ""
         workTag = ""
         order = "latest"
@@ -192,6 +192,8 @@ fun PixivBookmarksScreen(
     onPixivError: PixivErrorReporter? = null,
     /** Task 3.11.2：标签行「管理 ›」入口 → 独立标签管理页。 */
     onOpenTagManage: () -> Unit = {},
+    /** 入口锁定的类型：`illust`=收藏（插画·漫画）、`novel`=书签（小说）；为 null 才显示插画/小说分段。 */
+    lockedKind: String? = null,
 ) {
     val scope = rememberCoroutineScope()
 
@@ -427,6 +429,7 @@ fun PixivBookmarksScreen(
             loggedOut = state.loggedOut,
         ),
         workStates = workStates,
+        showKindSegment = lockedKind == null,
         onSelectKind = ::selectKind,
         onSelectTag = ::selectTag,
         onOpenWorkTagDialog = {
@@ -589,6 +592,8 @@ fun PixivBookmarksContent(
     ui: PixivBookmarksUiState,
     modifier: Modifier = Modifier,
     workStates: LocalWorkStatesData = LocalWorkStatesData(),
+    /** 是否显示插画/小说两段分段；按入口锁定时隐藏。 */
+    showKindSegment: Boolean = true,
     onSelectKind: (String) -> Unit = {},
     onSelectTag: (String) -> Unit = {},
     onOpenWorkTagDialog: () -> Unit = {},
@@ -601,17 +606,28 @@ fun PixivBookmarksContent(
     onLogin: () -> Unit = {},
     onOpenTagManage: () -> Unit = {},
 ) {
+    val isNovel = ui.kind == MediaKind.NOVEL
     if (ui.loggedOut) {
         PixivLoggedOutGuide(
-            title = stringResource(R.string.pixiv_bookmark_guest_title),
-            desc = stringResource(R.string.pixiv_bookmark_guest_desc),
+            title = stringResource(
+                if (isNovel) R.string.pixiv_novel_bookmark_guest_title
+                else R.string.pixiv_bookmark_guest_title
+            ),
+            desc = stringResource(
+                if (isNovel) R.string.pixiv_novel_bookmark_guest_desc
+                else R.string.pixiv_bookmark_guest_desc
+            ),
             actionLabel = stringResource(R.string.pixiv_user_login_action),
             onLogin = onLogin,
             modifier = modifier,
         )
         return
     }
-    val isNovel = ui.kind == MediaKind.NOVEL
+    val loadFailedRes = if (isNovel) {
+        R.string.pixiv_novel_bookmark_load_failed
+    } else {
+        R.string.pixiv_bookmark_load_failed
+    }
     val filterActive = ui.tag.isNotBlank() || ui.workTag.isNotBlank() || ui.period != "all"
     LazyVerticalGrid(
         columns = GridCells.Fixed(2),
@@ -622,7 +638,9 @@ fun PixivBookmarksContent(
     ) {
         item(key = "header", span = { GridItemSpan(maxLineSpan) }) {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                PixivTwoTabSegment(selected = ui.kind, onSelect = onSelectKind)
+                if (showKindSegment) {
+                    PixivTwoTabSegment(selected = ui.kind, onSelect = onSelectKind)
+                }
                 BookmarkTagChipsRow(
                     tags = ui.tags,
                     selectedTag = ui.tag,
@@ -682,7 +700,7 @@ fun PixivBookmarksContent(
 
             ui.error != null -> item(key = "error", span = { GridItemSpan(maxLineSpan) }) {
                 PixivErrorBlock(
-                    message = stringResource(R.string.pixiv_bookmark_load_failed, ui.error ?: ""),
+                    message = stringResource(loadFailedRes, ui.error ?: ""),
                     onRetry = onRetry,
                 )
             }
@@ -690,10 +708,11 @@ fun PixivBookmarksContent(
             ui.items.isEmpty() -> item(key = "empty", span = { GridItemSpan(maxLineSpan) }) {
                 PixivEmptyBlock(
                     text = stringResource(
-                        if (filterActive) {
-                            R.string.pixiv_bookmark_empty_filtered
-                        } else {
-                            R.string.pixiv_bookmark_empty
+                        when {
+                            isNovel && filterActive -> R.string.pixiv_novel_bookmark_empty_filtered
+                            isNovel -> R.string.pixiv_novel_bookmark_empty
+                            filterActive -> R.string.pixiv_bookmark_empty_filtered
+                            else -> R.string.pixiv_bookmark_empty
                         }
                     )
                 )
@@ -714,7 +733,7 @@ fun PixivBookmarksContent(
                             loadingMore = ui.loadingMore,
                             hasMore = ui.hasMore,
                             errorText = ui.loadMoreError?.let {
-                                stringResource(R.string.pixiv_bookmark_load_failed, it)
+                                stringResource(loadFailedRes, it)
                             },
                             onLoadMore = onLoadMore,
                         )
@@ -736,7 +755,7 @@ fun PixivBookmarksContent(
                             loadingMore = ui.loadingMore,
                             hasMore = ui.hasMore,
                             errorText = ui.loadMoreError?.let {
-                                stringResource(R.string.pixiv_bookmark_load_failed, it)
+                                stringResource(loadFailedRes, it)
                             },
                             onLoadMore = onLoadMore,
                         )
