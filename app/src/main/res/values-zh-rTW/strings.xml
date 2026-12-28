@@ -233,7 +233,7 @@
     <string name="account_favorites_count">收藏</string>
     <string name="account_coin">J幣</string>
     <string name="account_source_group">來源帳號</string>
-    <string name="account_local_group">本機資料（跨來源統一）</string>
+    <string name="account_local_group">本機紀錄</string>
     <string name="account_badge_jm">JMComic</string>
     <string name="account_plan_badge">規劃中</string>
     <string name="account_plan_name">更多來源（規劃中）</string>
@@ -270,12 +270,8 @@
     <string name="pixiv_save_gif_hint">動圖將按原始畫格拼接為動畫 GIF 儲存到相簿（原圖 zip/畫格不受影響）</string>
     <string name="pixiv_history_premium_only">瀏覽紀錄是 Pixiv 官方高級會員（Premium）功能，目前帳號未開通，無法讀取官方伺服器瀏覽紀錄。</string>
     <string name="pixiv_user_group_mine">我的</string>
-    <string name="pixiv_user_group_other">其他</string>
     <string name="pixiv_user_following">關注</string>
     <string name="pixiv_user_followers">粉絲</string>
-    <string name="pixiv_user_friends">好P友</string>
-    <string name="pixiv_user_blocking">封鎖設定</string>
-    <string name="pixiv_user_placeholder_disabled">佔位不可點</string>
     <string name="pixiv_user_home_title">Pixiv · 個人首頁</string>
     <string name="pixiv_bookmark_sort_latest">最新</string>
     <string name="pixiv_bookmark_sort_oldest">最早</string>
@@ -375,8 +371,24 @@
     <string name="settings_category_account_platform">帳號與平台</string>
     <string name="settings_category_data_backup">資料與備份</string>
     <string name="settings_category_storage">儲存</string>
+    <string name="settings_category_network">網路</string>
     <string name="settings_group_jm">禁漫（JM）</string>
     <string name="settings_group_pixiv">Pixiv</string>
+
+    <!-- 設定：網路 → 網路代理（第四輪真機回饋 H10-2） -->
+    <string name="settings_proxy_group">網路代理</string>
+    <string name="settings_proxy_enabled">啟用代理</string>
+    <string name="settings_proxy_protocol">協定</string>
+    <string name="settings_proxy_host">代理位址</string>
+    <string name="settings_proxy_port">連接埠</string>
+    <string name="settings_proxy_save">儲存</string>
+    <string name="settings_proxy_test">測試連線</string>
+    <string name="settings_proxy_note">僅作用於內容請求（禁漫 / Pixiv 的瀏覽、圖片與封面），不修改系統代理；登入網頁、更新與同步不走代理；不支援帶帳號密碼的代理。</string>
+    <string name="settings_proxy_invalid_host">代理位址無效：請填寫主機名稱或 IP，不要包含協定前綴、路徑或 @</string>
+    <string name="settings_proxy_invalid_port">連接埠需為 1–65535 的整數</string>
+    <string name="status_proxy_saved">代理設定已儲存，即時生效</string>
+    <string name="status_proxy_test_ok">代理連線正常：%1$s</string>
+    <string name="status_proxy_test_failed">代理連線失敗：%1$s</string>
 
     <string name="section_config">設定管理</string>
     <string name="desc_config">匯出目前設定以便備份，或從檔案匯入既有設定；匯入後介面立即重新整理。</string>
@@ -794,6 +806,7 @@
     <string name="pixiv_search_users_empty">沒有找到符合條件的使用者</string>
     <string name="pixiv_work_invalid">作品已失效或已刪除</string>
     <string name="pixiv_search_hint">搜尋插畫 / 漫畫 / 小說…</string>
+    <string name="pixiv_search_id_hint">輸入作品或使用者 ID 也可以直接搜尋</string>
     <string name="pixiv_search_suggestions">搜尋聯想</string>
     <string name="pixiv_search_related_tags">相關標籤</string>
     <string name="pixiv_search_history">本地搜尋歷史</string>
@@ -830,6 +843,7 @@
     <string name="ranking_loading_more">載入中…</string>
     <!-- Pixiv 作品詳情 -->
     <string name="pixiv_detail_loading">載入中…</string>
+    <string name="pixiv_preview_page_failed_retry">第 %1$d 頁載入失敗 · 重試</string>
     <string name="pixiv_detail_download">下載</string>
     <string name="pixiv_detail_official">官網</string>
     <string name="pixiv_detail_views_label">瀏覽</string>

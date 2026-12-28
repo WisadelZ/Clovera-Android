@@ -21,6 +21,9 @@ import com.j2pmobile.android.ui.PixivCollectionState
 import com.j2pmobile.android.ui.PixivNewWorksState
 import com.j2pmobile.android.ui.PixivUserListState
 import com.j2pmobile.android.ui.pixivActivePreviewIndex
+import com.j2pmobile.android.ui.pixivPreviewDecodeOrder
+import com.j2pmobile.android.ui.pixivPreviewDecodeWindow
+import com.j2pmobile.android.ui.pixivPreviewPrefetchOrder
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
@@ -51,6 +54,37 @@ class PixivPreviewStreamTest {
         )
         assertEquals(0, pixivActivePreviewIndex(metas, widthPx = 1000, scrollY = 500))
         assertEquals(1, pixivActivePreviewIndex(metas, widthPx = 1000, scrollY = 900))
+    }
+
+    @Test
+    fun preview_decode_order_anchors_current_then_ahead_then_behind() {
+        assertEquals(listOf(0, 1, 2), pixivPreviewDecodeOrder(0, 10))
+        assertEquals(listOf(3, 4, 5, 2, 1), pixivPreviewDecodeOrder(3, 10))
+        assertEquals(listOf(8, 9, 7, 6), pixivPreviewDecodeOrder(8, 10))
+        assertEquals(emptyList<Int>(), pixivPreviewDecodeOrder(0, 0))
+    }
+
+    @Test
+    fun preview_decode_window_keeps_up_to_five_pages() {
+        assertEquals(-2..2, pixivPreviewDecodeWindow(0))
+        assertEquals(3..7, pixivPreviewDecodeWindow(5))
+    }
+
+    @Test
+    fun preview_prefetch_order_prefers_next_six_then_rest() {
+        assertEquals(
+            listOf(1, 2, 3, 4, 5, 6, 7, 8, 9),
+            pixivPreviewPrefetchOrder(10, 0),
+        )
+        assertEquals(
+            listOf(4, 5, 6, 7, 8, 9, 0, 1, 2),
+            pixivPreviewPrefetchOrder(10, 3),
+        )
+        assertEquals(
+            listOf(9, 0, 1, 2, 3, 4, 5, 6, 7),
+            pixivPreviewPrefetchOrder(10, 8),
+        )
+        assertEquals(emptyList<Int>(), pixivPreviewPrefetchOrder(0, 0))
     }
 
     @Test

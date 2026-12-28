@@ -17,6 +17,7 @@
 package com.j2pmobile.android.ui.preview
 
 import android.app.Application
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color as AndroidColor
@@ -27,8 +28,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import com.github.takahirom.roborazzi.captureRoboImage
+import com.j2pmobile.android.R
 import com.j2pmobile.android.UserProfile
 import com.j2pmobile.android.ui.Jm2pdfTheme
 import com.j2pmobile.android.ui.PixivUserHomeContent
@@ -41,6 +44,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
@@ -52,6 +56,8 @@ class PixivUserHomePreviewTest {
 
     @get:Rule
     val composeRule = createComposeRule()
+
+    private val context: Context get() = RuntimeEnvironment.getApplication()
 
     private fun avatarUrl() = "https://preview.local/pixiv_user_avatar.jpg"
 
@@ -139,7 +145,23 @@ class PixivUserHomePreviewTest {
         }
     }
 
+    /** 第四轮真机反馈 H10-4：好P友 / 屏蔽设定入口与「其他」分组下线，关注 / 粉丝保留。 */
+    @Test
+    fun user_home_loaded_hides_friends_and_blocking() {
+        setContent { Content(PixivUserHomeLoad.Loaded(profile(premium = false))) }
+        composeRule.onNodeWithText(context.getString(R.string.pixiv_user_following)).assertExists()
+        composeRule.onNodeWithText(context.getString(R.string.pixiv_user_followers)).assertExists()
+        composeRule.onNodeWithText("好P友").assertDoesNotExist()
+        composeRule.onNodeWithText("屏蔽设定").assertDoesNotExist()
+        composeRule.onNodeWithText("其他").assertDoesNotExist()
+    }
+
     private fun render(file: String, content: @Composable () -> Unit) {
+        setContent(content)
+        composeRule.onRoot().captureRoboImage(file)
+    }
+
+    private fun setContent(content: @Composable () -> Unit) {
         composeRule.setContent {
             Jm2pdfTheme(mode = ThemeMode.LIGHT) {
                 Surface(
@@ -150,6 +172,5 @@ class PixivUserHomePreviewTest {
                 }
             }
         }
-        composeRule.onRoot().captureRoboImage(file)
     }
 }

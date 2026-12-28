@@ -34,8 +34,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.rememberTransformableState
-import androidx.compose.foundation.gestures.transformable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.pager.HorizontalPager
@@ -54,6 +52,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -136,6 +135,8 @@ import com.j2pmobile.android.ui.components.WorkStatusBadge
 import com.j2pmobile.android.ui.components.WorkCardSkeleton
 import com.j2pmobile.android.ui.components.formatCount
 import com.j2pmobile.android.ui.components.isUgoiraWork
+import com.j2pmobile.android.ui.components.ZoomState
+import com.j2pmobile.android.ui.components.detectZoomGestures
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -155,8 +156,15 @@ import kotlin.math.abs
 /** 首屏预览解码长边上限：原图长边不超过该值时零降采样。 */
 private const val PIXIV_PREVIEW_MAX_LONG_SIDE_PX = 2048
 
-/** 详情多P后台预取并发（2026-12-27 主人裁决：逐页流式 + 后台并发 6）。 */
-private const val PIXIV_PREVIEW_PREFETCH_CONCURRENCY = 6
+/** 详情多P后台预取并发（H10-6 激进口径：6→8，仍受 Python 图片并发闸约束）。 */
+private const val PIXIV_PREVIEW_PREFETCH_CONCURRENCY = 8
+
+/** 详情预取优先当前页之后 +1..+6 页原图字节（H10-6）。 */
+private const val PIXIV_PREVIEW_PREFETCH_AHEAD = 6
+
+/** 位图解码窗口：当前页及后 2 页提前解码，并向回保留 2 页（最多约 5 张）。 */
+private const val PIXIV_PREVIEW_DECODE_AHEAD = 2
+private const val PIXIV_PREVIEW_KEEP_BEHIND = 2
 
 /** 浏览层/放大仅在单文件超过该字节数或长边超过 [PIXIV_ZOOM_DOWNSAMPLE_LONG_SIDE_PX] 时降采样。 */
 private const val PIXIV_ZOOM_DOWNSAMPLE_BYTES = 40L * 1024 * 1024
@@ -226,11 +234,13 @@ fun PixivAlbumScreen(
     var detail by remember(cacheKey) { mutableStateOf(cachedDetail) }
     var loadError by remember(cacheKey) { mutableStateOf<String?>(null) }
 
-    // 第 7 项：多P预览逐页流式——全部页元数据先到位，首屏 1–2 页优先、其余后台并发 6 预取；
-    // 位图只保留当前可见页 ±1（其余页展示占位，滚到附近再按需解码），单页失败不清空全局。
+    // H10-5/H10-6：预览只渲染已加载完成的页；位图保留当前页及后 2 页并回留 2 页（最多约 5 张），
+    // 已加载过但被内存裁剪的页保留宽高比空位；失败页记录在 failedPages 供尾部状态行可见重试。
     var metas by remember(cacheKey) { mutableStateOf(cachedMetas ?: emptyList()) }
     val previewBitmaps = remember(cacheKey) { mutableStateMapOf<Int, Bitmap>() }
-    val previewLoadingPages = remember(cacheKey) { mutableSetOf<Int>() }
+    val previewLoadingPages = remember(cacheKey) { mutableStateMapOf<Int, Boolean>() }
+    var previewEverLoadedPages by remember(cacheKey) { mutableStateOf(setOf<Int>()) }
+    var previewFailedPages by remember(cacheKey) { mutableStateOf(setOf<Int>()) }
     var previewLoading by remember(cacheKey) { mutableStateOf(cachedMetas == null) }
     var previewError by remember(cacheKey) { mutableStateOf<String?>(null) }
     var activePreviewIndex by remember(cacheKey) { mutableStateOf(0) }
@@ -242,8 +252,16 @@ fun PixivAlbumScreen(
     var authorWorks by remember(cacheKey) {
         mutableStateOf(PixivHomeLoad<List<AlbumItem>>(loading = false))
     }
-    // Task 3.14：评论区（只读，前 3 条根评论 +「查看更多」进独立评论页）
-    var comments by remember(cacheKey) { mutableStateOf(PixivCommentsState()) }
+    // Task 3.14 / H10-7：评论区（只读，前 3 条根评论 +「查看更多」进独立评论页）
+    // 首帧从 PageCache 恢复（key pixiv|illust|id），后台静默刷新失败保留旧值
+    val commentCacheKey = remember(cacheKey) { pixivCommentCacheKey("illust", albumId) }
+    val cachedCommentEntry = remember(cacheKey) { cache.pixivComments(commentCacheKey) }
+    var comments by remember(cacheKey) {
+        mutableStateOf(
+            cachedPixivCommentsState(cachedCommentEntry, PIXIV_COMMENT_DETAIL_LIMIT)
+                ?: PixivCommentsState()
+        )
+    }
 
     var statusRes by remember(cacheKey) { mutableStateOf(R.string.status_ready) }
     var statusArg by remember(cacheKey) { mutableStateOf<String?>(null) }
@@ -464,22 +482,35 @@ fun PixivAlbumScreen(
             is ApiResult.Err -> null
         }
 
-    /** 位图只保留当前可见页 ±1（内存口径）；其余页由占位框承接。 */
+    /** 位图仅保留解码窗口（当前页及后 2 页 + 回留 2 页）；其余页由宽高比空位承接。 */
     fun trimPreviewBitmaps(center: Int) {
-        previewBitmaps.keys.toList().forEach { if (abs(it - center) > 1) previewBitmaps.remove(it) }
+        val keep = pixivPreviewDecodeWindow(center)
+        previewBitmaps.keys.toList().forEach { if (it !in keep) previewBitmaps.remove(it) }
     }
 
-    /** 取并解码一页预览位图（同一页不重复并发；单页失败保留占位，不清空全局）。 */
+    /** 取并解码一页预览位图（同一页不重复并发；失败记入 failedPages 供尾部状态行重试）。 */
     fun loadPreviewPage(index: Int) {
         if (index !in metas.indices) return
-        if (previewBitmaps.containsKey(index) || !previewLoadingPages.add(index)) return
+        if (previewBitmaps.containsKey(index)) return
+        if (index in previewFailedPages) return
+        if (previewLoadingPages.containsKey(index)) return
+        previewLoadingPages[index] = true
         scope.launch {
             try {
-                val bytes = fetchPreviewPageBytes(index) ?: return@launch
-                val bitmap = withContext(Dispatchers.Default) { decodePixivPreview(bytes) }
-                    ?: return@launch
+                val bytes = fetchPreviewPageBytes(index)
+                val bitmap = if (bytes != null) {
+                    withContext(Dispatchers.Default) { decodePixivPreview(bytes) }
+                } else {
+                    null
+                }
+                if (bitmap == null) {
+                    previewFailedPages = previewFailedPages + index
+                    return@launch
+                }
+                previewEverLoadedPages = previewEverLoadedPages + index
+                previewFailedPages = previewFailedPages - index
                 val center = activePreviewIndex
-                if (abs(index - center) <= 1) {
+                if (index in pixivPreviewDecodeWindow(center)) {
                     previewBitmaps[index] = bitmap
                     trimPreviewBitmaps(center)
                 }
@@ -489,18 +520,31 @@ fun PixivAlbumScreen(
         }
     }
 
+    /** 尾部失败状态行点击重试：清除失败标记并立即重取该页。 */
+    fun retryPreviewPage(index: Int) {
+        if (index !in metas.indices) return
+        previewFailedPages = previewFailedPages - index
+        loadPreviewPage(index)
+    }
+
     /**
-     * 后台按页序预取剩余页（从第 3 页起，并发 6）：只预热 Python 内容磁盘缓存，
-     * 不解码常驻位图；首屏 1–2 页由可见窗口优先取。
+     * 后台预取其余页原图字节（H10-6 激进口径）：锚定当前可见页，优先 +1..+6 页，再其余页；
+     * 并发 8，只预热 Python 内容磁盘缓存不解码；失败静默。
      */
     fun prefetchPreviewPages() {
         prefetchJob?.cancel()
         val total = metas.size
-        if (total <= 2) return
+        if (total <= 1) return
+        val anchor = activePreviewIndex.coerceIn(0, total - 1)
+        val skip = previewBitmaps.keys.toSet() +
+            previewLoadingPages.keys.toSet() +
+            previewEverLoadedPages
+        val targets = pixivPreviewPrefetchOrder(total, anchor).filter { it !in skip }
+        if (targets.isEmpty()) return
         prefetchJob = scope.launch {
             val sem = Semaphore(PIXIV_PREVIEW_PREFETCH_CONCURRENCY)
             coroutineScope {
-                for (index in 2 until total) {
+                for (index in targets) {
                     launch {
                         sem.withPermit {
                             if (isActive) fetchPreviewPageBytes(index)
@@ -517,16 +561,14 @@ fun PixivAlbumScreen(
         metas = emptyList()
         previewBitmaps.clear()
         previewLoadingPages.clear()
+        previewEverLoadedPages = emptySet()
+        previewFailedPages = emptySet()
         prefetchJob?.cancel()
         when (val result = ApiBridge.albumPreview(albumId, "pixiv")) {
             is ApiResult.Ok -> {
                 val pageMetas = result.value
                 metas = pageMetas
                 if (pageMetas.isNotEmpty()) cache.putPreviewMetas(cacheKey, pageMetas)
-                // 首屏 1–2 页优先；其余页后台按页序预取
-                loadPreviewPage(0)
-                loadPreviewPage(1)
-                prefetchPreviewPages()
             }
 
             is ApiResult.Err -> {
@@ -612,10 +654,11 @@ fun PixivAlbumScreen(
         }
     }
 
-    /** 评论区（Task 3.14）：首屏前 3 条根评论；SFW 开启且过滤后不足时自动续拉补位。 */
+    /** 评论区（Task 3.14 / H10-7）：首屏前 3 条根评论；网络错误自动重试一次；成功写回 PageCache。 */
     fun loadComments(autoDepth: Int = 0) {
         scope.launch {
             val append = autoDepth > 0
+            val hadItems = comments.items.isNotEmpty()
             comments = if (append) {
                 comments.copy(loadingMore = true, error = null)
             } else {
@@ -623,21 +666,29 @@ fun PixivAlbumScreen(
             }
             val offset = if (append) comments.nextOffset else 0
             when (
-                val result = ApiBridge.pixivComments(
+                val result = fetchPixivCommentsWithRetry(
                     "illust", albumId, offset, PIXIV_COMMENT_DETAIL_LIMIT
                 )
             ) {
                 is ApiResult.Ok -> {
                     val page = result.value
-                    val merged = if (append) comments.items + page.items else page.items
+                    val (merged, mergedOffset) = if (append) {
+                        (comments.items + page.items) to page.offset
+                    } else {
+                        mergePixivCommentsFirstPage(comments.items, page, comments.nextOffset)
+                    }
                     comments = comments.copy(
                         items = merged,
                         hasNext = page.hasNext,
-                        nextOffset = page.offset,
+                        nextOffset = mergedOffset,
                         loading = false,
                         loadingMore = false,
                         loaded = true,
                         error = null,
+                    )
+                    cache.putPixivComments(
+                        commentCacheKey,
+                        PixivCommentsCache(merged, page.hasNext, mergedOffset),
                     )
                     val visibleNow = filterPixivComments(merged, sfw.enabled)
                     if (sfw.enabled && visibleNow.size < PIXIV_COMMENT_DETAIL_LIMIT && page.hasNext &&
@@ -648,8 +699,17 @@ fun PixivAlbumScreen(
                 }
 
                 is ApiResult.Err -> {
-                    comments = comments.copy(loading = false, loadingMore = false, error = result.message)
-                    onPixivError?.invoke(result) { loadComments() }
+                    if (!append && hadItems) {
+                        // 后台静默刷新失败：保留缓存旧值，不弹错也不清空
+                        comments = comments.copy(
+                            loading = false, loadingMore = false, error = null
+                        )
+                    } else {
+                        comments = comments.copy(
+                            loading = false, loadingMore = false, error = result.message
+                        )
+                        onPixivError?.invoke(result) { loadComments() }
+                    }
                 }
             }
         }
@@ -732,21 +792,18 @@ fun PixivAlbumScreen(
     LaunchedEffect(cacheKey) {
         if (cachedMetas == null) {
             loadPreviewFromNetwork()
-        } else {
-            if (cachedMetas.isNotEmpty()) prefetchPreviewPages()
-            loadPreviewPage(0)
-            loadPreviewPage(1)
         }
     }
 
-    // 当前可见页变化（或放大浏览层翻页）时：只保留 ±1 位图，其余让位给占位框
+    // 当前可见页变化（或放大浏览层翻页）时：裁剪位图窗口、按锚定顺序解码当前/后 2 页并重启后台预取
     LaunchedEffect(activePreviewIndex, metas) {
         if (metas.isEmpty()) return@LaunchedEffect
         val center = activePreviewIndex.coerceIn(0, metas.lastIndex)
         trimPreviewBitmaps(center)
-        for (index in listOf(center, center - 1, center + 1)) {
-            if (index in metas.indices) loadPreviewPage(index)
+        for (index in pixivPreviewDecodeOrder(center, metas.size)) {
+            loadPreviewPage(index)
         }
+        prefetchPreviewPages()
     }
 
     DisposableEffect(cacheKey) {
@@ -810,6 +867,10 @@ fun PixivAlbumScreen(
             previewBitmaps = previewBitmaps,
             previewLoading = previewLoading,
             previewError = previewError,
+            previewLoadingPages = previewLoadingPages.keys.toSet(),
+            previewFailedPages = previewFailedPages,
+            previewEverLoadedPages = previewEverLoadedPages,
+            onRetryPreviewPage = { index -> retryPreviewPage(index) },
             onRetryPreview = { scope.launch { loadPreviewFromNetwork() } },
             onLoadPageBytes = { index -> fetchPreviewPageBytes(index) },
             onActivePreviewIndexChange = { index -> activePreviewIndex = index },
@@ -887,6 +948,10 @@ internal fun PixivAlbumDetailContent(
     previewBitmaps: Map<Int, Bitmap>,
     previewLoading: Boolean,
     previewError: String?,
+    previewLoadingPages: Set<Int> = emptySet(),
+    previewFailedPages: Set<Int> = emptySet(),
+    previewEverLoadedPages: Set<Int> = emptySet(),
+    onRetryPreviewPage: (Int) -> Unit = {},
     onRetryPreview: () -> Unit,
     /** 按需取某页原图字节（保存 / 放大浏览层 / 磁盘缓存命中时几乎瞬时）。 */
     onLoadPageBytes: suspend (Int) -> ByteArray? = { null },
@@ -1052,6 +1117,10 @@ internal fun PixivAlbumDetailContent(
                             onRetry = onRetryPreview,
                             onPageClick = { index -> zoomIndex = index },
                             onPageLongClick = { index -> saveDialogIndex = index },
+                            loadingPages = previewLoadingPages,
+                            failedPages = previewFailedPages,
+                            everLoadedPages = previewEverLoadedPages,
+                            onRetryPage = onRetryPreviewPage,
                         )
                     }
                 }
@@ -1189,6 +1258,10 @@ private fun PixivPreviewSection(
     onRetry: () -> Unit,
     onPageClick: (Int) -> Unit,
     onPageLongClick: (Int) -> Unit = {},
+    loadingPages: Set<Int> = emptySet(),
+    failedPages: Set<Int> = emptySet(),
+    everLoadedPages: Set<Int> = emptySet(),
+    onRetryPage: (Int) -> Unit = {},
 ) {
     when {
         loading -> SkeletonBox(
@@ -1217,7 +1290,12 @@ private fun PixivPreviewSection(
         metas.isEmpty() -> Unit
 
         else -> Column(modifier = Modifier.fillMaxWidth()) {
-            metas.forEachIndexed { index, meta ->
+            // H10-5：未加载完成的页不占格，只按页序渲染已加载页（含被内存裁剪的宽高比空位）
+            val loadedIndices = metas.indices.filter {
+                bitmaps[it] != null || it in everLoadedPages
+            }
+            loadedIndices.forEach { index ->
+                val meta = metas[index]
                 val bitmap = bitmaps[index]
                 val ratio = if (meta.width > 0 && meta.height > 0) {
                     meta.width.toFloat() / meta.height.toFloat()
@@ -1243,11 +1321,6 @@ private fun PixivPreviewSection(
                             contentScale = ContentScale.FillBounds,
                             modifier = Modifier.fillMaxSize(),
                         )
-                    } else {
-                        SkeletonBox(
-                            modifier = Modifier.fillMaxSize(),
-                            shape = RoundedCornerShape(0.dp),
-                        )
                     }
                     if (index == 0 && totalPages > 0) {
                         Surface(
@@ -1263,6 +1336,45 @@ private fun PixivPreviewSection(
                             )
                         }
                     }
+                }
+            }
+            val failedPage = failedPages.minOrNull()
+            when {
+                failedPage != null -> Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 56.dp)
+                        .clickable { onRetryPage(failedPage) }
+                        .padding(horizontal = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center,
+                ) {
+                    Text(
+                        text = stringResource(
+                            R.string.pixiv_preview_page_failed_retry, failedPage + 1
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+
+                loadingPages.isNotEmpty() || loadedIndices.isEmpty() -> Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 56.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center,
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = stringResource(R.string.pixiv_detail_loading),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
             }
         }
@@ -2593,7 +2705,8 @@ private fun PixivDetailError(
 
 /**
  * 图片浏览层（独立全屏页）：左上返回、右上 ⋮ 菜单（保存画像）、左右滑动翻页；
- * 双击放大后可在放大层内双指缩放/平移，此时暂禁翻页；点暗色区域不退出。
+ * 复用 JM 阅读器的双指缩放 / 平移（以手指为锚点、边界夹取、松手吸附回 1×、放大时锁翻页），
+ * 保留双击 1×↔2× 缩放；点暗色区域不退出。
  */
 @Composable
 private fun PixivViewerDialog(
@@ -2625,6 +2738,7 @@ private fun PixivViewerDialog(
             ) { page ->
                 ZoomablePage(
                     pageIndex = page,
+                    isCurrentPage = pagerState.currentPage == page,
                     loadBytes = loadBytes,
                     onZoomChanged = { zoomed ->
                         if (zoomed) zoomedPage = page else if (zoomedPage == page) zoomedPage = -1
@@ -2669,48 +2783,41 @@ private fun PixivViewerDialog(
 @Composable
 private fun ZoomablePage(
     pageIndex: Int,
+    isCurrentPage: Boolean,
     loadBytes: suspend (Int) -> ByteArray?,
     onZoomChanged: (Boolean) -> Unit,
 ) {
+    val scope = rememberCoroutineScope()
     var bitmap by remember(pageIndex) { mutableStateOf<Bitmap?>(null) }
     LaunchedEffect(pageIndex) {
         val data = loadBytes(pageIndex)
         bitmap = if (data != null) withContext(Dispatchers.IO) { decodePixivZoom(data) } else null
     }
-    var zoomed by remember(pageIndex) { mutableStateOf(false) }
-    var scale by remember(pageIndex) { mutableStateOf(1f) }
-    var offset by remember(pageIndex) { mutableStateOf(Offset.Zero) }
-    val transformState = rememberTransformableState { zoomChange, panChange, _ ->
-        val next = (scale * zoomChange).coerceIn(1f, 5f)
-        scale = next
-        offset = if (next <= 1f) {
-            Offset.Zero
-        } else {
-            Offset(offset.x + panChange.x, offset.y + panChange.y)
-        }
-        val nowZoomed = next > 1f
-        if (nowZoomed != zoomed) {
-            zoomed = nowZoomed
-            onZoomChanged(nowZoomed)
-        }
+    val zoom = remember(pageIndex) { ZoomState(scope) }
+    val magnified by remember { derivedStateOf { zoom.magnified } }
+    LaunchedEffect(magnified) { onZoomChanged(magnified) }
+    LaunchedEffect(isCurrentPage) {
+        if (!isCurrentPage) zoom.reset()
     }
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
-            .pointerInput(zoomed) {
+            .onSizeChanged { zoom.viewport = it }
+            .pointerInput(Unit) {
+                detectZoomGestures(
+                    vertical = false,
+                    isMagnified = { zoom.magnified },
+                    onGesture = { change, pan, centroid ->
+                        zoom.onGesture(false, change, pan, centroid)
+                    },
+                    onEnd = { zoom.settle() },
+                )
+            }
+            .pointerInput(Unit) {
                 detectTapGestures(
                     onDoubleTap = {
-                        if (zoomed) {
-                            scale = 1f
-                            offset = Offset.Zero
-                            zoomed = false
-                            onZoomChanged(false)
-                        } else {
-                            scale = 2f
-                            zoomed = true
-                            onZoomChanged(true)
-                        }
+                        if (zoom.magnified) zoom.reset() else zoom.zoomTo(2f)
                     },
                 )
             },
@@ -2724,13 +2831,12 @@ private fun ZoomablePage(
                 contentScale = ContentScale.Fit,
                 modifier = Modifier
                     .fillMaxSize()
-                    .graphicsLayer(
-                        scaleX = scale,
-                        scaleY = scale,
-                        translationX = offset.x,
-                        translationY = offset.y,
-                    )
-                    .then(if (zoomed) Modifier.transformable(state = transformState) else Modifier),
+                    .graphicsLayer {
+                        scaleX = zoom.scale
+                        scaleY = zoom.scale
+                        translationX = zoom.offset.x
+                        translationY = zoom.offset.y
+                    },
             )
         } else {
             CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp)
@@ -2762,6 +2868,28 @@ internal fun pixivActivePreviewIndex(
         top += pageHeight
     }
     return metas.lastIndex
+}
+
+/** 详情预览位图保留窗口：当前页及后 2 页提前解码，并向回保留 2 页（含当前共最多约 5 张）。 */
+internal fun pixivPreviewDecodeWindow(center: Int): IntRange =
+    (center - PIXIV_PREVIEW_KEEP_BEHIND)..(center + PIXIV_PREVIEW_DECODE_AHEAD)
+
+/** 当前可见页的解码顺序：当前页 → 后 2 页 → 前 2 页（只返回合法索引）。 */
+internal fun pixivPreviewDecodeOrder(center: Int, total: Int): List<Int> {
+    if (total <= 0) return emptyList()
+    val safe = center.coerceIn(0, total - 1)
+    val ahead = (safe..minOf(total - 1, safe + PIXIV_PREVIEW_DECODE_AHEAD)).toList()
+    val behind = (safe - 1 downTo maxOf(0, safe - PIXIV_PREVIEW_KEEP_BEHIND)).toList()
+    return ahead + behind
+}
+
+/** H10-6 详情预取顺序：先当前页 +1..+6，再其余页（不含当前页本身）。 */
+internal fun pixivPreviewPrefetchOrder(total: Int, anchor: Int): List<Int> {
+    if (total <= 0) return emptyList()
+    val safe = anchor.coerceIn(0, total - 1)
+    val ahead = (safe + 1..minOf(total - 1, safe + PIXIV_PREVIEW_PREFETCH_AHEAD)).toList()
+    val rest = (0 until total).filter { it != safe && it !in ahead }
+    return ahead + rest
 }
 
 /** 按 2 的幂计算降采样倍率，使结果长边不超过 [targetLongSide]；长边本就不超时返回 1（零降采样）。 */

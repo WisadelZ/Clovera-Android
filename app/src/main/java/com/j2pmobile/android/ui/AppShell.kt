@@ -1382,6 +1382,7 @@ fun AppShell(
                         workId = pixivCommentsWorkId,
                         modifier = Modifier.fillMaxSize(),
                         onPixivError = reportPixivError,
+                        cache = pageCache,
                     )
 
                     // Task 3.8：Pixiv 服务端收藏页（个人首页「收藏」入口的二级页）

@@ -37,7 +37,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
@@ -463,10 +465,10 @@ fun SearchResultsScreen(
         }
     }
 
-    // 空闲预取：屏幕静止后往后预取最多 3 页（列表数据 + 封面）
+    // 空闲预取：屏幕静止后往后预取最多 PREFETCH_MAX_PAGES 页（列表数据 + 封面）
     IdleListPrefetch(
         currentPage = state.uiPage,
-        totalPages = if (state.hasMore) state.uiPage + 3 else state.uiPage,
+        totalPages = if (state.hasMore) state.uiPage + PREFETCH_MAX_PAGES else state.uiPage,
         ready = state.category != PIXIV_SEARCH_CATEGORY_USERS &&
             !state.loading && !state.loadingMore && state.loadMoreError == null &&
             state.items.isNotEmpty(),
@@ -626,9 +628,23 @@ private fun IllustResults(
     onLoadMore: () -> Unit,
     onCollectTag: (String) -> Unit = {},
 ) {
+    val gridState = rememberLazyGridState()
+    val tail = rememberLazyGridTail(gridState)
+    AutoLoadMoreEffect(
+        tail = tail,
+        resetKey = listOf(state.openSeq, state.category, state.sort, state.time, state.mode),
+        lastItemKey = items.lastOrNull()?.let { "${it.source}|${it.id}" },
+        hasMore = state.hasMore,
+        loading = state.loading,
+        loadingMore = state.loadingMore,
+        hasError = state.error != null || state.loadMoreError != null,
+        enabled = state.loadedSeq == state.openSeq,
+        onLoadMore = onLoadMore,
+    )
     LazyVerticalGrid(
         columns = GridCells.Fixed(2),
         modifier = Modifier.fillMaxSize(),
+        state = gridState,
         contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 24.dp),
         horizontalArrangement = Arrangement.spacedBy(10.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -663,7 +679,7 @@ private fun IllustResults(
                 status = workStates.badgeFor(item),
             )
         }
-        if (state.hasMore || state.loadMoreError != null) {
+        if (state.loadingMore || state.loadMoreError != null) {
             item(key = "load_more", span = { GridItemSpan(maxLineSpan) }) {
                 LoadMoreFooter(state = state, onLoadMore = onLoadMore)
             }
@@ -681,8 +697,22 @@ private fun NovelResults(
     onLoadMore: () -> Unit,
     onCollectTag: (String) -> Unit = {},
 ) {
+    val listState = rememberLazyListState()
+    val tail = rememberLazyListTail(listState)
+    AutoLoadMoreEffect(
+        tail = tail,
+        resetKey = listOf(state.openSeq, state.category, state.sort, state.time, state.mode),
+        lastItemKey = items.lastOrNull()?.let { "${it.source}|${it.id}" },
+        hasMore = state.hasMore,
+        loading = state.loading,
+        loadingMore = state.loadingMore,
+        hasError = state.error != null || state.loadMoreError != null,
+        enabled = state.loadedSeq == state.openSeq,
+        onLoadMore = onLoadMore,
+    )
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
+        state = listState,
         contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
@@ -712,7 +742,7 @@ private fun NovelResults(
                 status = workStates.badgeFor(item),
             )
         }
-        if (state.hasMore || state.loadMoreError != null) {
+        if (state.loadingMore || state.loadMoreError != null) {
             item(key = "load_more") {
                 LoadMoreFooter(state = state, onLoadMore = onLoadMore)
             }
@@ -832,18 +862,15 @@ private fun LoadMoreFooter(
                 textAlign = TextAlign.Center,
             )
         }
-        if (state.hasMore) {
-            OutlinedButton(
-                onClick = onLoadMore,
-                enabled = !state.loadingMore,
-            ) {
-                if (state.loadingMore) {
-                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                    Spacer(Modifier.width(6.dp))
-                    Text(stringResource(R.string.pixiv_search_loading_more), maxLines = 1)
-                } else {
-                    Text(stringResource(R.string.pixiv_search_load_more), maxLines = 1)
-                }
+        if (state.loadingMore) {
+            OutlinedButton(onClick = {}, enabled = false) {
+                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                Spacer(Modifier.width(6.dp))
+                Text(stringResource(R.string.pixiv_search_loading_more), maxLines = 1)
+            }
+        } else if (state.loadMoreError != null && state.hasMore) {
+            OutlinedButton(onClick = onLoadMore) {
+                Text(stringResource(R.string.btn_retry), maxLines = 1)
             }
         }
     }
@@ -1043,8 +1070,22 @@ private fun UserResults(
     onOpenArtist: (String, String) -> Unit,
     onLoadMore: () -> Unit,
 ) {
+    val listState = rememberLazyListState()
+    val tail = rememberLazyListTail(listState)
+    AutoLoadMoreEffect(
+        tail = tail,
+        resetKey = listOf(state.openSeq, state.category, state.keyword),
+        lastItemKey = state.users.lastOrNull()?.userId,
+        hasMore = state.usersHasMore,
+        loading = state.loading,
+        loadingMore = state.loadingMore,
+        hasError = state.error != null || state.loadMoreError != null,
+        enabled = state.loadedSeq == state.openSeq,
+        onLoadMore = onLoadMore,
+    )
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
+        state = listState,
         contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
@@ -1063,7 +1104,7 @@ private fun UserResults(
                 onClick = { onOpenArtist(user.userId, user.name) },
             )
         }
-        if (state.usersHasMore || state.loadMoreError != null) {
+        if (state.loadingMore || state.loadMoreError != null) {
             item(key = "load_more") {
                 UserLoadMoreFooter(state = state, onLoadMore = onLoadMore)
             }
@@ -1166,15 +1207,15 @@ private fun UserLoadMoreFooter(state: PixivSearchResultsState, onLoadMore: () ->
                 textAlign = TextAlign.Center,
             )
         }
-        if (state.usersHasMore) {
-            OutlinedButton(onClick = onLoadMore, enabled = !state.loadingMore) {
-                if (state.loadingMore) {
-                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                    Spacer(Modifier.width(6.dp))
-                    Text(stringResource(R.string.pixiv_search_loading_more), maxLines = 1)
-                } else {
-                    Text(stringResource(R.string.pixiv_search_load_more), maxLines = 1)
-                }
+        if (state.loadingMore) {
+            OutlinedButton(onClick = {}, enabled = false) {
+                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                Spacer(Modifier.width(6.dp))
+                Text(stringResource(R.string.pixiv_search_loading_more), maxLines = 1)
+            }
+        } else if (state.loadMoreError != null && state.usersHasMore) {
+            OutlinedButton(onClick = onLoadMore) {
+                Text(stringResource(R.string.btn_retry), maxLines = 1)
             }
         }
     }

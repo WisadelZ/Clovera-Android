@@ -35,6 +35,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
@@ -318,11 +319,11 @@ fun UserListScreen(
         if (user.followed) confirmUnfollow = user else performFollow(user, true)
     }
 
-    // 空闲预取：屏幕静止后往后预取最多 3 页（按 offset 推算页号；只预热缓存不改界面状态）
+    // 空闲预取：屏幕静止后往后预取最多 PREFETCH_MAX_PAGES 页（按 offset 推算页号；只预热缓存不改界面状态）
     val loadedPages = (state.offset / USER_LIST_PAGE_SIZE).coerceAtLeast(1)
     IdleListPrefetch(
         currentPage = loadedPages,
-        totalPages = if (state.hasMore) loadedPages + 3 else loadedPages,
+        totalPages = if (state.hasMore) loadedPages + PREFETCH_MAX_PAGES else loadedPages,
         ready = !state.loading && !state.loadingMore && state.loadMoreError == null &&
             !state.loggedOut && state.items.isNotEmpty(),
         coverOf = { profile -> profile.avatarUrl },
@@ -408,8 +409,25 @@ fun UserListContent(
         )
         return
     }
+    val listState = rememberLazyListState()
+    val tail = rememberLazyListTail(listState)
+    AutoLoadMoreEffect(
+        tail = tail,
+        resetKey = listOf(
+            ui.kind,
+            ui.items.firstOrNull()?.id,
+        ),
+        lastItemKey = ui.items.lastOrNull()?.id,
+        hasMore = ui.hasMore,
+        loading = ui.loading,
+        loadingMore = ui.loadingMore,
+        hasError = ui.error != null || ui.loadMoreError != null,
+        enabled = !ui.loggedOut,
+        onLoadMore = onLoadMore,
+    )
     LazyColumn(
         modifier = modifier.fillMaxSize(),
+        state = listState,
         contentPadding = PaddingValues(bottom = 24.dp),
     ) {
         item(key = "tabs") {
@@ -453,7 +471,7 @@ fun UserListContent(
                         modifier = Modifier.padding(horizontal = 14.dp),
                     )
                 }
-                if (ui.hasMore || ui.loadMoreError != null) {
+                if (ui.loadingMore || ui.loadMoreError != null) {
                     item(key = "load_more") {
                         PixivLoadMoreFooter(
                             loadingMore = ui.loadingMore,

@@ -28,6 +28,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -261,11 +262,11 @@ fun PixivNewWorksScreen(
         loadFirst()
     }
 
-    // 空闲预取：屏幕静止后往后预取最多 3 页（只预热缓存不改界面状态）
+    // 空闲预取：屏幕静止后往后预取最多 PREFETCH_MAX_PAGES 页（只预热缓存不改界面状态）
     val loadedPage = (state.nextPage - 1).coerceAtLeast(1)
     IdleListPrefetch(
         currentPage = loadedPage,
-        totalPages = if (state.hasMore) loadedPage + 3 else loadedPage,
+        totalPages = if (state.hasMore) loadedPage + PREFETCH_MAX_PAGES else loadedPage,
         ready = !state.loading && !state.loadingMore && state.loadMoreError == null &&
             !state.loggedOut && state.items.isNotEmpty(),
         fetchPage = { page ->
@@ -328,9 +329,27 @@ fun PixivNewWorksContent(
     }
     val isNovel = ui.kind == MediaKind.NOVEL
     val groups = remember(ui.items) { groupNewWorks(ui.items) }
+    val gridState = rememberLazyGridState()
+    val tail = rememberLazyGridTail(gridState)
+    AutoLoadMoreEffect(
+        tail = tail,
+        resetKey = listOf(
+            ui.kind,
+            ui.filter,
+            ui.items.firstOrNull()?.let { "${it.source}|${it.id}" },
+        ),
+        lastItemKey = ui.items.lastOrNull()?.let { "${it.source}|${it.id}" },
+        hasMore = ui.hasMore,
+        loading = ui.loading,
+        loadingMore = ui.loadingMore,
+        hasError = ui.error != null || ui.loadMoreError != null,
+        enabled = !ui.loggedOut,
+        onLoadMore = onLoadMore,
+    )
     LazyVerticalGrid(
         columns = GridCells.Fixed(2),
         modifier = modifier.fillMaxSize(),
+        state = gridState,
         contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 2.dp, bottom = 24.dp),
         horizontalArrangement = Arrangement.spacedBy(10.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -408,7 +427,7 @@ fun PixivNewWorksContent(
                         }
                     }
                 }
-                if (ui.hasMore || ui.loadMoreError != null) {
+                if (ui.loadingMore || ui.loadMoreError != null) {
                     item(key = "load_more", span = { GridItemSpan(maxLineSpan) }) {
                         PixivLoadMoreFooter(
                             loadingMore = ui.loadingMore,

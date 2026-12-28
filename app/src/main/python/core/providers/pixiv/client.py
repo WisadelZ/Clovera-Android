@@ -2439,7 +2439,7 @@ class PixivClient(object):
         }
         payload = self.get(
             "/ajax/%s/comments/roots" % ("novels" if is_novel else "illusts"),
-            params=params, empty_list_body=True,
+            params=params, auth=True, empty_list_body=True,
         )
         body = payload.get("body")
         if isinstance(body, list):
@@ -2462,7 +2462,7 @@ class PixivClient(object):
         payload = self.get(
             "/ajax/%s/comments/replies" % ("novels" if is_novel else "illusts"),
             params={"comment_id": cid, "page": max(1, int(page or 1)), "lang": lang},
-            empty_list_body=True,
+            auth=True, empty_list_body=True,
         )
         body = payload.get("body")
         if isinstance(body, list):

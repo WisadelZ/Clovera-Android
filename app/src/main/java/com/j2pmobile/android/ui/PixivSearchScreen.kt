@@ -269,6 +269,15 @@ fun PixivSearchScreen(
                 )
             },
         )
+        // 第四轮真机反馈 H10-1：搜索落地页搜索框下常驻 ID 直达提示（仅本页，结果页不重复）
+        Text(
+            text = stringResource(R.string.pixiv_search_id_hint),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp),
+        )
         if (typedWord.isEmpty()) {
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),

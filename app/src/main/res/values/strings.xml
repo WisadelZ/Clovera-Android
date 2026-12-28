@@ -235,7 +235,7 @@
     <string name="account_favorites_count">Favorites</string>
     <string name="account_coin">J Coins</string>
     <string name="account_source_group">Source accounts</string>
-    <string name="account_local_group">Local data (shared)</string>
+    <string name="account_local_group">Local records</string>
     <string name="account_badge_jm">JMComic</string>
     <string name="account_plan_badge">Planned</string>
     <string name="account_plan_name">More sources (planned)</string>
@@ -272,12 +272,8 @@
     <string name="pixiv_save_gif_hint">The animation will be stitched from the original frames into an animated GIF in the gallery (original zip/frames stay unchanged)</string>
     <string name="pixiv_history_premium_only">Pixiv browsing history is a Premium-only feature; the current account is not Premium, so the official server history cannot be read.</string>
     <string name="pixiv_user_group_mine">Mine</string>
-    <string name="pixiv_user_group_other">Other</string>
     <string name="pixiv_user_following">Following</string>
     <string name="pixiv_user_followers">Followers</string>
-    <string name="pixiv_user_friends">My pixiv</string>
-    <string name="pixiv_user_blocking">Block settings</string>
-    <string name="pixiv_user_placeholder_disabled">Placeholder</string>
     <string name="pixiv_user_home_title">Pixiv · Home</string>
     <string name="pixiv_bookmark_sort_latest">Newest</string>
     <string name="pixiv_bookmark_sort_oldest">Oldest</string>
@@ -377,8 +373,24 @@
     <string name="settings_category_account_platform">Accounts &amp; platforms</string>
     <string name="settings_category_data_backup">Data &amp; backup</string>
     <string name="settings_category_storage">Storage</string>
+    <string name="settings_category_network">Network</string>
     <string name="settings_group_jm">JMComic</string>
     <string name="settings_group_pixiv">Pixiv</string>
+
+    <!-- Settings: Network -> Network proxy (round 4 feedback H10-2) -->
+    <string name="settings_proxy_group">Network proxy</string>
+    <string name="settings_proxy_enabled">Enable proxy</string>
+    <string name="settings_proxy_protocol">Protocol</string>
+    <string name="settings_proxy_host">Proxy host</string>
+    <string name="settings_proxy_port">Port</string>
+    <string name="settings_proxy_save">Save</string>
+    <string name="settings_proxy_test">Test connection</string>
+    <string name="settings_proxy_note">Applies to content requests only (JM / Pixiv browsing, images and covers); it does not change the system proxy. WebView sign-in, updates and sync bypass the proxy; authenticated proxies are not supported.</string>
+    <string name="settings_proxy_invalid_host">Invalid proxy host: enter a hostname or IP without a scheme, path or @</string>
+    <string name="settings_proxy_invalid_port">Port must be an integer between 1 and 65535</string>
+    <string name="status_proxy_saved">Proxy settings saved and applied immediately</string>
+    <string name="status_proxy_test_ok">Proxy connected: %1$s</string>
+    <string name="status_proxy_test_failed">Proxy connection failed: %1$s</string>
 
     <string name="section_config">Configuration</string>
     <string name="desc_config">Export the current configuration for backup, or import one from a file. The UI refreshes right after importing.</string>
@@ -796,6 +808,7 @@
     <string name="pixiv_search_users_empty">No matching users</string>
     <string name="pixiv_work_invalid">This work is unavailable or has been deleted</string>
     <string name="pixiv_search_hint">Search illustrations / manga / novels…</string>
+    <string name="pixiv_search_id_hint">You can also search directly by work or user ID</string>
     <string name="pixiv_search_suggestions">Search suggestions</string>
     <string name="pixiv_search_related_tags">Related tags</string>
     <string name="pixiv_search_history">Search history</string>
@@ -832,6 +845,7 @@
     <string name="ranking_loading_more">Loading…</string>
     <!-- Pixiv 作品详情 -->
     <string name="pixiv_detail_loading">Loading…</string>
+    <string name="pixiv_preview_page_failed_retry">Page %1$d failed to load · Retry</string>
     <string name="pixiv_detail_download">Download</string>
     <string name="pixiv_detail_official">Official</string>
     <string name="pixiv_detail_views_label">Views</string>

@@ -94,6 +94,12 @@ class JmProvider(Provider):
         self._lock = threading.Lock()
 
     # ---- 客户端 ----
+    def reset_client(self):
+        """丢弃缓存的匿名客户端（代理等网络配置变更后重建，确保新请求立即生效）。"""
+        with self._lock:
+            self._client = None
+            self._epoch = -1
+
     def jm_client(self):
         """复用同一个 jmcomic 客户端（每次新建都要先请求 ``/setting``）；切加载源后按代次重建。"""
         from core import sources

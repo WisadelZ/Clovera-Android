@@ -83,7 +83,13 @@ import com.j2pmobile.android.ui.components.TagChip
 import com.j2pmobile.android.ui.components.TagCollectDialog
 import com.j2pmobile.android.ui.components.WorkCardSkeleton
 import com.j2pmobile.android.ui.components.formatCount
+import com.j2pmobile.android.ui.components.warmCover
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+
+/** 探索主页首屏封面预热：榜单前 18 条（横滑约 3 屏，含视口外）+ 推荐 10 条（约 2–3 屏）。 */
+private const val HOME_WARM_RANKING_LIMIT = 18
+private const val HOME_WARM_RECOMMEND_LIMIT = 10
 
 /** 一类主页的加载态（数据一旦拿到即保留，切源/切页返回不重复请求）。 */
 data class PixivHomeLoad<T>(
@@ -245,6 +251,54 @@ fun PixivExploreScreen(
             MediaKind.MANGA -> if (state.manga.data == null) loadManga()
             MediaKind.NOVEL -> if (state.novel.data == null) loadNovel()
             else -> if (state.illust.data == null) loadIllust()
+        }
+    }
+
+    // 主页数据到齐后立即预热榜单前 18 条 + 推荐 10 条封面（含横滑视口外，不等滚动进入组合；失败静默）
+    LaunchedEffect(
+        state.category,
+        state.epoch,
+        state.illust.data,
+        state.manga.data,
+        state.novel.data,
+        hideDownloaded,
+        sfwEnabled,
+        workStates,
+    ) {
+        val coverUrls = when (state.category) {
+            MediaKind.MANGA -> state.manga.data?.let { data ->
+                workStates.filterVisible(data.ranking, hideDownloaded, sfwEnabled)
+                    .take(HOME_WARM_RANKING_LIMIT)
+                    .map { it.coverUrl } +
+                    workStates.filterVisible(
+                        data.editorRecommend.mapNotNull { it.work }.ifEmpty { data.recommend },
+                        hideDownloaded,
+                        sfwEnabled,
+                    ).take(HOME_WARM_RECOMMEND_LIMIT).map { it.coverUrl }
+            }.orEmpty()
+
+            MediaKind.NOVEL -> state.novel.data?.let { data ->
+                workStates.filterVisible(data.ranking, hideDownloaded, sfwEnabled)
+                    .take(HOME_WARM_RANKING_LIMIT)
+                    .map { it.coverUrl } +
+                    workStates.filterVisible(data.recommend, hideDownloaded, sfwEnabled)
+                        .take(HOME_WARM_RECOMMEND_LIMIT)
+                        .map { it.coverUrl }
+            }.orEmpty()
+
+            else -> state.illust.data?.let { data ->
+                workStates.filterVisible(data.ranking, hideDownloaded, sfwEnabled)
+                    .take(HOME_WARM_RANKING_LIMIT)
+                    .map { it.coverUrl } +
+                    workStates.filterVisible(data.recommend, hideDownloaded, sfwEnabled)
+                        .take(HOME_WARM_RECOMMEND_LIMIT)
+                        .map { it.coverUrl }
+            }.orEmpty()
+        }
+        coroutineScope {
+            coverUrls.filter { it.isNotEmpty() }.distinct().forEach { url ->
+                launch { warmCover(url) }
+            }
         }
     }
 

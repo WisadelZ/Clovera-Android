@@ -46,6 +46,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -268,6 +269,8 @@ fun ArtistScreen(
     val feed = state.feed(allWorks)
     val viewKey = state.feedKey(allWorks)
     val expectedKey = "${state.uid}|$viewKey|${feed.tag}"
+    val gridState = rememberLazyGridState()
+    val tail = rememberLazyGridTail(gridState)
 
     if (autoLoad) {
         LaunchedEffect(state.uid, state.openSeq) {
@@ -380,12 +383,12 @@ fun ArtistScreen(
             }
         }
 
-        // 空闲预取：屏幕静止后往后预取最多 3 页（按 offset 推算页号；只预热缓存不改界面状态）
+        // 空闲预取：屏幕静止后往后预取最多 PREFETCH_MAX_PAGES 页（按 offset 推算页号；只预热缓存不改界面状态）
         val feedLimit = state.feedLimit(allWorks)
         val loadedPages = (feed.offset / feedLimit.coerceAtLeast(1)).coerceAtLeast(1)
         IdleListPrefetch(
             currentPage = loadedPages,
-            totalPages = if (feed.hasMore) loadedPages + 3 else loadedPages,
+            totalPages = if (feed.hasMore) loadedPages + PREFETCH_MAX_PAGES else loadedPages,
             ready = !feed.loading && !feed.loadingMore && feed.loadMoreError == null &&
                 feed.items.isNotEmpty(),
             fetchPage = { page ->
@@ -409,6 +412,18 @@ fun ArtistScreen(
                 }
             },
         )
+
+        // 滚动自动加载：最后可见项进入末尾阈值区自动追加下一页（底部按钮仅失败重试）
+        AutoLoadMoreEffect(
+            tail = tail,
+            resetKey = listOf(state.uid, state.openSeq, viewKey, feed.tag),
+            lastItemKey = feed.items.lastOrNull()?.let { "${it.source}|${it.id}" },
+            hasMore = feed.hasMore,
+            loading = feed.loading,
+            loadingMore = feed.loadingMore,
+            hasError = feed.error != null || feed.loadMoreError != null,
+            onLoadMore = ::loadMore,
+        )
     }
 
     BackHandler(enabled = showProfile) { showProfile = false }
@@ -417,6 +432,7 @@ fun ArtistScreen(
         LazyVerticalGrid(
             columns = GridCells.Fixed(2),
             modifier = Modifier.fillMaxSize(),
+            state = gridState,
             contentPadding = PaddingValues(bottom = 24.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -491,7 +507,7 @@ fun ArtistScreen(
                 }
             }
 
-            if (feed.items.isNotEmpty() && (feed.hasMore || feed.loadMoreError != null)) {
+            if (feed.items.isNotEmpty() && (feed.loadingMore || feed.loadMoreError != null)) {
                 item(key = "load_more", span = { GridItemSpan(maxLineSpan) }) {
                     ArtistLoadMoreFooter(feed = feed, onLoadMore = ::loadMore)
                 }
@@ -1193,15 +1209,15 @@ private fun ArtistLoadMoreFooter(feed: ArtistFeedState, onLoadMore: () -> Unit) 
                 textAlign = TextAlign.Center,
             )
         }
-        if (feed.hasMore) {
-            OutlinedButton(onClick = onLoadMore, enabled = !feed.loadingMore) {
-                if (feed.loadingMore) {
-                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                    Spacer(Modifier.width(6.dp))
-                    Text(stringResource(R.string.pixiv_search_loading_more), maxLines = 1)
-                } else {
-                    Text(stringResource(R.string.pixiv_search_load_more), maxLines = 1)
-                }
+        if (feed.loadingMore) {
+            OutlinedButton(onClick = {}, enabled = false) {
+                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                Spacer(Modifier.width(6.dp))
+                Text(stringResource(R.string.pixiv_search_loading_more), maxLines = 1)
+            }
+        } else if (feed.loadMoreError != null && feed.hasMore) {
+            OutlinedButton(onClick = onLoadMore) {
+                Text(stringResource(R.string.btn_retry), maxLines = 1)
             }
         }
     }

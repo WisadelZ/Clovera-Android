@@ -259,6 +259,37 @@ def load_config():
         return _fail(exc)
 
 
+def _proxy_fingerprint(conf):
+    """提取代理配置的有效字段，用于判断保存/导入后代理是否真的变化。"""
+    from core import net
+    proxy = net.proxy_settings(conf)
+    return (
+        bool(proxy.get("enabled")),
+        str(proxy.get("type") or "http").strip().lower(),
+        str(proxy.get("host") or "").strip(),
+        str(proxy.get("port") or "").strip(),
+    )
+
+
+def _invalidate_jm_if_proxy_changed(old_conf, new_conf):
+    """代理变化后失效 JM 匿名客户端与登录会话缓存，确保新请求立即走新代理。"""
+    if _proxy_fingerprint(old_conf) == _proxy_fingerprint(new_conf):
+        return
+    try:
+        from core.providers import registry
+        provider = registry.get("jm")
+        reset = getattr(provider, "reset_client", None)
+        if callable(reset):
+            reset()
+    except Exception:
+        pass
+    try:
+        from core import downloader
+        downloader.reset_session_client()
+    except Exception:
+        pass
+
+
 def update_config(partial_json):
     """把局部配置（JSON 对象字符串）深度合并进 conf.yml 并保存。"""
     global _language
@@ -266,7 +297,9 @@ def update_config(partial_json):
         partial = json.loads(partial_json) if partial_json else {}
         if not isinstance(partial, dict):
             raise ValueError("partial config must be a JSON object")
+        old_conf = config.load_conf()
         conf = config.update_conf(partial)
+        _invalidate_jm_if_proxy_changed(old_conf, conf)
         _language = None            # 语言可能变了，让日志文案重新取
         _logger.info("配置已保存：%s", config.conf_path())
         return _ok(config=conf, config_path=config.conf_path())
@@ -1791,9 +1824,12 @@ def import_config_text(text):
             imported = config_mod.read_conf_file(tmp)
         finally:
             _remove_quietly(tmp)
+        before = config_mod.load_conf()
         config_mod.save_conf(imported)
+        after = config_mod.load_conf()
+        _invalidate_jm_if_proxy_changed(before, after)
         _language = None            # 语言可能变了，让日志文案重新取
-        return _ok(config=config_mod.load_conf())
+        return _ok(config=after)
     except Exception as exc:
         return _fail(exc)
 

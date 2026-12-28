@@ -75,11 +75,12 @@ class PixivSearchUsersTest {
     }
 
     @Test
-    fun settings_has_six_categories_in_order() {
+    fun settings_has_seven_categories_in_order() {
         assertEquals(
             listOf(
                 SettingsCategory.GENERAL,
                 SettingsCategory.ACCOUNT_PLATFORM,
+                SettingsCategory.NETWORK,
                 SettingsCategory.DATA_BACKUP,
                 SettingsCategory.STORAGE,
                 SettingsCategory.UPDATE,

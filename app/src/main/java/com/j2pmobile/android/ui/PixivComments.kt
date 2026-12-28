@@ -51,9 +51,12 @@ import androidx.compose.ui.unit.dp
 import com.j2pmobile.android.ApiBridge
 import com.j2pmobile.android.ApiResult
 import com.j2pmobile.android.PixivCommentItem
+import com.j2pmobile.android.PixivCommentRepliesData
+import com.j2pmobile.android.PixivCommentsPageData
 import com.j2pmobile.android.R
 import com.j2pmobile.android.ui.components.CoverImage
 import com.j2pmobile.android.ui.components.coverTargetPx
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /** 详情页展示的根评论条数（Task 3.14 主人裁决：前 3 条）。 */
@@ -65,6 +68,9 @@ internal const val PIXIV_COMMENT_PAGE_SIZE = 10
 /** SFW 过滤补位自动续拉的最大次数（接口当前无敏感字段时不会触发，Task 3.14 / 2.19）。 */
 private const val PIXIV_COMMENT_FILL_MAX = 5
 
+/** 评论网络错误自动重试一次前的等待（毫秒）。 */
+internal const val PIXIV_COMMENT_NETWORK_RETRY_DELAY_MS = 600L
+
 /** 评论区状态快照（详情页 / 抽屉 / 独立评论页共用，Task 3.14）。 */
 data class PixivCommentsState(
     val items: List<PixivCommentItem> = emptyList(),
@@ -75,6 +81,75 @@ data class PixivCommentsState(
     val error: String? = null,
     val loaded: Boolean = false,
 )
+
+/** 把缓存快照还原成评论状态；详情页传 [limit]（前 3 条）时截断展示并保留「还有更多」。 */
+internal fun cachedPixivCommentsState(
+    entry: PixivCommentsCache?,
+    limit: Int? = null,
+): PixivCommentsState? {
+    if (entry == null) return null
+    val shown = if (limit != null && entry.items.size > limit) {
+        entry.items.take(limit)
+    } else {
+        entry.items
+    }
+    val truncated = shown.size < entry.items.size
+    return PixivCommentsState(
+        items = shown,
+        hasNext = entry.hasNext || truncated,
+        nextOffset = if (truncated) shown.size else entry.nextOffset,
+        loading = false,
+        loaded = true,
+    )
+}
+
+/** 评论请求网络类失败时自动重试一次（其余错误直接返回）。 */
+internal suspend fun fetchPixivCommentsWithRetry(
+    kind: String,
+    workId: String,
+    offset: Int,
+    limit: Int,
+    autoRetryNetwork: Boolean = true,
+): ApiResult<PixivCommentsPageData> {
+    val first = ApiBridge.pixivComments(kind, workId, offset, limit)
+    if (autoRetryNetwork && first is ApiResult.Err && first.code == "network") {
+        delay(PIXIV_COMMENT_NETWORK_RETRY_DELAY_MS)
+        return ApiBridge.pixivComments(kind, workId, offset, limit)
+    }
+    return first
+}
+
+internal suspend fun fetchPixivCommentRepliesWithRetry(
+    kind: String,
+    commentId: String,
+    page: Int,
+    autoRetryNetwork: Boolean = true,
+): ApiResult<PixivCommentRepliesData> {
+    val first = ApiBridge.pixivCommentReplies(kind, commentId, page)
+    if (autoRetryNetwork && first is ApiResult.Err && first.code == "network") {
+        delay(PIXIV_COMMENT_NETWORK_RETRY_DELAY_MS)
+        return ApiBridge.pixivCommentReplies(kind, commentId, page)
+    }
+    return first
+}
+
+/**
+ * 合并详情页首页刷新结果：若缓存里已有独立评论页加载的更多页且首页 ID 一致，保留尾部避免
+ * 打开详情把整份缓存降级成前 3 条；否则以首页结果为准。
+ */
+internal fun mergePixivCommentsFirstPage(
+    existing: List<PixivCommentItem>,
+    page: PixivCommentsPageData,
+    existingNextOffset: Int,
+): Pair<List<PixivCommentItem>, Int> {
+    if (existing.size <= page.items.size ||
+        existing.take(page.items.size).map { it.id } != page.items.map { it.id }
+    ) {
+        return page.items to page.offset
+    }
+    return (page.items + existing.drop(page.items.size)) to
+        maxOf(page.offset, existingNextOffset)
+}
 
 /** SFW 安全模式开启时逐条过滤带敏感标记的评论（接口当前无敏感字段时不过滤）。 */
 internal fun filterPixivComments(
@@ -190,7 +265,7 @@ private fun PixivCommentThreadRow(
         repliesLoading = true
         repliesError = null
         scope.launch {
-            when (val result = ApiBridge.pixivCommentReplies(kind, item.id, page)) {
+            when (val result = fetchPixivCommentRepliesWithRetry(kind, item.id, page)) {
                 is ApiResult.Ok -> {
                     replies = if (page <= 1) result.value.items else replies + result.value.items
                     repliesPage = page
@@ -335,13 +410,20 @@ fun PixivCommentsScreen(
     workId: String,
     modifier: Modifier = Modifier,
     onPixivError: PixivErrorReporter? = null,
+    cache: PageCache? = null,
     previewState: PixivCommentsState? = null,
     previewReplies: List<PixivCommentItem>? = null,
     sfwEnabled: Boolean = LocalSfw.current.enabled,
 ) {
     val scope = rememberCoroutineScope()
+    val cacheKey = remember(kind, workId) { pixivCommentCacheKey(kind, workId) }
+    val cached = remember(kind, workId) { cache?.pixivComments(cacheKey) }
     var state by remember(kind, workId) {
-        mutableStateOf(previewState ?: PixivCommentsState(loading = true))
+        mutableStateOf(
+            previewState
+                ?: cachedPixivCommentsState(cached)
+                ?: PixivCommentsState(loading = true)
+        )
     }
 
     fun loadComments(offset: Int, append: Boolean, autoDepth: Int = 0) {
@@ -351,7 +433,11 @@ fun PixivCommentsScreen(
             } else {
                 state.copy(loading = state.items.isEmpty(), error = null)
             }
-            when (val result = ApiBridge.pixivComments(kind, workId, offset, PIXIV_COMMENT_PAGE_SIZE)) {
+            when (
+                val result = fetchPixivCommentsWithRetry(
+                    kind, workId, offset, PIXIV_COMMENT_PAGE_SIZE
+                )
+            ) {
                 is ApiResult.Ok -> {
                     val page = result.value
                     val merged = if (append) state.items + page.items else page.items
@@ -363,6 +449,10 @@ fun PixivCommentsScreen(
                         loadingMore = false,
                         loaded = true,
                         error = null,
+                    )
+                    cache?.putPixivComments(
+                        cacheKey,
+                        PixivCommentsCache(merged, page.hasNext, page.offset),
                     )
                     val visibleNow = filterPixivComments(merged, sfwEnabled)
                     // SFW 开启且本页补位不足时自动续拉（接口当前无敏感字段时不会进入）
@@ -382,7 +472,9 @@ fun PixivCommentsScreen(
     }
 
     LaunchedEffect(kind, workId) {
-        if (previewState == null) loadComments(offset = 0, append = false)
+        if (previewState == null && cached == null) {
+            loadComments(offset = 0, append = false)
+        }
     }
 
     val visible = remember(state.items, sfwEnabled) { filterPixivComments(state.items, sfwEnabled) }

@@ -24,6 +24,7 @@ import androidx.compose.runtime.setValue
 import com.j2pmobile.android.AlbumDetail
 import com.j2pmobile.android.CommentItem
 import com.j2pmobile.android.NovelDetailData
+import com.j2pmobile.android.PixivCommentItem
 import com.j2pmobile.android.PreviewPageMeta
 
 /**
@@ -73,6 +74,17 @@ class AlbumComments(
     val count: Int,
 )
 
+/** Pixiv 根评论缓存快照（详情页与独立评论页共用，纯文本；key 为 `pixiv|kind|id`）。 */
+data class PixivCommentsCache(
+    val items: List<PixivCommentItem>,
+    val hasNext: Boolean,
+    val nextOffset: Int,
+)
+
+/** Pixiv 评论缓存键：`pixiv|kind|id`；容量与 JM 评论同为 48 条。 */
+internal fun pixivCommentCacheKey(kind: String, workId: String): String =
+    "pixiv|${kind.trim().lowercase()}|${workId.trim()}"
+
 /**
  * 页面级缓存（由 [AppShell] 持有，随进程退出彻底释放）。
  *
@@ -102,6 +114,9 @@ class PageCache {
 
     /** 本子 ID → 评论快照（文本）。 */
     private val comments = LruMap<String, AlbumComments>(COMMENT_CAPACITY)
+
+    /** Pixiv 评论（`pixiv|kind|id` → 根评论快照，文本，与 JM 评论同容量）。 */
+    private val pixivComments = LruMap<String, PixivCommentsCache>(COMMENT_CAPACITY)
 
     /** 本子 ID → 预览（原图字节 + 位图，最贵，留得最少）。 */
     private val previews = LruMap<String, AlbumPreview>(PREVIEW_CAPACITY)
@@ -143,6 +158,13 @@ class PageCache {
         if (albumId.isNotEmpty()) comments.put(albumId, value)
     }
 
+    fun pixivComments(cacheKey: String): PixivCommentsCache? =
+        if (cacheKey.isEmpty()) null else pixivComments[cacheKey]
+
+    fun putPixivComments(cacheKey: String, value: PixivCommentsCache) {
+        if (cacheKey.isNotEmpty()) pixivComments.put(cacheKey, value)
+    }
+
     fun preview(albumId: String): AlbumPreview? = if (albumId.isEmpty()) null else previews[albumId]
 
     fun putPreview(albumId: String, value: AlbumPreview) {
@@ -171,6 +193,7 @@ class PageCache {
     fun clear() {
         details.clear()
         comments.clear()
+        pixivComments.clear()
         previews.clear()
         previewMetas.clear()
         novels.clear()

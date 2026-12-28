@@ -43,6 +43,7 @@ import com.j2pmobile.android.ui.Jm2pdfTheme
 import com.j2pmobile.android.ui.ThemeMode
 import com.j2pmobile.android.ui.components.CoverCache
 import org.junit.After
+import org.junit.Assert.assertFalse
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
@@ -183,10 +184,11 @@ class AccountCenterPreviewTest {
         historyPreview = historyItems()
         continuePreview = continueItems()
         laterPreview = laterItems()
-        tagsExpanded = true
-        historyExpanded = true
-        continueExpanded = false
-        laterExpanded = false
+        // 四卡默认折叠（H10-3，2026-12-28）：不覆写 expanded 标志，走 AccountState 默认 false
+        assertFalse(tagsExpanded)
+        assertFalse(historyExpanded)
+        assertFalse(continueExpanded)
+        assertFalse(laterExpanded)
     }
 
     private fun loggedOutState() = AccountState().apply {
@@ -211,6 +213,16 @@ class AccountCenterPreviewTest {
             onOpenPixivTagSearch = {},
             modifier = Modifier.fillMaxSize(),
         )
+    }
+
+    /** 第四轮真机反馈 H10-3：账号页四张折叠卡片默认全部收起（不改旧 JM 的 favoritesExpanded）。 */
+    @Test
+    fun account_state_defaults_all_collapsed() {
+        val state = AccountState()
+        assertFalse(state.tagsExpanded)
+        assertFalse(state.historyExpanded)
+        assertFalse(state.continueExpanded)
+        assertFalse(state.laterExpanded)
     }
 
     @Test

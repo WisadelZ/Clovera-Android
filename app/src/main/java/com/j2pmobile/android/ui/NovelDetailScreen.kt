@@ -200,8 +200,16 @@ fun NovelDetailScreen(
         mutableStateOf(PixivHomeLoad<List<AlbumItem>>(loading = false))
     }
     var authorAvatar by remember(cacheKey) { mutableStateOf("") }
-    // Task 3.14：评论区（只读，前 3 条根评论 +「查看更多」进独立评论页）
-    var comments by remember(cacheKey) { mutableStateOf(PixivCommentsState()) }
+    // Task 3.14 / H10-7：评论区（只读，前 3 条根评论 +「查看更多」进独立评论页）
+    // 首帧从 PageCache 恢复（key pixiv|novel|id），后台静默刷新失败保留旧值
+    val commentCacheKey = remember(cacheKey) { pixivCommentCacheKey("novel", novelId) }
+    val cachedCommentEntry = remember(cacheKey) { cache.pixivComments(commentCacheKey) }
+    var comments by remember(cacheKey) {
+        mutableStateOf(
+            cachedPixivCommentsState(cachedCommentEntry, PIXIV_COMMENT_DETAIL_LIMIT)
+                ?: PixivCommentsState()
+        )
+    }
 
     var statusRes by remember(cacheKey) { mutableStateOf(R.string.status_ready) }
     var statusArg by remember(cacheKey) { mutableStateOf<String?>(null) }
@@ -505,10 +513,11 @@ fun NovelDetailScreen(
         }
     }
 
-    /** 评论区（Task 3.14）：首屏前 3 条根评论；SFW 开启且过滤后不足时自动续拉补位。 */
+    /** 评论区（Task 3.14 / H10-7）：首屏前 3 条根评论；网络错误自动重试一次；成功写回 PageCache。 */
     fun loadComments(autoDepth: Int = 0) {
         scope.launch {
             val append = autoDepth > 0
+            val hadItems = comments.items.isNotEmpty()
             comments = if (append) {
                 comments.copy(loadingMore = true, error = null)
             } else {
@@ -516,21 +525,29 @@ fun NovelDetailScreen(
             }
             val offset = if (append) comments.nextOffset else 0
             when (
-                val result = ApiBridge.pixivComments(
+                val result = fetchPixivCommentsWithRetry(
                     "novel", novelId, offset, PIXIV_COMMENT_DETAIL_LIMIT
                 )
             ) {
                 is ApiResult.Ok -> {
                     val page = result.value
-                    val merged = if (append) comments.items + page.items else page.items
+                    val (merged, mergedOffset) = if (append) {
+                        (comments.items + page.items) to page.offset
+                    } else {
+                        mergePixivCommentsFirstPage(comments.items, page, comments.nextOffset)
+                    }
                     comments = comments.copy(
                         items = merged,
                         hasNext = page.hasNext,
-                        nextOffset = page.offset,
+                        nextOffset = mergedOffset,
                         loading = false,
                         loadingMore = false,
                         loaded = true,
                         error = null,
+                    )
+                    cache.putPixivComments(
+                        commentCacheKey,
+                        PixivCommentsCache(merged, page.hasNext, mergedOffset),
                     )
                     val visibleNow = filterPixivComments(merged, sfw.enabled)
                     if (sfw.enabled && visibleNow.size < PIXIV_COMMENT_DETAIL_LIMIT && page.hasNext &&
@@ -541,8 +558,17 @@ fun NovelDetailScreen(
                 }
 
                 is ApiResult.Err -> {
-                    comments = comments.copy(loading = false, loadingMore = false, error = result.message)
-                    onPixivError?.invoke(result) { loadComments() }
+                    if (!append && hadItems) {
+                        // 后台静默刷新失败：保留缓存旧值，不弹错也不清空
+                        comments = comments.copy(
+                            loading = false, loadingMore = false, error = null
+                        )
+                    } else {
+                        comments = comments.copy(
+                            loading = false, loadingMore = false, error = result.message
+                        )
+                        onPixivError?.invoke(result) { loadComments() }
+                    }
                 }
             }
         }

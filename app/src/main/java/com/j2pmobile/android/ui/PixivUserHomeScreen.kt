@@ -365,26 +365,6 @@ fun PixivUserHomeContent(
                         style = RowIconStyle.PINK,
                         label = stringResource(R.string.pixiv_user_followers),
                         onClick = onOpenFollowers,
-                    )
-                    HomeRow(
-                        icon = "友",
-                        style = RowIconStyle.GREY,
-                        label = stringResource(R.string.pixiv_user_friends),
-                        rightText = stringResource(R.string.pixiv_user_placeholder_disabled),
-                        enabled = false,
-                        showArrow = false,
-                        showDivider = false,
-                    )
-                }
-                GroupTitle(stringResource(R.string.pixiv_user_group_other))
-                ListCard {
-                    HomeRow(
-                        icon = "屏",
-                        style = RowIconStyle.GREY,
-                        label = stringResource(R.string.pixiv_user_blocking),
-                        rightText = stringResource(R.string.pixiv_user_placeholder_disabled),
-                        enabled = false,
-                        showArrow = false,
                         showDivider = false,
                     )
                 }

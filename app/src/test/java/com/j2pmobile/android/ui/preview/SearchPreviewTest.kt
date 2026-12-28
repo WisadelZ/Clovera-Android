@@ -29,6 +29,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import com.github.takahirom.roborazzi.captureRoboImage
 import com.j2pmobile.android.AlbumItem
@@ -37,6 +38,7 @@ import com.j2pmobile.android.Pixipedia
 import com.j2pmobile.android.PixivSearchTagsData
 import com.j2pmobile.android.PixivSuggestData
 import com.j2pmobile.android.PixivUserCard
+import com.j2pmobile.android.R
 import com.j2pmobile.android.SuggestTagGroup
 import com.j2pmobile.android.SuggestTagGroups
 import com.j2pmobile.android.TagBreadcrumbs
@@ -123,6 +125,58 @@ class SearchPreviewTest {
             )
         }
         composeRule.onRoot().captureRoboImage("preview_search_pixiv_typed.png")
+    }
+
+    /** 第四轮真机反馈 H10-1：落地页搜索框下常驻 ID 直达提示（空词时可见）。 */
+    @Test
+    fun search_pixiv_landing_shows_id_hint() {
+        val state = PixivSearchState()
+        state.landing = PixivHomeLoad(data = fakeLanding())
+        render {
+            PixivSearchScreen(
+                state = state,
+                onSearchKeyword = { _, _ -> },
+                onSearchTag = { _, _ -> },
+                onOpenAlbum = {},
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+        composeRule.onNodeWithText(context.getString(R.string.pixiv_search_id_hint)).assertExists()
+    }
+
+    /** 第四轮真机反馈 H10-1：输入词时提示仍常驻在搜索框下方。 */
+    @Test
+    fun search_pixiv_typed_keeps_id_hint() {
+        val state = PixivSearchState()
+        state.landing = PixivHomeLoad(data = fakeLanding())
+        state.input = "示例关键词"
+        state.typed = PixivTypedSuggest(word = "示例关键词", data = fakeTyped())
+        render {
+            PixivSearchScreen(
+                state = state,
+                onSearchKeyword = { _, _ -> },
+                onSearchTag = { _, _ -> },
+                onOpenAlbum = {},
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+        composeRule.onNodeWithText(context.getString(R.string.pixiv_search_id_hint)).assertExists()
+    }
+
+    /** 第四轮真机反馈 H10-1：搜索结果页不重复展示落地页提示。 */
+    @Test
+    fun search_pixiv_results_hides_id_hint() {
+        val state = prefillResults(category = MediaKind.ILLUST, works = fakeIllustWorks())
+        render {
+            SearchResultsScreen(
+                state = state,
+                onOpenAlbum = {},
+                onClear = {},
+                onSwitchTag = {},
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+        composeRule.onNodeWithText(context.getString(R.string.pixiv_search_id_hint)).assertDoesNotExist()
     }
 
     @Test

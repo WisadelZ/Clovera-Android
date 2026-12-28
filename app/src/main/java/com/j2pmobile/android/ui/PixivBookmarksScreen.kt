@@ -35,6 +35,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
@@ -334,11 +335,11 @@ fun PixivBookmarksScreen(
         loadFirst()
     }
 
-    // 空闲预取：屏幕静止后往后预取最多 3 页（按 offset 推算页号；只预热缓存不改界面状态）
+    // 空闲预取：屏幕静止后往后预取最多 PREFETCH_MAX_PAGES 页（按 offset 推算页号；只预热缓存不改界面状态）
     val loadedPages = (state.offset / BOOKMARK_PAGE_SIZE).coerceAtLeast(1)
     IdleListPrefetch(
         currentPage = loadedPages,
-        totalPages = if (state.hasMore) loadedPages + 3 else loadedPages,
+        totalPages = if (state.hasMore) loadedPages + PREFETCH_MAX_PAGES else loadedPages,
         ready = !state.loading && !state.loadingMore && state.loadMoreError == null &&
             !state.loggedOut && state.items.isNotEmpty(),
         fetchPage = { page ->
@@ -438,9 +439,29 @@ fun PixivBookmarksContent(
         R.string.pixiv_bookmark_load_failed
     }
     val filterActive = ui.tag.isNotBlank() || ui.bm.isNotBlank()
+    val gridState = rememberLazyGridState()
+    val tail = rememberLazyGridTail(gridState)
+    AutoLoadMoreEffect(
+        tail = tail,
+        resetKey = listOf(
+            ui.kind,
+            ui.tag,
+            ui.order,
+            ui.bm,
+            ui.items.firstOrNull()?.let { "${it.source}|${it.id}" },
+        ),
+        lastItemKey = ui.items.lastOrNull()?.let { "${it.source}|${it.id}" },
+        hasMore = ui.hasMore,
+        loading = ui.loading,
+        loadingMore = ui.loadingMore,
+        hasError = ui.error != null || ui.loadMoreError != null,
+        enabled = !ui.loggedOut,
+        onLoadMore = onLoadMore,
+    )
     LazyVerticalGrid(
         columns = GridCells.Fixed(2),
         modifier = modifier.fillMaxSize(),
+        state = gridState,
         contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 2.dp, bottom = 24.dp),
         horizontalArrangement = Arrangement.spacedBy(10.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -510,7 +531,7 @@ fun PixivBookmarksContent(
                         status = workStates.badgeFor(item),
                     )
                 }
-                if (ui.hasMore || ui.loadMoreError != null) {
+                if (ui.loadingMore || ui.loadMoreError != null) {
                     item(key = "load_more", span = { GridItemSpan(maxLineSpan) }) {
                         PixivLoadMoreFooter(
                             loadingMore = ui.loadingMore,
@@ -532,7 +553,7 @@ fun PixivBookmarksContent(
                         status = workStates.badgeFor(item),
                     )
                 }
-                if (ui.hasMore || ui.loadMoreError != null) {
+                if (ui.loadingMore || ui.loadMoreError != null) {
                     item(key = "load_more", span = { GridItemSpan(maxLineSpan) }) {
                         PixivLoadMoreFooter(
                             loadingMore = ui.loadingMore,
@@ -897,15 +918,15 @@ internal fun PixivLoadMoreFooter(
                 textAlign = TextAlign.Center,
             )
         }
-        if (hasMore) {
-            OutlinedButton(onClick = onLoadMore, enabled = !loadingMore) {
-                if (loadingMore) {
-                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                    Spacer(Modifier.width(6.dp))
-                    Text(stringResource(R.string.pixiv_search_loading_more), maxLines = 1)
-                } else {
-                    Text(stringResource(R.string.pixiv_search_load_more), maxLines = 1)
-                }
+        if (loadingMore) {
+            OutlinedButton(onClick = {}, enabled = false) {
+                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                Spacer(Modifier.width(6.dp))
+                Text(stringResource(R.string.pixiv_search_loading_more), maxLines = 1)
+            }
+        } else if (errorText != null && hasMore) {
+            OutlinedButton(onClick = onLoadMore) {
+                Text(stringResource(R.string.btn_retry), maxLines = 1)
             }
         }
     }

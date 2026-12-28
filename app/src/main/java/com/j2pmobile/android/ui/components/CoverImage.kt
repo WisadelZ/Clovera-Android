@@ -53,17 +53,17 @@ import java.net.Proxy
 import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
 
-/** 封面取图的全局并发闸：可见封面与空闲预取共用，避免一次涌出几十个请求被 CDN 限流。 */
+/** 可见封面并发闸（2026-12-28 第四轮口径：12）。 */
 private const val COVER_CONCURRENCY = 12
 
-/** 头像单独一条并发闸（不跟大封面抢名额）。 */
+/** 头像单独一条并发闸（不跟大封面抢名额，6）。 */
 private const val AVATAR_CONCURRENCY = 6
 
-/** 空闲预取封面再收一道闸：保证它不会挤占可见封面的名额（可见的必须优先出图）。 */
-private const val PREFETCH_COVER_CONCURRENCY = 4
+/** 空闲预取封面再收一道闸（2026-12-28 第四轮口径：4 → 8）：与可见封面 / 头像各自独立，不挤占可见名额。 */
+private const val PREFETCH_COVER_CONCURRENCY = 8
 
-/** 全局图片并发上限（封面 + 头像 + 预取合计 ≤16，口径见调查文档 §三16）。 */
-private const val IMAGE_CONCURRENCY = 16
+/** 全局图片并发上限（可见封面 12 + 头像 6 + 预取 8 各自受闸，合计仍 ≤ 20）。 */
+private const val IMAGE_CONCURRENCY = 20
 
 private val coverGate = Semaphore(COVER_CONCURRENCY)
 private val avatarGate = Semaphore(AVATAR_CONCURRENCY)
@@ -241,18 +241,17 @@ private fun fetchThroughHttp(url: String, proxy: Proxy?, headers: Map<String, St
 }
 
 /**
- * 空闲预取：把一张封面提前取进缓存（列表页「屏幕静止时往下多取几页」用）。
+ * 空闲预取：把一张封面提前取进缓存（列表页「屏幕静止时往下多取几页」/ 主页首屏预热用）。
  *
- * 走**预取专用闸**（并发 4）并受全局图片闸（≤16）约束；失败静默（封面只是点缀）。
+ * 走**预取专用闸**（并发 8）并受全局图片闸（≤20）约束；与可见封面（12）/ 头像（6）各自独立受闸，
+ * 不挤占可见封面名额；失败静默（封面只是点缀）。
  */
 suspend fun warmCover(url: String, maxWidthPx: Int = 512) {
     if (url.isEmpty() || CoverCache.get(url, maxWidthPx) != null) return
     prefetchCoverGate.withPermit {
         if (CoverCache.get(url, maxWidthPx) != null) return@withPermit
         imageGate.withPermit {
-            coverGate.withPermit {
-                loadCoverBitmap(url, maxWidthPx, avatar = false)
-            }
+            loadCoverBitmap(url, maxWidthPx, avatar = false)
         }
     }
 }
@@ -286,7 +285,7 @@ fun CoverImage(
 
     LaunchedEffect(url, maxWidthPx) {
         if (url.isNotEmpty() && bitmap == null) {
-            // 头像走独立并发闸，避免排在大封面后面等待；全部再受全局图片闸（≤16）约束
+            // 头像走独立并发闸，避免排在大封面后面等待；全部再受全局图片闸（≤20）约束
             val loaded = imageGate.withPermit {
                 if (avatar) {
                     avatarGate.withPermit { loadCoverBitmap(url, maxWidthPx, avatar = true) }

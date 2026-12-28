@@ -40,6 +40,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -47,6 +48,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -65,6 +67,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.j2pmobile.android.ApiBridge
@@ -88,6 +91,7 @@ import java.io.File
 enum class SettingsCategory(@StringRes val titleRes: Int) {
     GENERAL(R.string.settings_category_general),
     ACCOUNT_PLATFORM(R.string.settings_category_account_platform),
+    NETWORK(R.string.settings_category_network),
     DATA_BACKUP(R.string.settings_category_data_backup),
     STORAGE(R.string.settings_category_storage),
     UPDATE(R.string.section_update),
@@ -97,10 +101,11 @@ enum class SettingsCategory(@StringRes val titleRes: Int) {
 /**
  * 设置页（从账号页右上角的小齿轮进入，无独立按钮）。
  *
- * 信息架构（第二轮反馈第三批）：
- * - 设置首页为 6 类分类卡片（通用 / 账号与平台 / 数据与备份 / 存储 / 软件更新 / 关于）；
+ * 信息架构（第二轮反馈第三批；第四轮反馈 H10-2 新增「网络」分类）：
+ * - 设置首页为 7 类分类卡片（通用 / 账号与平台 / 网络 / 数据与备份 / 存储 / 软件更新 / 关于）；
  * - 点卡片进入二级分类页，该类条目在同一张卡片内用 `HorizontalDivider` 分隔；
- * - 「账号与平台」内部再按平台分组：禁漫（JM） / Pixiv，SFW 拦截弹窗可直达该分类。
+ * - 「账号与平台」内部再按平台分组：禁漫（JM） / Pixiv，SFW 拦截弹窗可直达该分类；
+ * - 「网络」放内容请求的 HTTP / SOCKS5 代理设置（保存即时生效，测试连接只测已保存配置）。
  *
  * 安卓端差异：
  * - 配置导入导出走 **SAF**（`CreateDocument` / `OpenDocument`）：拿到的是
@@ -127,7 +132,7 @@ fun SettingsScreen(
     /** Pixiv 安全模式（SFW）开关状态（由 AppShell 持有并持久化到 providers.pixiv.sfw）。 */
     sfwEnabled: Boolean = false,
     onSfwToggle: ((Boolean) -> Unit)? = null,
-    /** 当前打开的二级分类；null 显示设置首页 6 类分类卡片。 */
+    /** 当前打开的二级分类；null 显示设置首页 7 类分类卡片。 */
     category: SettingsCategory? = null,
     onCategoryChange: (SettingsCategory?) -> Unit = {},
     /** 预览用：false 时不联网（跳过配置 / 资源版本的组合期读取）。 */
@@ -144,6 +149,14 @@ fun SettingsScreen(
     var autoUpdate by remember { mutableStateOf(false) }
     var previewPages by remember { mutableStateOf(true) }
     var imageDiskCacheMb by remember { mutableStateOf(DEFAULT_IMAGE_DISK_CACHE_MB) }
+
+    // 网络代理表单（默认值对齐 core/config.py 的 network.proxy）
+    var proxyEnabled by remember { mutableStateOf(false) }
+    var proxyType by remember { mutableStateOf(PROXY_TYPE_HTTP) }
+    var proxyHost by remember { mutableStateOf(DEFAULT_PROXY_HOST) }
+    var proxyPortText by remember { mutableStateOf(DEFAULT_PROXY_PORT.toString()) }
+    /** 最近一次加载 / 保存成功的端口：关闭代理且输入框端口不合法时沿用它。 */
+    var proxyPort by remember { mutableStateOf(DEFAULT_PROXY_PORT) }
 
     var statusRes by remember { mutableStateOf(R.string.status_ready) }
     var statusArg by remember { mutableStateOf<String?>(null) }
@@ -188,7 +201,8 @@ fun SettingsScreen(
             return@LaunchedEffect
         }
         configPath = result.optString("config_path")
-        val app = result.optJSONObject("config")?.optJSONObject("app")
+        val config = result.optJSONObject("config")
+        val app = config?.optJSONObject("app")
         if (app != null) {
             downloadDir = app.optString("download_dir")
             toPdf = app.optBoolean("to_pdf", false)
@@ -197,7 +211,28 @@ fun SettingsScreen(
             autoUpdate = app.optBoolean("auto_update", false)
             previewPages = app.optBoolean("preview_pages", true)
         }
-        val cachedMb = result.optJSONObject("config")
+        val proxy = config?.optJSONObject("network")?.optJSONObject("proxy")
+        if (proxy != null) {
+            proxyEnabled = proxy.optBoolean("enabled", false)
+            proxyType = if (
+                proxy.optString("type").trim().lowercase() == PROXY_TYPE_SOCKS5
+            ) {
+                PROXY_TYPE_SOCKS5
+            } else {
+                PROXY_TYPE_HTTP
+            }
+            proxyHost = proxy.optString("host", DEFAULT_PROXY_HOST)
+            val loadedPort = when (val rawPort = proxy.opt("port")) {
+                is Number -> rawPort.toInt()
+                is String -> rawPort.trim().toIntOrNull()
+                else -> null
+            }
+            if (loadedPort != null && loadedPort in 1..65535) {
+                proxyPort = loadedPort
+                proxyPortText = loadedPort.toString()
+            }
+        }
+        val cachedMb = config
             ?.optJSONObject("providers")
             ?.optJSONObject("pixiv")
             ?.optJSONObject("cache")
@@ -493,6 +528,73 @@ fun SettingsScreen(
         }
     }
 
+    // ---- 网络代理（H10-2）：保存写 network.proxy；测试连接只测已保存配置，不保存表单 ----
+    val saveProxy: () -> Unit = {
+        val host = proxyHost.trim()
+        val type = if (proxyType == PROXY_TYPE_SOCKS5) PROXY_TYPE_SOCKS5 else PROXY_TYPE_HTTP
+        val enabled = proxyEnabled
+        val validPort = proxyPortText.trim().toIntOrNull()?.takeIf { it in 1..65535 }
+        val hostValid = host.isNotEmpty() &&
+            !host.contains("://") &&
+            !host.contains('/') &&
+            !host.contains('@') &&
+            host.none { it.isWhitespace() }
+        if (enabled && !hostValid) {
+            setStatus(R.string.settings_proxy_invalid_host, StatusKind.ERR)
+        } else if (enabled && validPort == null) {
+            setStatus(R.string.settings_proxy_invalid_port, StatusKind.ERR)
+        } else {
+            // 关闭代理时不校验地址 / 端口：端口能解析就用输入值，否则沿用上次保存值
+            val port = validPort ?: proxyPort
+            val patch = JSONObject().put(
+                "network",
+                JSONObject().put(
+                    "proxy",
+                    JSONObject()
+                        .put("enabled", enabled)
+                        .put("type", type)
+                        .put("host", host)
+                        .put("port", port),
+                ),
+            )
+            scope.launch {
+                val result = ApiBridge.updateConfig(patch)
+                if (!result.optBoolean("ok")) {
+                    setStatus(
+                        R.string.status_error_hint,
+                        StatusKind.ERR,
+                        result.optString("error"),
+                    )
+                    return@launch
+                }
+                proxyEnabled = enabled
+                proxyType = type
+                proxyHost = host
+                proxyPort = port
+                proxyPortText = port.toString()
+                setStatus(R.string.status_proxy_saved, StatusKind.OK)
+            }
+        }
+    }
+
+    val testProxy: () -> Unit = {
+        scope.launch {
+            when (val result = ApiBridge.proxyTest()) {
+                is ApiResult.Ok -> {
+                    val value = result.value
+                    if (value.ok) {
+                        setStatus(R.string.status_proxy_test_ok, StatusKind.OK, value.message)
+                    } else {
+                        setStatus(R.string.status_proxy_test_failed, StatusKind.ERR, value.message)
+                    }
+                }
+
+                is ApiResult.Err ->
+                    setStatus(R.string.status_error_hint, StatusKind.ERR, result.message)
+            }
+        }
+    }
+
     val openCategory = category
     Column(
         modifier = Modifier
@@ -523,6 +625,21 @@ fun SettingsScreen(
                                 onPreviewChange = setPreviewPages,
                                 sfwEnabled = sfwEnabled,
                                 onSfwToggle = onSfwToggle,
+                            )
+                        }
+
+                        SettingsCategory.NETWORK -> {
+                            NetworkSection(
+                                enabled = proxyEnabled,
+                                onEnabledChange = { proxyEnabled = it },
+                                protocol = proxyType,
+                                onProtocolChange = { proxyType = it },
+                                host = proxyHost,
+                                onHostChange = { proxyHost = it },
+                                port = proxyPortText,
+                                onPortChange = { proxyPortText = it },
+                                onSave = saveProxy,
+                                onTest = testProxy,
                             )
                         }
 
@@ -756,6 +873,83 @@ private fun AccountPlatformSection(
     }
 }
 
+/** 网络代理：内容请求的 HTTP / SOCKS5 代理设置（保存即时生效，测试连接只测已保存配置）。 */
+@Composable
+private fun NetworkSection(
+    enabled: Boolean,
+    onEnabledChange: (Boolean) -> Unit,
+    protocol: String,
+    onProtocolChange: (String) -> Unit,
+    host: String,
+    onHostChange: (String) -> Unit,
+    port: String,
+    onPortChange: (String) -> Unit,
+    onSave: () -> Unit,
+    onTest: () -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+            text = stringResource(R.string.settings_proxy_group),
+            style = MaterialTheme.typography.titleSmall,
+            color = MaterialTheme.colorScheme.primary,
+        )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = stringResource(R.string.settings_proxy_enabled),
+                style = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier.weight(1f),
+            )
+            Spacer(Modifier.width(12.dp))
+            Switch(checked = enabled, onCheckedChange = onEnabledChange)
+        }
+        Text(
+            text = stringResource(R.string.settings_proxy_protocol),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            ChoiceButton(
+                text = "HTTP",
+                selected = protocol == PROXY_TYPE_HTTP,
+                onClick = { onProtocolChange(PROXY_TYPE_HTTP) },
+            )
+            ChoiceButton(
+                text = "SOCKS5",
+                selected = protocol == PROXY_TYPE_SOCKS5,
+                onClick = { onProtocolChange(PROXY_TYPE_SOCKS5) },
+            )
+        }
+        OutlinedTextField(
+            value = host,
+            onValueChange = onHostChange,
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text(stringResource(R.string.settings_proxy_host)) },
+            singleLine = true,
+        )
+        OutlinedTextField(
+            value = port,
+            onValueChange = onPortChange,
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text(stringResource(R.string.settings_proxy_port)) },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(onClick = onSave, modifier = Modifier.weight(1f)) {
+                Text(stringResource(R.string.settings_proxy_save), maxLines = 1)
+            }
+            OutlinedButton(onClick = onTest, modifier = Modifier.weight(1f)) {
+                Text(stringResource(R.string.settings_proxy_test), maxLines = 1)
+            }
+        }
+        Text(
+            text = stringResource(R.string.settings_proxy_note),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
 @Composable
 private fun DataBackupSection(
     configPath: String,
@@ -966,6 +1160,12 @@ private fun AboutRow(label: String, value: String, onClick: (() -> Unit)? = null
         )
     }
 }
+
+/** 网络代理默认值（对齐 core/config.py 的 network.proxy 与 core/net.py:proxy_target）。 */
+private const val PROXY_TYPE_HTTP = "http"
+private const val PROXY_TYPE_SOCKS5 = "socks5"
+private const val DEFAULT_PROXY_HOST = "127.0.0.1"
+private const val DEFAULT_PROXY_PORT = 7890
 
 private fun themeLabelRes(mode: String): Int = when (mode) {
     ThemeMode.LIGHT -> R.string.theme_light

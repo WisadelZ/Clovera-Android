@@ -148,15 +148,15 @@ class AccountState {
     var previewError by mutableStateOf<String?>(null)
     var favoritesExpanded by mutableStateOf(true)
 
-    // ---- tag 收藏预览（本地存储，与账号无关；null = 还没取过）
+    // ---- tag 收藏预览（本地存储，与账号无关；null = 还没取过；四卡默认折叠，2026-12-28 第四轮反馈）
     var tagPreview by mutableStateOf<List<TagItem>?>(null)
     var tagPreviewError by mutableStateOf<String?>(null)
-    var tagsExpanded by mutableStateOf(true)
+    var tagsExpanded by mutableStateOf(false)
 
     // ---- 浏览历史预览（本地存储，与账号无关；null = 还没取过）
     var historyPreview by mutableStateOf<List<AlbumItem>?>(null)
     var historyPreviewError by mutableStateOf<String?>(null)
-    var historyExpanded by mutableStateOf(true)
+    var historyExpanded by mutableStateOf(false)
 
     // ---- 继续阅读 / 待读预览（Task 2.17；折叠菜单默认收起，展开前 4 条 2×2）
     var continuePreview by mutableStateOf<List<ShelfItem>?>(null)
@@ -185,7 +185,7 @@ class AccountState {
 /**
  * 账号中心主屏（Task 3.5 统一账号中心）：
  * - 「来源账号」分组：JMComic / Pixiv 来源摘要卡（整卡可点，进对应来源详情）+「规划中」占位卡；
- * - 「本地数据（跨来源统一）」分组：沿用既有四组折叠预览（标签收藏 / 浏览历史 / 继续阅读 / 待读）；
+ * - 「本地记录」分组：沿用既有四组折叠预览（标签收藏 / 浏览历史 / 继续阅读 / 待读），四卡默认折叠（2026-12-28 第四轮反馈）；
  * - 顶部不加提示条、底部不加说明（2026-12-25 裁决）；
  * - Pixiv 卡进主屏即联网校验登录态，联网失败退回本地记录展示（2026-12-25 裁决）。
  */
@@ -365,7 +365,7 @@ fun AccountScreen(
 }
 
 /**
- * 账号中心主屏无状态界面（Task 3.5）：来源摘要卡 + 本地数据四组折叠预览。
+ * 账号中心主屏无状态界面（Task 3.5）：来源摘要卡 + 本地记录四组折叠预览。
  * 供 [AccountScreen] 真状态调用，也供预览测试注入假数据直接出图。
  */
 @Composable
@@ -658,7 +658,7 @@ private fun SourceAvatar(url: String) {
     }
 }
 
-/** 账号中心分组标题（「来源账号」/「本地数据（跨来源统一）」）。 */
+/** 账号中心分组标题（「来源账号」/「本地记录」）。 */
 @Composable
 private fun AccountGroupTitle(text: String) {
     Text(
