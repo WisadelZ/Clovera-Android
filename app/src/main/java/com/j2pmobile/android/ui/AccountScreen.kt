@@ -1309,38 +1309,32 @@ private fun FavoritesSection(
     onOpenFavorites: () -> Unit,
     onOpenAlbum: (AlbumItem) -> Unit,
 ) {
-    Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        CollapsibleHeader(
-            titleRes = R.string.favorite_title,
-            expanded = expanded,
-            onToggleExpanded = onToggleExpanded,
-            onViewMore = onOpenFavorites,
-        )
-        // 收起时不去读 items / error：那两个状态变化时就不必重排这一段
-        if (expanded) {
-            CollapsibleBody {
-                when {
-                    error != null -> Text(
-                        text = stringResource(R.string.favorite_load_failed, error),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error,
-                    )
+    CollapsibleCard(
+        titleRes = R.string.favorite_title,
+        expanded = expanded,
+        onToggleExpanded = onToggleExpanded,
+        onViewMore = onOpenFavorites,
+    ) {
+        when {
+            error != null -> Text(
+                text = stringResource(R.string.favorite_load_failed, error),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+            )
 
-                    items == null -> Text(
-                        text = stringResource(R.string.favorite_loading),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+            items == null -> Text(
+                text = stringResource(R.string.favorite_loading),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
 
-                    items.isEmpty() -> Text(
-                        text = stringResource(R.string.favorite_empty),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+            items.isEmpty() -> Text(
+                text = stringResource(R.string.favorite_empty),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
 
-                    else -> AlbumGridRows(items = items, onOpen = onOpenAlbum)
-                }
-            }
+            else -> AlbumGridRows(items = items, onOpen = onOpenAlbum)
         }
     }
 }
@@ -1385,42 +1379,37 @@ internal fun TagFavoritesSection(
     onOpenPixivTagSearch: (String) -> Unit,
 ) {
     var choiceTag by remember { mutableStateOf<String?>(null) }
-    Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        CollapsibleHeader(
-            titleRes = R.string.tag_favorite_title,
-            expanded = expanded,
-            onToggleExpanded = onToggleExpanded,
-            onViewMore = onOpenTagFavorites,
-        )
-        if (expanded) {
-            CollapsibleBody {
-                when {
-                    error != null -> Text(
-                        text = stringResource(R.string.tag_favorite_load_failed, error),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error,
-                    )
+    CollapsibleCard(
+        titleRes = R.string.tag_favorite_title,
+        expanded = expanded,
+        onToggleExpanded = onToggleExpanded,
+        onViewMore = onOpenTagFavorites,
+    ) {
+        when {
+            error != null -> Text(
+                text = stringResource(R.string.tag_favorite_load_failed, error),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+            )
 
-                    items == null -> Text(
-                        text = stringResource(R.string.tag_favorite_loading),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+            items == null -> Text(
+                text = stringResource(R.string.tag_favorite_loading),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
 
-                    items.isEmpty() -> Text(
-                        text = stringResource(R.string.tag_favorite_empty),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+            items.isEmpty() -> Text(
+                text = stringResource(R.string.tag_favorite_empty),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
 
-                    else -> FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        items.forEach { item ->
-                            TagPreviewChip(text = item.name, onClick = { choiceTag = item.name })
-                        }
-                    }
+            else -> FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                items.forEach { item ->
+                    TagPreviewChip(text = item.name, onClick = { choiceTag = item.name })
                 }
             }
         }
@@ -1451,37 +1440,32 @@ private fun HistorySection(
     onOpenHistory: () -> Unit,
     onOpenAlbum: (AlbumItem) -> Unit,
 ) {
-    Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        CollapsibleHeader(
-            titleRes = R.string.history_title,
-            expanded = expanded,
-            onToggleExpanded = onToggleExpanded,
-            onViewMore = onOpenHistory,
-        )
-        if (expanded) {
-            CollapsibleBody {
-                when {
-                    error != null -> Text(
-                        text = stringResource(R.string.history_load_failed, error),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error,
-                    )
+    CollapsibleCard(
+        titleRes = R.string.history_title,
+        expanded = expanded,
+        onToggleExpanded = onToggleExpanded,
+        onViewMore = onOpenHistory,
+    ) {
+        when {
+            error != null -> Text(
+                text = stringResource(R.string.history_load_failed, error),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+            )
 
-                    items == null -> Text(
-                        text = stringResource(R.string.history_loading),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+            items == null -> Text(
+                text = stringResource(R.string.history_loading),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
 
-                    items.isEmpty() -> Text(
-                        text = stringResource(R.string.history_empty),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+            items.isEmpty() -> Text(
+                text = stringResource(R.string.history_empty),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
 
-                    else -> AlbumGridRows(items = items, onOpen = onOpenAlbum)
-                }
-            }
+            else -> AlbumGridRows(items = items, onOpen = onOpenAlbum)
         }
     }
 }
@@ -1504,105 +1488,53 @@ internal fun ShelfPreviewSection(
     onOpenItem: (ShelfItem) -> Unit,
     onRemoveItem: (ShelfItem) -> Unit,
 ) {
-    Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        CollapsibleHeader(
-            titleRes = titleRes,
-            expanded = expanded,
-            onToggleExpanded = onToggleExpanded,
-            onViewMore = onViewMore,
-        )
-        if (expanded) {
-            CollapsibleBody {
-                when {
-                    error != null -> Text(
-                        text = stringResource(errorTemplateRes, error),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error,
-                    )
+    CollapsibleCard(
+        titleRes = titleRes,
+        expanded = expanded,
+        onToggleExpanded = onToggleExpanded,
+        onViewMore = onViewMore,
+    ) {
+        when {
+            error != null -> Text(
+                text = stringResource(errorTemplateRes, error),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+            )
 
-                    items == null -> Text(
-                        text = stringResource(loadingRes),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+            items == null -> Text(
+                text = stringResource(loadingRes),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
 
-                    items.isEmpty() -> Text(
-                        text = stringResource(emptyRes),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+            items.isEmpty() -> Text(
+                text = stringResource(emptyRes),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
 
-                    else -> ShelfGridRows(
-                        items = items,
-                        onOpen = onOpenItem,
-                        onRemove = onRemoveItem,
-                    )
-                }
-            }
+            else -> ShelfGridRows(
+                items = items,
+                onOpen = onOpenItem,
+                onRemove = onRemoveItem,
+            )
         }
     }
 }
 
 /**
- * 折叠菜单标题行（卡片样式，参考原画师订阅入口卡片）：
+ * 折叠菜单单卡（第三轮主人裁决：标题与展开内容共用同一张卡片，不加分隔线）：
  * 12dp 圆角 + surface 底 + 1dp outlineVariant 边框，整行可点开合；
- * 右侧「查看更多」常驻固定位置，点击直达完整页。
+ * 右侧「查看更多」常驻固定位置，点击直达完整页；展开时内容放在同一卡片内标题下方。
  */
 @Composable
-private fun CollapsibleHeader(
+private fun CollapsibleCard(
     titleRes: Int,
     expanded: Boolean,
     onToggleExpanded: () -> Unit,
     onViewMore: () -> Unit,
+    content: @Composable () -> Unit,
 ) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = 52.dp)
-            .clip(RoundedCornerShape(12.dp))
-            .background(MaterialTheme.colorScheme.surface)
-            .border(
-                1.dp,
-                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
-                RoundedCornerShape(12.dp),
-            ),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Row(
-            modifier = Modifier
-                .weight(1f)
-                .heightIn(min = 52.dp)
-                .clickable(onClick = onToggleExpanded)
-                .padding(horizontal = 12.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Icon(
-                painter = painterResource(R.drawable.ic_arrow_drop_down),
-                contentDescription = null,
-                modifier = Modifier.rotate(if (expanded) 180f else 0f),
-            )
-            Spacer(Modifier.width(4.dp))
-            Text(text = stringResource(titleRes), style = MaterialTheme.typography.titleMedium)
-        }
-        TextButton(
-            onClick = onViewMore,
-            modifier = Modifier
-                .heightIn(min = 48.dp)
-                .padding(end = 4.dp),
-        ) {
-            Text(stringResource(R.string.btn_view_more))
-            Icon(
-                painter = painterResource(R.drawable.ic_chevron_right),
-                contentDescription = null,
-                modifier = Modifier.size(18.dp),
-            )
-        }
-    }
-}
-
-/** 折叠展开内容的紧邻子卡：与标题卡同样式，内边距 12dp，内容用 8dp 间距排布。 */
-@Composable
-private fun CollapsibleBody(content: @Composable () -> Unit) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(12.dp),
@@ -1610,11 +1542,49 @@ private fun CollapsibleBody(content: @Composable () -> Unit) {
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
         tonalElevation = 0.dp,
     ) {
-        Column(
-            modifier = Modifier.padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            content()
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 52.dp)
+                        .clickable(onClick = onToggleExpanded)
+                        .padding(horizontal = 12.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_arrow_drop_down),
+                        contentDescription = null,
+                        modifier = Modifier.rotate(if (expanded) 180f else 0f),
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(text = stringResource(titleRes), style = MaterialTheme.typography.titleMedium)
+                }
+                TextButton(
+                    onClick = onViewMore,
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .padding(end = 4.dp),
+                ) {
+                    Text(stringResource(R.string.btn_view_more))
+                    Icon(
+                        painter = painterResource(R.drawable.ic_chevron_right),
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+            if (expanded) {
+                Column(
+                    modifier = Modifier.padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    content()
+                }
+            }
         }
     }
 }

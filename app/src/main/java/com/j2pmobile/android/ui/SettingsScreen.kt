@@ -513,14 +513,14 @@ fun SettingsScreen(
                             AppearanceSection(themeMode = themeMode, onPickTheme = pickTheme)
                             HorizontalDivider()
                             LanguageSection(onPickLanguage = pickLanguage)
-                            HorizontalDivider()
-                            BrowseSection(previewPages = previewPages, onPreviewChange = setPreviewPages)
                         }
 
                         SettingsCategory.ACCOUNT_PLATFORM -> {
                             AccountPlatformSection(
                                 autoLogin = autoLogin,
                                 onAutoLoginChange = setAutoLogin,
+                                previewPages = previewPages,
+                                onPreviewChange = setPreviewPages,
                                 sfwEnabled = sfwEnabled,
                                 onSfwToggle = onSfwToggle,
                             )
@@ -686,23 +686,13 @@ private fun LanguageSection(onPickLanguage: (String) -> Unit) {
     }
 }
 
-@Composable
-private fun BrowseSection(previewPages: Boolean, onPreviewChange: (Boolean) -> Unit) {
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        SectionHeader(R.string.section_browse, R.string.desc_browse)
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(stringResource(R.string.switch_preview_pages), maxLines = 1)
-            Spacer(Modifier.width(12.dp))
-            Switch(checked = previewPages, onCheckedChange = onPreviewChange)
-        }
-    }
-}
-
-/** 账号与平台：内部按平台分组（禁漫 JM / Pixiv）。 */
+/** 账号与平台：内部按平台分组（JM / Pixiv）。 */
 @Composable
 private fun AccountPlatformSection(
     autoLogin: Boolean,
     onAutoLoginChange: (Boolean) -> Unit,
+    previewPages: Boolean,
+    onPreviewChange: (Boolean) -> Unit,
     sfwEnabled: Boolean,
     onSfwToggle: ((Boolean) -> Unit)?,
 ) {
@@ -721,6 +711,20 @@ private fun AccountPlatformSection(
             Spacer(Modifier.width(12.dp))
             Switch(checked = autoLogin, onCheckedChange = onAutoLoginChange)
         }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = stringResource(R.string.switch_preview_pages),
+                style = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier.weight(1f),
+            )
+            Spacer(Modifier.width(12.dp))
+            Switch(checked = previewPages, onCheckedChange = onPreviewChange)
+        }
+        Text(
+            text = stringResource(R.string.desc_browse),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
         Text(
             text = stringResource(R.string.desc_account_settings),
             style = MaterialTheme.typography.bodySmall,

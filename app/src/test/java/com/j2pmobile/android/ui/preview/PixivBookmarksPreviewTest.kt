@@ -163,9 +163,8 @@ class PixivBookmarksPreviewTest {
                 PixivBookmarksUiState(
                     kind = MediaKind.ILLUST,
                     tag = "オリジナル",
-                    workTag = "风景",
                     order = "oldest",
-                    period = "custom",
+                    bm = "202609",
                     tags = tags(),
                     items = illusts(4),
                     total = 4,

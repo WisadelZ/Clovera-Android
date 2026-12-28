@@ -636,7 +636,19 @@ data class UserProfile(
     val gender: String = "",
     val birthDay: String = "",
     val job: String = "",
+    val workThumbs: List<UserWorkThumb> = emptyList(),
     val extra: Map<String, Any> = emptyMap(),
+)
+
+/** 关注 / 粉丝列表行内嵌作品缩略图（`illusts` 优先、`novels` 补齐，最多 4 条）。 */
+data class UserWorkThumb(
+    val id: String = "",
+    val kind: String = "illust",
+    val title: String = "",
+    val url: String = "",
+    val r18: Boolean = false,
+    val pageCount: Int = 0,
+    val illustType: Int? = null,
 )
 
 /** 作品列表块（带总数）。 */
@@ -857,10 +869,23 @@ data class PixivArtistTag(
     val count: Int = 0,
 )
 
-/** 服务端书签标签 / 作品标签候选（Task 3.7）。 */
+/** 服务端书签标签（Task 3.7）。 */
 data class PixivBookmarkTag(
     val tag: String,
     val count: Int = 0,
+)
+
+/** 官方「しおり」书签条目（2026-12-28 实测校准：`/novel/marker_all.php`）。 */
+data class PixivNovelMarker(
+    val novelId: String = "",
+    val title: String = "",
+    val seriesTitle: String = "",
+    val seriesId: String = "",
+    val coverUrl: String = "",
+    val charCount: Int = 0,
+    val authorId: String = "",
+    val markerId: String = "",
+    val tt: String = "",
 )
 
 /** 服务端书签一页（Task 3.7；与 ArtistWorksPageData 同构的 offset 分页）。 */
@@ -871,9 +896,8 @@ data class PixivBookmarkPageData(
     val limit: Int = 24,
     val hasMore: Boolean = false,
     val tag: String = "",
-    val workTag: String = "",
     val order: String = "latest",
-    val period: String = "all",
+    val bm: String = "",
 )
 
 data class PixivArtistLatestData(
@@ -2598,21 +2622,18 @@ object ApiBridge {
     /**
      * 服务端书签分页（Task 3.7）：`/ajax/user/{self}/illusts|novels/bookmarks`。
      * [kind] 插画/漫画传 `illust`、小说传 `novel`；[order] `latest` / `oldest`；
-     * [period] `all` / `week` / `month` / `custom`（custom 用 [startDate]/[endDate] `YYYY-MM-DD`）。
+     * [bm] 官方收藏时间筛选 `YYYYMM`（空串=不限）。
      */
     suspend fun pixivBookmarks(
         kind: String,
         tag: String = "",
         offset: Int = 0,
         limit: Int = 24,
-        workTag: String = "",
         order: String = "latest",
-        period: String = "all",
-        startDate: String = "",
-        endDate: String = "",
+        bm: String = "",
     ): ApiResult<PixivBookmarkPageData> = withContext(Dispatchers.IO) {
         val result = PythonBridge.call(
-            "pixiv_bookmarks", kind, tag, offset, limit, workTag, order, period, startDate, endDate,
+            "pixiv_bookmarks", kind, tag, offset, limit, order, bm,
         )
         if (!result.optBoolean("ok")) return@withContext result.toErr("pixiv")
         ApiResult.Ok(result.toPixivBookmarkPageData())
@@ -2626,15 +2647,48 @@ object ApiBridge {
             ApiResult.Ok(result.optJSONArray("tags").toPixivBookmarkTags())
         }
 
-    /** 书签作品标签候选（Task 3.7）：`/ajax/user/{self}/bookmarks/illusts|novels/work_tags?word=`。 */
-    suspend fun pixivBookmarkWorkTags(
-        kind: String,
-        word: String = "",
-    ): ApiResult<List<PixivBookmarkTag>> = withContext(Dispatchers.IO) {
-        val result = PythonBridge.call("pixiv_bookmark_work_tags", kind, word)
+    /** 官方「しおり」书签列表（需登录）：`GET /novel/marker_all.php`（2026-12-28 实测校准）。 */
+    suspend fun pixivNovelMarkers(): ApiResult<List<PixivNovelMarker>> = withContext(Dispatchers.IO) {
+        val result = PythonBridge.call("pixiv_novel_markers")
         if (!result.optBoolean("ok")) return@withContext result.toErr("pixiv")
-        ApiResult.Ok(result.optJSONArray("tags").toPixivBookmarkTags())
+        val arr = result.optJSONArray("items") ?: return@withContext ApiResult.Ok(emptyList())
+        val out = ArrayList<PixivNovelMarker>(arr.length())
+        for (index in 0 until arr.length()) {
+            val row = arr.optJSONObject(index) ?: continue
+            val novelId = row.optString("novel_id").ifEmpty { row.optString("id") }
+            if (novelId.isBlank()) continue
+            out.add(
+                PixivNovelMarker(
+                    novelId = novelId,
+                    title = row.optString("title"),
+                    seriesTitle = row.optString("series_title"),
+                    seriesId = row.optString("series_id"),
+                    coverUrl = row.optString("cover_url"),
+                    charCount = row.optInt("char_count"),
+                    authorId = row.optString("author_id"),
+                    markerId = row.optString("marker_id").ifEmpty { novelId },
+                    tt = row.optString("tt"),
+                )
+            )
+        }
+        ApiResult.Ok(out)
     }
+
+    /** 新增しおり（需登录）：`POST /novel/rpc_marker.php`（`page` 默认 1）。 */
+    suspend fun pixivNovelMarkerSave(novelId: String, page: Int = 1): ApiResult<Boolean> =
+        withContext(Dispatchers.IO) {
+            val result = PythonBridge.call("pixiv_novel_marker_save", novelId, page)
+            if (!result.optBoolean("ok")) return@withContext result.toErr("pixiv")
+            ApiResult.Ok(result.optBoolean("saved", true))
+        }
+
+    /** 删除しおり（需登录）：页面删除链接参数 `marker_id` + `tt`。 */
+    suspend fun pixivNovelMarkerDelete(markerId: String, tt: String): ApiResult<Boolean> =
+        withContext(Dispatchers.IO) {
+            val result = PythonBridge.call("pixiv_novel_marker_delete", markerId, tt)
+            if (!result.optBoolean("ok")) return@withContext result.toErr("pixiv")
+            ApiResult.Ok(result.optBoolean("deleted", true))
+        }
 
     /**
      * 服务端收藏分页（Task 3.8，候选 Collection 口径，真实口径与结构待登录抓包校准）：
@@ -3801,9 +3855,8 @@ private fun JSONObject.toPixivBookmarkPageData(): PixivBookmarkPageData = PixivB
     limit = optInt("limit", 24),
     hasMore = optBoolean("has_more", false),
     tag = optString("tag"),
-    workTag = optString("work_tag"),
     order = optString("order").ifEmpty { "latest" },
-    period = optString("period").ifEmpty { "all" },
+    bm = optString("bm"),
 )
 
 private fun JSONArray?.toPixivBookmarkTags(): List<PixivBookmarkTag> {
@@ -3878,6 +3931,30 @@ private fun JSONArray?.toArtistTags(): List<PixivArtistTag> {
 
 private fun JSONObject.toUserProfile(): UserProfile {
     val extra = optJSONObject("extra")
+    val workThumbs = ArrayList<UserWorkThumb>()
+    optJSONArray("work_thumbs")?.let { array ->
+        for (index in 0 until array.length()) {
+            val row = array.optJSONObject(index) ?: continue
+            val id = row.optString("id").trim()
+            val url = row.optString("url").trim()
+            if (id.isEmpty() || url.isEmpty()) continue
+            workThumbs.add(
+                UserWorkThumb(
+                    id = id,
+                    kind = row.optString("kind").ifEmpty { "illust" },
+                    title = row.optString("title"),
+                    url = url,
+                    r18 = row.optBoolean("r18", false),
+                    pageCount = row.optInt("page_count"),
+                    illustType = if (row.has("illust_type") && !row.isNull("illust_type")) {
+                        row.optInt("illust_type")
+                    } else {
+                        null
+                    },
+                )
+            )
+        }
+    }
     return UserProfile(
         source = optString("source").ifEmpty { "pixiv" },
         id = optString("id"),
@@ -3896,12 +3973,17 @@ private fun JSONObject.toUserProfile(): UserProfile {
         imageBig = extra?.optString("image_big") ?: "",
         social = extra?.optJSONObject("social")?.toAnyMap() ?: emptyMap(),
         mypixivCount = extra?.optInt("mypixiv_count") ?: 0,
-        followedBack = extra?.optBoolean("followed_back", false) ?: false,
+        followedBack = if (has("followed_back")) {
+            optBoolean("followed_back", false)
+        } else {
+            extra?.optBoolean("followed_back", false) ?: false
+        },
         official = extra?.optBoolean("official", false) ?: false,
         region = extra?.optJSONObject("region")?.toAnyMap() ?: emptyMap(),
         gender = extra?.optString("gender") ?: "",
         birthDay = extra?.optString("birth_day") ?: "",
         job = extra?.optString("job") ?: "",
+        workThumbs = workThumbs,
         extra = extra?.toAnyMap() ?: emptyMap(),
     )
 }

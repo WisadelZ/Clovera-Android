@@ -780,37 +780,16 @@ def _pixiv_uid(client):
     return uid
 
 
-def _bookmark_period_range(period, start_date="", end_date=""):
-    """时间段 → ``(start_date, end_date)``（``YYYY-MM-DD``；all 返回空串）。
-
-    本周 = 本周一至今天、本月 = 本月 1 日至今天、自定义 = 调用方传入；
-    服务端真实时间段参数枚举待登录态抓包校准（Task 3.7）。
-    """
-    import datetime
-    p = str(period or "all").strip().lower()
-    if p in ("", "all"):
-        return "", ""
-    if p == "custom":
-        return str(start_date or "").strip(), str(end_date or "").strip()
-    today = datetime.date.today()
-    if p == "week":
-        start = today - datetime.timedelta(days=today.weekday())
-    elif p == "month":
-        start = today.replace(day=1)
-    else:
-        raise ValueError("不支持的时间段：%s" % period)
-    return start.strftime("%Y-%m-%d"), today.strftime("%Y-%m-%d")
-
-
 def _bookmark_kind_key(kind):
     k = str(kind or "illust").strip().lower()
     return "novels" if k in ("novel", "novels") else "illusts"
 
 
-def pixiv_bookmarks(kind="illust", tag="", offset=0, limit=24, work_tag="",
-                    order="latest", period="all", start_date="", end_date=""):
+def pixiv_bookmarks(kind="illust", tag="", offset=0, limit=24, order="latest", bm=""):
     """服务端书签分页（Task 3.7）：``/ajax/user/{self}/illusts|novels/bookmarks``。
 
+    2026-12-27 登录态实测校准：周期筛选参数为官方 ``bm=YYYYMM``（收藏时间），
+    原自算 ``start_date/end_date`` 被服务端忽略，已移除；``work_tag`` 随作品标签筛选下线不再下发。
     返回与 ``pixiv_artist_works`` 同构（``items/total/offset/limit/has_more/...``）；
     加载到的作品键同时并入服务端已书签本地缓存（供 ``local_work_states`` 的
     ``bookmarked`` 键联动，Task 3.7.3）。
@@ -821,10 +800,12 @@ def pixiv_bookmarks(kind="illust", tag="", offset=0, limit=24, work_tag="",
         k = _bookmark_kind_key(kind)
         order_key = {"latest": "date_d", "oldest": "date_a"}.get(
             str(order or "").strip().lower(), str(order or "").strip())
-        sd, ed = _bookmark_period_range(period, start_date, end_date)
+        bm_text = str(bm or "").strip()
+        if bm_text and not re.match(r"^\d{6}$", bm_text):
+            raise ValueError("收藏时间格式应为 YYYYMM：%s" % bm_text)
         page = client.user_bookmarks(
-            uid, kind=k, tag=tag, offset=offset, limit=limit, work_tag=work_tag,
-            order=order_key, start_date=sd, end_date=ed)
+            uid, kind=k, tag=tag, offset=offset, limit=limit,
+            order=order_key, bm=bm_text)
         payload = _jsonable(page)
         payload["items"] = [_work_json(item) for item in page.items]
         payload["source"] = "pixiv"
@@ -833,11 +814,8 @@ def pixiv_bookmarks(kind="illust", tag="", offset=0, limit=24, work_tag="",
         payload["offset"] = int(extra.get("offset") or offset or 0)
         payload["limit"] = int(extra.get("limit") or limit or 24)
         payload["tag"] = str(extra.get("tag") or tag or "")
-        payload["work_tag"] = str(extra.get("work_tag") or work_tag or "")
         payload["order"] = str(order or "latest")
-        payload["period"] = str(period or "all")
-        payload["start_date"] = sd
-        payload["end_date"] = ed
+        payload["bm"] = str(extra.get("bm") or bm_text or "")
         _merge_server_bookmark_keys(page.items)
         return _ok(**payload)
     except Exception as exc:
@@ -856,26 +834,33 @@ def pixiv_bookmark_tags(kind="illust"):
         return _fail(exc)
 
 
-def pixiv_bookmark_work_tags(kind="illust", word=""):
-    """书签作品标签候选（Task 3.7）：``/ajax/user/{self}/bookmarks/illusts|novels/work_tags?word=``。"""
+def pixiv_novel_markers():
+    """官方「しおり」书签列表（需登录，2026-12-28 实测校准）：``GET /novel/marker_all.php``。"""
     try:
         client = _provider("pixiv").client(config.load_conf())
-        uid = _pixiv_uid(client)
-        k = _bookmark_kind_key(kind)
-        tags = client.bookmark_work_tags(uid, kind=k, word=word)
-        return _ok(tags=_jsonable(tags), kind=k, source="pixiv")
+        _pixiv_uid(client)
+        items = client.novel_markers()
+        return _ok(items=_jsonable(items), total=len(items), source="pixiv")
     except Exception as exc:
         return _fail(exc)
 
 
-def pixiv_bookmark_periods(kind="illust"):
-    """书签时间段（Task 3.7）：``/ajax/user/{self}/illusts|novels/bookmarks/periods``（结构待登录校准）。"""
+def pixiv_novel_marker_save(novel_id="", page=1):
+    """新增しおり（需登录，2026-12-28 实测校准）：``POST /novel/rpc_marker.php``。"""
     try:
         client = _provider("pixiv").client(config.load_conf())
-        uid = _pixiv_uid(client)
-        k = _bookmark_kind_key(kind)
-        periods = client.bookmark_periods(uid, kind=k)
-        return _ok(periods=_jsonable(periods), kind=k, source="pixiv")
+        result = client.novel_marker_save(novel_id, page=page)
+        return _ok(**result, source="pixiv")
+    except Exception as exc:
+        return _fail(exc)
+
+
+def pixiv_novel_marker_delete(marker_id="", tt=""):
+    """删除しおり（需登录，2026-12-28 实测校准）：``GET /novel/marker_all.php?mode=delete``。"""
+    try:
+        client = _provider("pixiv").client(config.load_conf())
+        result = client.novel_marker_delete(marker_id, tt=tt)
+        return _ok(**result, source="pixiv")
     except Exception as exc:
         return _fail(exc)
 

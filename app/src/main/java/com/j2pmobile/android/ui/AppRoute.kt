@@ -33,7 +33,9 @@ enum class AppRoute(@StringRes val titleRes: Int) {
     JmAccount(R.string.account_jm_title),
     PixivUserHome(R.string.pixiv_user_home_title),
     // Task 3.7–3.10：个人首页的二级入口（实现前落 PlaceholderScreen）
-    PixivBookmarks(R.string.pixiv_user_bookmarks),
+    PixivBookmarks(R.string.pixiv_user_collection),
+    // 第三轮：个人首页「书签」→ 官方しおり（novel marker）页
+    PixivNovelMarkers(R.string.pixiv_user_bookmarks),
     // Task 3.11.2：书签页「管理 ›」→ 书签标签管理页
     PixivBookmarkTags(R.string.pixiv_bookmark_tag_manage_title),
     // Task 3.14：作品独立评论页（插画/漫画/小说详情「查看更多」入口）
@@ -58,6 +60,8 @@ enum class AppRoute(@StringRes val titleRes: Int) {
     ArtistWorks(R.string.artist_all_works_title),
     NovelDetail(R.string.novel_detail_title),
     NovelReader(R.string.novel_reader_title),
+    // 第三轮：小说阅读器顶栏齿轮 → 独立「小说阅读设置」页
+    NovelReaderSettings(R.string.novel_reader_settings_title),
     // Task 5.3：Pixiv 系列页（入口=作品 / 小说详情页「查看系列」）
     Series(R.string.series_title),
     TagFavorite(R.string.tag_favorite_title),

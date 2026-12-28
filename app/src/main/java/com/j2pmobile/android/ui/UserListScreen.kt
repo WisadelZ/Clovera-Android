@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -63,6 +64,7 @@ import com.j2pmobile.android.ApiBridge
 import com.j2pmobile.android.ApiResult
 import com.j2pmobile.android.R
 import com.j2pmobile.android.UserProfile
+import com.j2pmobile.android.UserWorkThumb
 import com.j2pmobile.android.ui.components.CoverImage
 import com.j2pmobile.android.ui.components.coverTargetPx
 import com.j2pmobile.android.ui.components.SkeletonBox
@@ -146,15 +148,18 @@ data class PixivUserListUiState(
     val error: String? = null,
     val loadMoreError: String? = null,
     val loggedOut: Boolean = false,
+    /** 是否显示行右侧关注按钮（自己的关注列表隐藏；他人关注列表与粉丝列表保留）。 */
+    val showFollowButton: Boolean = true,
 )
 
 /**
  * Pixiv 关注 / 粉丝列表页（Task 3.9，版式按 `draft/following.html` `draft/followers.html`，调研见
  * `draft/research/following.md`）。
  *
- * 裁决（2026-12-25）：
- * - 关注按钮为占位：按 `isFollowed` 显示「关注 / 已关注」，点击 Toast「关注功能将在后续版本接入」；
- * - 顶栏「⋯」占位按钮不显示；
+ * 裁决（2026-12-25 / 第三轮 2026-12-27 修订）：
+ * - 行内关注按钮已接真实写操作（关注 / 已关注 + 取关确认，乐观更新失败回滚）；自己的关注列表隐藏按钮，
+ *   他人关注列表与粉丝列表保留；
+ * - 关注行 4 格横排作品缩略图（`illusts` 优先、`novels` 补齐），点击进对应作品/小说详情；
  * - 接口返回 `total` 时在对应 tab 上显示总数；
  * - 画师页「N 已关注」本次接通为入口（以画师 uid 进入其关注列表）；
  * - 其余按调研稿：关注/粉丝 tabs 原地切换、用户行（头像/名/ID/简介/关注按钮）、加载更多、空态/错误回退、
@@ -166,6 +171,7 @@ fun UserListScreen(
     onOpenArtist: (String) -> Unit,
     onOpenLogin: () -> Unit,
     modifier: Modifier = Modifier,
+    onOpenWork: (UserWorkThumb) -> Unit = {},
     onPixivError: PixivErrorReporter? = null,
 ) {
     val context = LocalContext.current
@@ -346,11 +352,13 @@ fun UserListScreen(
             error = state.error,
             loadMoreError = state.loadMoreError,
             loggedOut = state.loggedOut,
+            showFollowButton = !(state.uid.isBlank() && state.kind == "following"),
         ),
         onSelectKind = ::selectKind,
         onRetry = { loadFirst() },
         onLoadMore = ::loadMore,
         onOpenArtist = onOpenArtist,
+        onOpenWork = onOpenWork,
         onFollowClick = { user -> onUserFollowClick(user) },
         onLogin = onOpenLogin,
         modifier = modifier,
@@ -386,6 +394,7 @@ fun UserListContent(
     onRetry: () -> Unit = {},
     onLoadMore: () -> Unit = {},
     onOpenArtist: (String) -> Unit = {},
+    onOpenWork: (UserWorkThumb) -> Unit = {},
     onFollowClick: (UserProfile) -> Unit = {},
     onLogin: () -> Unit = {},
 ) {
@@ -408,7 +417,7 @@ fun UserListContent(
         }
         when {
             ui.loading -> items(count = 6, key = { "skeleton_$it" }) {
-                UserRowSkeleton()
+                UserRowSkeleton(showFollowButton = ui.showFollowButton)
             }
 
             ui.error != null -> item(key = "error") {
@@ -435,7 +444,9 @@ fun UserListContent(
                     UserListItemRow(
                         user = user,
                         onOpen = { onOpenArtist(user.id) },
+                        onOpenWork = onOpenWork,
                         onFollowClick = { onFollowClick(user) },
+                        showFollowButton = ui.showFollowButton,
                     )
                     HorizontalDivider(
                         color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),
@@ -526,75 +537,109 @@ private fun UserListTabRow(
     }
 }
 
-/** 用户行：头像 + 名字 / ID / 简介 + 右侧关注按钮（占位，点击 Toast）。 */
+/** 用户行：头像 + 名字 / ID / 简介 + 右侧关注按钮；下方为行内作品缩略图（4 格横排，可点击）。 */
 @Composable
 private fun UserListItemRow(
     user: UserProfile,
     onOpen: () -> Unit,
+    onOpenWork: (UserWorkThumb) -> Unit,
     onFollowClick: () -> Unit,
+    showFollowButton: Boolean = true,
 ) {
-    Row(
+    Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onOpen)
             .padding(horizontal = 14.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(
+        Row(
             modifier = Modifier
-                .size(44.dp)
-                .clip(CircleShape)
-                .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f)),
-            contentAlignment = Alignment.Center,
+                .fillMaxWidth()
+                .clickable(onClick = onOpen),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (user.avatarUrl.isNotBlank()) {
-                CoverImage(
-                    url = user.avatarUrl,
-                    modifier = Modifier.fillMaxSize(),
-                    maxWidthPx = coverTargetPx(44.dp),
-                    avatar = true,
-                )
-            } else {
-                Text(
-                    text = user.name.take(1).ifBlank { "?" },
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (user.avatarUrl.isNotBlank()) {
+                    CoverImage(
+                        url = user.avatarUrl,
+                        modifier = Modifier.fillMaxSize(),
+                        maxWidthPx = coverTargetPx(44.dp),
+                        avatar = true,
+                    )
+                } else {
+                    Text(
+                        text = user.name.take(1).ifBlank { "?" },
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
             }
-        }
-        Spacer(Modifier.width(10.dp))
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = user.name.ifBlank { "—" },
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                text = stringResource(
-                    R.string.pixiv_follow_id,
-                    user.account.ifBlank { user.id },
-                ),
-                fontSize = 11.sp,
-                color = Color(0xFF8A94A6),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (user.comment.isNotBlank()) {
+            Spacer(Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = user.comment,
+                    text = user.name.ifBlank { "—" },
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = stringResource(
+                        R.string.pixiv_follow_id,
+                        user.account.ifBlank { user.id },
+                    ),
                     fontSize = 11.sp,
                     color = Color(0xFF8A94A6),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+                if (user.comment.isNotBlank()) {
+                    Text(
+                        text = user.comment,
+                        fontSize = 11.sp,
+                        color = Color(0xFF8A94A6),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            if (showFollowButton) {
+                Spacer(Modifier.width(8.dp))
+                UserFollowButton(followed = user.followed, onClick = onFollowClick)
             }
         }
-        Spacer(Modifier.width(8.dp))
-        UserFollowButton(followed = user.followed, onClick = onFollowClick)
+        val thumbs = user.workThumbs.take(4)
+        if (thumbs.isNotEmpty()) {
+            Spacer(Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                thumbs.forEach { thumb ->
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .aspectRatio(1f)
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { onOpenWork(thumb) },
+                    ) {
+                        CoverImage(
+                            url = thumb.url,
+                            modifier = Modifier.fillMaxSize(),
+                            maxWidthPx = coverTargetPx(72.dp),
+                        )
+                    }
+                }
+                repeat(4 - thumbs.size) { Spacer(Modifier.weight(1f)) }
+            }
+        }
     }
 }
 
@@ -632,24 +677,42 @@ private fun UserFollowButton(followed: Boolean, onClick: () -> Unit) {
 }
 
 @Composable
-private fun UserRowSkeleton() {
-    Row(
+private fun UserRowSkeleton(showFollowButton: Boolean = true) {
+    Column(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
     ) {
-        SkeletonBox(
-            modifier = Modifier.size(44.dp),
-            shape = RoundedCornerShape(percent = 50),
-        )
-        Spacer(Modifier.width(10.dp))
-        Column(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            SkeletonBox(Modifier.width(110.dp).height(14.dp))
-            SkeletonBox(Modifier.width(80.dp).height(10.dp))
-            SkeletonBox(Modifier.width(170.dp).height(10.dp))
+            SkeletonBox(
+                modifier = Modifier.size(44.dp),
+                shape = RoundedCornerShape(percent = 50),
+            )
+            Spacer(Modifier.width(10.dp))
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                SkeletonBox(Modifier.width(110.dp).height(14.dp))
+                SkeletonBox(Modifier.width(80.dp).height(10.dp))
+                SkeletonBox(Modifier.width(170.dp).height(10.dp))
+            }
+            if (showFollowButton) {
+                SkeletonBox(Modifier.width(56.dp).height(26.dp), shape = RoundedCornerShape(50))
+            }
         }
-        SkeletonBox(Modifier.width(56.dp).height(26.dp), shape = RoundedCornerShape(50))
+        Spacer(Modifier.height(8.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            repeat(4) {
+                SkeletonBox(
+                    modifier = Modifier.weight(1f).aspectRatio(1f),
+                    shape = RoundedCornerShape(8.dp),
+                )
+            }
+        }
     }
 }

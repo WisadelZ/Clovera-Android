@@ -18,11 +18,9 @@ package com.j2pmobile.android.ui
 
 import android.content.Context
 import androidx.annotation.StringRes
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -39,7 +37,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -82,6 +79,7 @@ import com.j2pmobile.android.ApiBridge
 import com.j2pmobile.android.ApiResult
 import com.j2pmobile.android.NovelDetailData
 import com.j2pmobile.android.NovelTextBlock
+import com.j2pmobile.android.PixivNovelMarker
 import com.j2pmobile.android.R
 import com.j2pmobile.android.ui.components.CoverImage
 import kotlinx.coroutines.CoroutineScope
@@ -94,9 +92,9 @@ import kotlin.math.roundToInt
 private const val NOVEL_GAP_RATIO = 1.5f
 
 /** 字号上下限与步长（sp）：每次 A−/A+ 跳 2sp。 */
-private const val NOVEL_FONT_MIN = 14
-private const val NOVEL_FONT_MAX = 28
-private const val NOVEL_FONT_STEP = 2
+internal const val NOVEL_FONT_MIN = 14
+internal const val NOVEL_FONT_MAX = 28
+internal const val NOVEL_FONT_STEP = 2
 private const val NOVEL_FONT_DEFAULT = 18
 
 /** 夜间背景与正文字色（取自官方移动网页深色阅读区实测：rgb(31,31,31) / rgb(183,183,183)）。 */
@@ -108,7 +106,7 @@ private val NOVEL_EYE_BG = Color(0xFFCCE8CF)
 private val NOVEL_EYE_FG = Color(0xFF27372B)
 
 /** 行距三档（紧凑 / 标准 / 宽松）：按字号倍数换算行高。 */
-internal enum class NovelLineSpacing(
+enum class NovelLineSpacing(
     val key: String,
     val multiplier: Float,
     @StringRes val labelRes: Int,
@@ -126,7 +124,7 @@ internal enum class NovelLineSpacing(
 }
 
 /** 阅读背景三档（日间 / 夜间 / 护眼）。 */
-internal enum class NovelBackground(
+enum class NovelBackground(
     val key: String,
     @StringRes val labelRes: Int,
 ) {
@@ -187,6 +185,35 @@ internal object NovelReaderPrefs {
         prefs(context).edit()
             .putFloat(PROGRESS_PREFIX + novelId, fraction.coerceIn(0f, 1f))
             .apply()
+    }
+}
+
+/** 小说排版共享状态（阅读器与新建设置页共用；改动即时写入 [NovelReaderPrefs]）。 */
+class NovelReaderStyleState(context: Context) {
+    private val appContext = context.applicationContext
+    var fontSize by mutableIntStateOf(NovelReaderPrefs.fontSize(appContext))
+        private set
+    var lineSpacing by mutableStateOf(NovelReaderPrefs.lineSpacing(appContext))
+        private set
+    var background by mutableStateOf(NovelReaderPrefs.background(appContext))
+        private set
+
+    fun updateFontSize(sp: Int) {
+        val value = sp.coerceIn(NOVEL_FONT_MIN, NOVEL_FONT_MAX)
+        fontSize = value
+        NovelReaderPrefs.saveFontSize(appContext, value)
+    }
+
+    fun stepFont(deltaSteps: Int) = updateFontSize(fontSize + deltaSteps * NOVEL_FONT_STEP)
+
+    fun updateLineSpacing(value: NovelLineSpacing) {
+        lineSpacing = value
+        NovelReaderPrefs.saveLineSpacing(appContext, value)
+    }
+
+    fun updateBackground(value: NovelBackground) {
+        background = value
+        NovelReaderPrefs.saveBackground(appContext, value)
     }
 }
 
@@ -267,6 +294,8 @@ fun NovelReaderScreen(
     previewDetail: NovelDetailData? = null,
     /** 预览用：顶部进度条显示的百分比（0..1）。 */
     previewProgress: Float = 0f,
+    /** 排版共享状态（由 AppShell 持有；为空时使用本地 prefs 初始化）。 */
+    styleState: NovelReaderStyleState? = null,
     /** Pixiv 安全模式兜底弹窗选「取消」后回到上一页（由外壳注入）。 */
     onSfwBlockedCancel: () -> Unit = {},
     onPixivError: PixivErrorReporter? = null,
@@ -283,13 +312,9 @@ fun NovelReaderScreen(
     var loadError by remember(novelId) { mutableStateOf<String?>(null) }
     var statusRes by remember(novelId) { mutableStateOf(R.string.status_ready) }
     var statusKind by remember(novelId) { mutableStateOf(StatusKind.IDLE) }
-    // Task 3.11：阅读器书签真实写操作（复用详情 extra 的 bookmarked / bookmark_id）
+    // 第三轮：阅读器书签按钮与官方「しおり」同步（进入拉取当前小说是否已加入，点击增删）
     var writeBusy by remember(novelId) { mutableStateOf(false) }
-
-    fun applyDetail(next: NovelDetailData) {
-        detail = next
-        cache.putNovel(cacheKey, next)
-    }
+    var shioriEntry by remember(novelId) { mutableStateOf<PixivNovelMarker?>(null) }
 
     fun handleWriteError(err: ApiResult.Err, retry: () -> Unit) {
         if (onPixivError != null && isPixivDialogError(err)) {
@@ -298,7 +323,7 @@ fun NovelReaderScreen(
             Toast.makeText(
                 context,
                 context.getString(
-                    R.string.pixiv_novel_bookmark_failed,
+                    R.string.pixiv_shiori_failed,
                     err.message.ifBlank { err.code },
                 ),
                 Toast.LENGTH_SHORT,
@@ -306,60 +331,53 @@ fun NovelReaderScreen(
         }
     }
 
+    suspend fun findShioriEntry(): PixivNovelMarker? {
+        val result = ApiBridge.pixivNovelMarkers()
+        return if (result is ApiResult.Ok) {
+            result.value.firstOrNull { it.novelId == novelId }
+        } else {
+            null
+        }
+    }
+
     fun performBookmarkToggle(launchScope: CoroutineScope? = null) {
         if (previewDetail != null) return
-        val cur = detail ?: return
         if (writeBusy) return
         val launch = launchScope ?: scope
-        val bookmarked = cur.extra["bookmarked"] == true
-        val bookmarkId = cur.extra["bookmark_id"]?.toString().orEmpty().trim()
-        val count = cur.extraInt("bookmark_count")
+        val currentEntry = shioriEntry
         writeBusy = true
-        if (bookmarked) {
-            if (bookmarkId.isEmpty()) {
-                writeBusy = false
-                Toast.makeText(context, R.string.pixiv_novel_bookmark_id_missing, Toast.LENGTH_SHORT).show()
-                return
-            }
-            applyDetail(
-                cur.copy(
-                    extra = cur.extra + ("bookmarked" to false) +
-                        ("bookmark_id" to "") + ("bookmark_count" to (count - 1).coerceAtLeast(0))
-                )
-            )
-            launch.launch {
-                val result = ApiBridge.pixivBookmarkDelete("novel", novelId, bookmarkId)
-                writeBusy = false
-                when (result) {
-                    is ApiResult.Ok -> Unit
-                    is ApiResult.Err -> {
-                        applyDetail(cur)
-                        handleWriteError(result) { performBookmarkToggle(PixivActionScope) }
-                    }
+        launch.launch {
+            if (currentEntry != null) {
+                var target = currentEntry
+                if (target.tt.isBlank()) {
+                    target = findShioriEntry() ?: target
                 }
-            }
-        } else {
-            applyDetail(
-                cur.copy(
-                    extra = cur.extra + ("bookmarked" to true) + ("bookmark_count" to (count + 1))
-                )
-            )
-            launch.launch {
-                val result = ApiBridge.pixivBookmarkAdd("novel", novelId)
-                writeBusy = false
-                when (result) {
+                if (target.tt.isBlank()) {
+                    writeBusy = false
+                    Toast.makeText(context, R.string.pixiv_shiori_missing, Toast.LENGTH_SHORT).show()
+                    return@launch
+                }
+                when (val result = ApiBridge.pixivNovelMarkerDelete(target.markerId, target.tt)) {
                     is ApiResult.Ok -> {
-                        val bid = result.value.bookmarkId
-                        if (bid.isNotBlank()) {
-                            val latest = detail
-                            if (latest != null && latest.extra["bookmarked"] == true) {
-                                applyDetail(latest.copy(extra = latest.extra + ("bookmark_id" to bid)))
-                            }
-                        }
+                        writeBusy = false
+                        shioriEntry = null
                     }
 
                     is ApiResult.Err -> {
-                        applyDetail(cur)
+                        writeBusy = false
+                        handleWriteError(result) { performBookmarkToggle(PixivActionScope) }
+                    }
+                }
+            } else {
+                when (val result = ApiBridge.pixivNovelMarkerSave(novelId, page = 1)) {
+                    is ApiResult.Ok -> {
+                        shioriEntry = findShioriEntry()
+                            ?: PixivNovelMarker(novelId = novelId, markerId = novelId)
+                        writeBusy = false
+                    }
+
+                    is ApiResult.Err -> {
+                        writeBusy = false
                         handleWriteError(result) { performBookmarkToggle(PixivActionScope) }
                     }
                 }
@@ -367,10 +385,16 @@ fun NovelReaderScreen(
         }
     }
 
-    // 排版设置（本地持久化）
-    var fontSize by remember { mutableIntStateOf(NovelReaderPrefs.fontSize(context)) }
-    var lineSpacing by remember { mutableStateOf(NovelReaderPrefs.lineSpacing(context)) }
-    var background by remember { mutableStateOf(NovelReaderPrefs.background(context)) }
+    LaunchedEffect(novelId, previewDetail) {
+        if (previewDetail != null) return@LaunchedEffect
+        shioriEntry = findShioriEntry()
+    }
+
+    // 排版设置（共享状态 + 本地持久化；由独立设置页修改）
+    val style = styleState ?: remember { NovelReaderStyleState(context) }
+    val fontSize = style.fontSize
+    val lineSpacing = style.lineSpacing
+    val background = style.background
 
     // 沉浸式：连同系统栏一起收起（与漫画阅读器同款）
     DisposableEffect(immersive) {
@@ -578,9 +602,6 @@ fun NovelReaderScreen(
                         NovelReaderControls(
                             progress = progress,
                             items = items,
-                            fontSp = fontSize,
-                            lineSpacing = lineSpacing,
-                            background = background,
                             series = series,
                             statusRes = statusRes,
                             statusKind = statusKind,
@@ -597,27 +618,8 @@ fun NovelReaderScreen(
                                 target = target.coerceIn(0, items.lastIndex.coerceAtLeast(0))
                                 scope.launch { listState.scrollToItem(target) }
                             },
-                            onFontMinus = {
-                                val next = (fontSize - NOVEL_FONT_STEP).coerceAtLeast(NOVEL_FONT_MIN)
-                                fontSize = next
-                                NovelReaderPrefs.saveFontSize(context, next)
-                            },
-                            onFontPlus = {
-                                val next = (fontSize + NOVEL_FONT_STEP).coerceAtMost(NOVEL_FONT_MAX)
-                                fontSize = next
-                                NovelReaderPrefs.saveFontSize(context, next)
-                            },
-                            onCycleSpacing = {
-                                val next = lineSpacing.next()
-                                lineSpacing = next
-                                NovelReaderPrefs.saveLineSpacing(context, next)
-                            },
-                            onSelectBackground = { value ->
-                                background = value
-                                NovelReaderPrefs.saveBackground(context, value)
-                            },
                             onBookmark = { performBookmarkToggle() },
-                            bookmarked = current.extra["bookmarked"] == true,
+                            bookmarked = shioriEntry != null,
                             onOpenNovel = onOpenNovel,
                         )
                     }
@@ -666,28 +668,20 @@ private fun novelPalette(background: NovelBackground): NovelPalette = when (back
 }
 
 /**
- * 阅读器底部两行控制区（2026-12-27 第二轮口径）：字体缩放移到第 2 行，进度条独占第 1 行。
+ * 阅读器底部两行控制区（第三轮主人裁决）：排版项收进顶栏齿轮的独立设置页。
  *
  * 第 1 行：进度百分比 + 全宽进度滑杆（拖动时显示气泡：目标百分比 + 估算段落位置）；
- * 第 2 行（可横向滚动）：字号 A− / 当前字号 / A+、行距、背景（日间・夜间・护眼）、
- * 上一段/下一段微调、书签、上一话・下一话（有系列时）。
+ * 第 2 行：上一段、下一段、书签、上一话・下一话（有系列时），不再横向滚动。
  */
 @Composable
 private fun NovelReaderControls(
     progress: Float,
     items: List<NovelRenderItem>,
-    fontSp: Int,
-    lineSpacing: NovelLineSpacing,
-    background: NovelBackground,
     series: NovelSeriesNav?,
     statusRes: Int,
     statusKind: StatusKind,
     onJumpProgress: (Float) -> Unit,
     onStepParagraph: (Int) -> Unit,
-    onFontMinus: () -> Unit,
-    onFontPlus: () -> Unit,
-    onCycleSpacing: () -> Unit,
-    onSelectBackground: (NovelBackground) -> Unit,
     onBookmark: () -> Unit,
     bookmarked: Boolean = false,
     onOpenNovel: (String) -> Unit,
@@ -746,53 +740,12 @@ private fun NovelReaderControls(
                     modifier = Modifier.weight(1f),
                 )
             }
-            // 第 2 行：字号 / 行距 / 背景 / 段落微调 / 书签 / 上下话（可横向滚动，窄屏不挤丢）
+            // 第 2 行：上一段 / 下一段 / 书签 / 上一话・下一话（有系列时），紧凑排布不横向滚动
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
+                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                horizontalArrangement = Arrangement.SpaceEvenly,
             ) {
-                IconButton(
-                    onClick = onFontMinus,
-                    enabled = fontSp > NOVEL_FONT_MIN,
-                    modifier = Modifier.size(32.dp),
-                ) {
-                    Text("A−", style = MaterialTheme.typography.labelMedium)
-                }
-                Text(
-                    text = "${fontSp}sp",
-                    style = MaterialTheme.typography.labelMedium,
-                    maxLines = 1,
-                    modifier = Modifier.width(40.dp),
-                    textAlign = TextAlign.Center,
-                )
-                IconButton(
-                    onClick = onFontPlus,
-                    enabled = fontSp < NOVEL_FONT_MAX,
-                    modifier = Modifier.size(32.dp),
-                ) {
-                    Text("A+", style = MaterialTheme.typography.labelMedium)
-                }
-                TextButton(
-                    onClick = onCycleSpacing,
-                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
-                ) {
-                    Text(stringResource(lineSpacing.labelRes), maxLines = 1)
-                }
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    NovelBackground.entries.forEach { option ->
-                        NovelBgChip(
-                            label = stringResource(option.labelRes),
-                            selected = option == background,
-                            onClick = { onSelectBackground(option) },
-                        )
-                    }
-                }
                 TextButton(
                     onClick = { onStepParagraph(-1) },
                     contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
@@ -843,39 +796,6 @@ private fun NovelReaderControls(
                 StatusLine(res = statusRes, arg = null, kind = statusKind)
             }
         }
-    }
-}
-
-/** 背景三段控件（日间 / 夜间 / 护眼）：选中项主色高亮。 */
-@Composable
-private fun NovelBgChip(
-    label: String,
-    selected: Boolean,
-    onClick: () -> Unit,
-) {
-    Surface(
-        modifier = Modifier.clip(RoundedCornerShape(50)).clickable(onClick = onClick),
-        shape = RoundedCornerShape(50),
-        color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface,
-        contentColor = if (selected) {
-            MaterialTheme.colorScheme.onPrimary
-        } else {
-            MaterialTheme.colorScheme.onSurfaceVariant
-        },
-        border = if (selected) {
-            null
-        } else {
-            BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
-        },
-        tonalElevation = 0.dp,
-    ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelSmall,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-            maxLines = 1,
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-        )
     }
 }
 

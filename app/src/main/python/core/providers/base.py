@@ -170,6 +170,8 @@ class UserProfile:
     works: int = 0
     premium: bool = False
     followed: bool = False
+    followed_back: bool = False
+    work_thumbs: List[Dict[str, Any]] = field(default_factory=list)
     extra: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self):

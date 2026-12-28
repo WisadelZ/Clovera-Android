@@ -19,7 +19,6 @@ package com.j2pmobile.android.ui
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -29,7 +28,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -37,24 +35,22 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -81,14 +77,10 @@ import com.j2pmobile.android.ui.components.ImageFirstWorkCard
 import com.j2pmobile.android.ui.components.NovelRowCard
 import com.j2pmobile.android.ui.components.NovelRowSkeleton
 import com.j2pmobile.android.ui.components.WorkCardSkeleton
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /** 书签列表每页条数（与 Python 侧 `BOOKMARK_PAGE_SIZE` 一致）。 */
 private const val BOOKMARK_PAGE_SIZE = 24
-
-/** 自定义时间段日期格式（`YYYY-MM-DD`）。 */
-private val BOOKMARK_DATE_RE = Regex("^\\d{4}-\\d{2}-\\d{2}$")
 
 /**
  * 服务端书签页可变状态（由 [AppShell] 持有，切走再回来仍保留列表与筛选）。
@@ -96,11 +88,8 @@ private val BOOKMARK_DATE_RE = Regex("^\\d{4}-\\d{2}-\\d{2}$")
 class PixivBookmarksState {
     var kind by mutableStateOf(MediaKind.ILLUST)
     var tag by mutableStateOf("")
-    var workTag by mutableStateOf("")
     var order by mutableStateOf("latest")
-    var period by mutableStateOf("all")
-    var startDate by mutableStateOf("")
-    var endDate by mutableStateOf("")
+    var bm by mutableStateOf("")
 
     var tags by mutableStateOf<List<PixivBookmarkTag>>(emptyList())
     var items by mutableStateOf<List<AlbumItem>>(emptyList())
@@ -119,16 +108,13 @@ class PixivBookmarksState {
 
     private var loadEpoch = 0
 
-    /** 进入页面时重置为默认筛选（默认插画；可按入口锁定 [kind]，如小说书签页），触发一次全新加载。 */
+    /** 进入页面时重置为默认筛选（默认插画；顶部可在插画·漫画 / 小说间切换），触发一次全新加载。 */
     fun reset(kind: String = MediaKind.ILLUST) {
         loadEpoch += 1
         this.kind = kind
         tag = ""
-        workTag = ""
         order = "latest"
-        period = "all"
-        startDate = ""
-        endDate = ""
+        bm = ""
         tags = emptyList()
         items = emptyList()
         total = 0
@@ -166,9 +152,8 @@ class PixivBookmarksState {
 data class PixivBookmarksUiState(
     val kind: String = MediaKind.ILLUST,
     val tag: String = "",
-    val workTag: String = "",
     val order: String = "latest",
-    val period: String = "all",
+    val bm: String = "",
     val tags: List<PixivBookmarkTag> = emptyList(),
     val items: List<AlbumItem> = emptyList(),
     val total: Int = 0,
@@ -181,15 +166,12 @@ data class PixivBookmarksUiState(
 )
 
 /**
- * Pixiv 服务端书签页（Task 3.7，版式按 `draft/bookmarks.html`，调研见 `draft/research/bookmarks.md`）。
+ * Pixiv 服务端书签页（Task 3.7；第三轮按主人 2026-12-27 裁决重构筛选头部）。
  *
- * 裁决（2026-12-25）：
- * - 顶栏「⋯」占位按钮不显示；标签行「管理 ›」暂不实现（不显示入口，归 Task 3.11）；
- * - 时间段「自定义」弹窗输入起止日期（`YYYY-MM-DD`）；
- * - 作品标签筛选用标签行「作品标签」胶囊 → 弹窗搜索候选标签 → 选中后显示可清除的筛选胶囊；
- * - 其余按调研稿：分段 插画/小说、标签 chips（全部 + 书签标签）、排序 最新/最早、
- *   时间段 全部/本周/本月/自定义、插画两列网格 / 小说行式、加载更多、未登录整页登录引导；
- * - 接口口径按公开契约先实现，响应结构与参数枚举待登录态抓包校准（Task 3.13 回填）。
+ * - 顶部「插画·漫画 / 小说」分段（收藏页，不再按入口锁定）；
+ * - 筛选行最多两行：标签下拉（全部 + 书签标签 + 管理 ›）、排序单按钮切换最新/最早、
+ *   收藏时间月份下拉（官方 `bm=YYYYMM`，不限 + 近 24 个月）；
+ * - 下线「作品标签」筛选与 `work_tags` 请求（官方接口对当前账号 403）。
  */
 @Composable
 fun PixivBookmarksScreen(
@@ -201,23 +183,10 @@ fun PixivBookmarksScreen(
     workStates: LocalWorkStatesData = LocalWorkStatesData(),
     onBookmarksLoaded: () -> Unit = {},
     onPixivError: PixivErrorReporter? = null,
-    /** Task 3.11.2：标签行「管理 ›」入口 → 独立标签管理页。 */
+    /** Task 3.11.2：标签下拉底部「管理 ›」入口 → 独立标签管理页。 */
     onOpenTagManage: () -> Unit = {},
-    /** 入口锁定的类型：`illust`=收藏（插画·漫画）、`novel`=书签（小说）；为 null 才显示插画/小说分段。 */
-    lockedKind: String? = null,
 ) {
     val scope = rememberCoroutineScope()
-
-    // 作品标签弹窗（关键词 → work_tags 候选）
-    var workTagDialogOpen by remember { mutableStateOf(false) }
-    var workTagWord by remember { mutableStateOf("") }
-    var workTagOptions by remember { mutableStateOf<List<PixivBookmarkTag>>(emptyList()) }
-    var workTagLoading by remember { mutableStateOf(false) }
-    var workTagError by remember { mutableStateOf<String?>(null) }
-    var workTagSeq by remember { mutableIntStateOf(0) }
-
-    // 自定义时间段弹窗
-    var dateDialogOpen by remember { mutableStateOf(false) }
 
     fun loadFirst() {
         val token = state.nextEpoch()
@@ -233,11 +202,8 @@ fun PixivBookmarksScreen(
         state.hasMore = false
         val kind = state.kind
         val tag = state.tag
-        val workTag = state.workTag
         val order = state.order
-        val period = state.period
-        val startDate = state.startDate
-        val endDate = state.endDate
+        val bm = state.bm
         scope.launch {
             PixivSession.hydrateLocal()
             val loginState = PixivSession.refreshLogin()
@@ -263,11 +229,8 @@ fun PixivBookmarksScreen(
                 tag = tag,
                 offset = 0,
                 limit = BOOKMARK_PAGE_SIZE,
-                workTag = workTag,
                 order = order,
-                period = period,
-                startDate = startDate,
-                endDate = endDate,
+                bm = bm,
             )) {
                 is ApiResult.Err -> {
                     if (token != state.epoch()) return@launch
@@ -301,11 +264,8 @@ fun PixivBookmarksScreen(
         state.loadMoreError = null
         val kind = state.kind
         val tag = state.tag
-        val workTag = state.workTag
         val order = state.order
-        val period = state.period
-        val startDate = state.startDate
-        val endDate = state.endDate
+        val bm = state.bm
         val nextOffset = state.offset
         scope.launch {
             val result = ApiBridge.pixivBookmarks(
@@ -313,11 +273,8 @@ fun PixivBookmarksScreen(
                 tag = tag,
                 offset = nextOffset,
                 limit = BOOKMARK_PAGE_SIZE,
-                workTag = workTag,
                 order = order,
-                period = period,
-                startDate = startDate,
-                endDate = endDate,
+                bm = bm,
             )
             if (token != state.epoch()) return@launch
             state.loadingMore = false
@@ -349,7 +306,6 @@ fun PixivBookmarksScreen(
         if (value == state.kind) return
         state.kind = value
         state.tag = ""
-        state.workTag = ""
         state.tags = emptyList()
         loadFirst()
     }
@@ -357,8 +313,6 @@ fun PixivBookmarksScreen(
     fun selectTag(value: String) {
         if (value == state.tag) return
         state.tag = value
-        // 切换书签标签时清空作品标签筛选（避免两重标签叠加造成空结果）
-        state.workTag = ""
         loadFirst()
     }
 
@@ -368,30 +322,9 @@ fun PixivBookmarksScreen(
         loadFirst()
     }
 
-    fun selectPeriod(value: String) {
-        if (value == "custom") {
-            dateDialogOpen = true
-            return
-        }
-        if (value == state.period) return
-        state.period = value
-        state.startDate = ""
-        state.endDate = ""
-        loadFirst()
-    }
-
-    fun applyCustomPeriod(start: String, end: String) {
-        dateDialogOpen = false
-        state.period = "custom"
-        state.startDate = start
-        state.endDate = end
-        loadFirst()
-    }
-
-    fun applyWorkTag(value: String) {
-        workTagDialogOpen = false
-        if (value == state.workTag) return
-        state.workTag = value
+    fun selectBm(value: String) {
+        if (value == state.bm) return
+        state.bm = value
         loadFirst()
     }
 
@@ -399,27 +332,6 @@ fun PixivBookmarksScreen(
     LaunchedEffect(state.openSeq) {
         if (state.loadedSeq == state.openSeq) return@LaunchedEffect
         loadFirst()
-    }
-
-    // 作品标签候选：弹窗打开且关键词变化时防抖查询
-    LaunchedEffect(workTagDialogOpen, workTagWord, state.kind) {
-        if (!workTagDialogOpen) return@LaunchedEffect
-        val seq = ++workTagSeq
-        workTagLoading = true
-        workTagError = null
-        delay(300)
-        when (val result = ApiBridge.pixivBookmarkWorkTags(state.kind, workTagWord.trim())) {
-            is ApiResult.Ok -> if (seq == workTagSeq) {
-                workTagOptions = result.value
-                workTagLoading = false
-            }
-
-            is ApiResult.Err -> if (seq == workTagSeq) {
-                workTagOptions = emptyList()
-                workTagError = result.message.ifBlank { result.code }
-                workTagLoading = false
-            }
-        }
     }
 
     // 空闲预取：屏幕静止后往后预取最多 3 页（按 offset 推算页号；只预热缓存不改界面状态）
@@ -441,11 +353,8 @@ fun PixivBookmarksScreen(
                         tag = state.tag,
                         offset = nextOffset,
                         limit = BOOKMARK_PAGE_SIZE,
-                        workTag = state.workTag,
                         order = state.order,
-                        period = state.period,
-                        startDate = state.startDate,
-                        endDate = state.endDate,
+                        bm = state.bm,
                     )
                 ) {
                     is ApiResult.Ok -> result.value.items
@@ -459,9 +368,8 @@ fun PixivBookmarksScreen(
         ui = PixivBookmarksUiState(
             kind = state.kind,
             tag = state.tag,
-            workTag = state.workTag,
             order = state.order,
-            period = state.period,
+            bm = state.bm,
             tags = state.tags,
             items = state.items,
             total = state.total,
@@ -473,17 +381,11 @@ fun PixivBookmarksScreen(
             loggedOut = state.loggedOut,
         ),
         workStates = workStates,
-        showKindSegment = lockedKind == null,
+        showKindSegment = true,
         onSelectKind = ::selectKind,
         onSelectTag = ::selectTag,
-        onOpenWorkTagDialog = {
-            workTagWord = ""
-            workTagOptions = emptyList()
-            workTagError = null
-            workTagDialogOpen = true
-        },
         onSelectOrder = ::selectOrder,
-        onSelectPeriod = ::selectPeriod,
+        onSelectBm = ::selectBm,
         onRetry = { loadFirst() },
         onLoadMore = ::loadMore,
         onOpenAlbum = onOpenAlbum,
@@ -492,142 +394,6 @@ fun PixivBookmarksScreen(
         onOpenTagManage = onOpenTagManage,
         modifier = modifier,
     )
-
-    // 自定义时间段弹窗：起止日期 YYYY-MM-DD
-    if (dateDialogOpen) {
-        var start by remember(dateDialogOpen) {
-            mutableStateOf(if (state.period == "custom") state.startDate else "")
-        }
-        var end by remember(dateDialogOpen) {
-            mutableStateOf(if (state.period == "custom") state.endDate else "")
-        }
-        val startText = start.trim()
-        val endText = end.trim()
-        val startOk = BOOKMARK_DATE_RE.matches(startText)
-        val endOk = BOOKMARK_DATE_RE.matches(endText)
-        val valid = startOk && endOk && startText <= endText
-        val hint = when {
-            startText.isEmpty() || endText.isEmpty() -> ""
-            !startOk || !endOk -> stringResource(R.string.pixiv_bookmark_date_invalid)
-            startText > endText -> stringResource(R.string.pixiv_bookmark_date_order_invalid)
-            else -> ""
-        }
-        AlertDialog(
-            onDismissRequest = { dateDialogOpen = false },
-            title = { Text(stringResource(R.string.pixiv_bookmark_date_title)) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedTextField(
-                        value = start,
-                        onValueChange = { start = it.take(10) },
-                        singleLine = true,
-                        label = { Text(stringResource(R.string.pixiv_bookmark_date_start)) },
-                        placeholder = { Text(stringResource(R.string.pixiv_bookmark_date_hint)) },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = end,
-                        onValueChange = { end = it.take(10) },
-                        singleLine = true,
-                        label = { Text(stringResource(R.string.pixiv_bookmark_date_end)) },
-                        placeholder = { Text(stringResource(R.string.pixiv_bookmark_date_hint)) },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    if (hint.isNotEmpty()) {
-                        Text(
-                            text = hint,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.error,
-                        )
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { applyCustomPeriod(startText, endText) }, enabled = valid) {
-                    Text(stringResource(R.string.btn_confirm))
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { dateDialogOpen = false }) {
-                    Text(stringResource(R.string.btn_cancel))
-                }
-            },
-        )
-    }
-
-    // 作品标签筛选弹窗：输入关键词 → 候选标签（work_tags?word=）→ 选中即筛选
-    if (workTagDialogOpen) {
-        AlertDialog(
-            onDismissRequest = { workTagDialogOpen = false },
-            title = { Text(stringResource(R.string.pixiv_bookmark_work_tag)) },
-            text = {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    OutlinedTextField(
-                        value = workTagWord,
-                        onValueChange = { workTagWord = it },
-                        singleLine = true,
-                        placeholder = { Text(stringResource(R.string.pixiv_bookmark_work_tag_hint)) },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 280.dp)
-                            .verticalScroll(rememberScrollState()),
-                    ) {
-                        WorkTagOptionRow(
-                            text = stringResource(R.string.pixiv_bookmark_work_tag_all),
-                            selected = state.workTag.isBlank(),
-                            onClick = { applyWorkTag("") },
-                        )
-                        when {
-                            workTagLoading -> Text(
-                                text = stringResource(R.string.pixiv_search_loading_more),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = Color(0xFF8A94A6),
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 8.dp),
-                            )
-
-                            workTagError != null -> Text(
-                                text = stringResource(
-                                    R.string.pixiv_bookmark_work_tag_failed,
-                                    workTagError ?: "",
-                                ),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.error,
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 8.dp),
-                            )
-
-                            workTagOptions.isEmpty() -> Text(
-                                text = stringResource(R.string.pixiv_bookmark_work_tag_empty),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = Color(0xFF8A94A6),
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 8.dp),
-                            )
-
-                            else -> workTagOptions.forEach { option ->
-                                WorkTagOptionRow(
-                                    text = if (option.count > 0) {
-                                        "${option.tag}（${option.count}）"
-                                    } else {
-                                        option.tag
-                                    },
-                                    selected = state.workTag == option.tag,
-                                    onClick = { applyWorkTag(option.tag) },
-                                )
-                            }
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { workTagDialogOpen = false }) {
-                    Text(stringResource(R.string.btn_cancel))
-                }
-            },
-        )
-    }
 }
 
 /** 书签页无状态界面（供预览测试注入假数据直接出图）。 */
@@ -636,13 +402,12 @@ fun PixivBookmarksContent(
     ui: PixivBookmarksUiState,
     modifier: Modifier = Modifier,
     workStates: LocalWorkStatesData = LocalWorkStatesData(),
-    /** 是否显示插画/小说两段分段；按入口锁定时隐藏。 */
+    /** 是否显示插画/小说两段分段。 */
     showKindSegment: Boolean = true,
     onSelectKind: (String) -> Unit = {},
     onSelectTag: (String) -> Unit = {},
-    onOpenWorkTagDialog: () -> Unit = {},
     onSelectOrder: (String) -> Unit = {},
-    onSelectPeriod: (String) -> Unit = {},
+    onSelectBm: (String) -> Unit = {},
     onRetry: () -> Unit = {},
     onLoadMore: () -> Unit = {},
     onOpenAlbum: (id: String, r18: Boolean, title: String) -> Unit = { _, _, _ -> },
@@ -672,7 +437,7 @@ fun PixivBookmarksContent(
     } else {
         R.string.pixiv_bookmark_load_failed
     }
-    val filterActive = ui.tag.isNotBlank() || ui.workTag.isNotBlank() || ui.period != "all"
+    val filterActive = ui.tag.isNotBlank() || ui.bm.isNotBlank()
     LazyVerticalGrid(
         columns = GridCells.Fixed(2),
         modifier = modifier.fillMaxSize(),
@@ -681,52 +446,26 @@ fun PixivBookmarksContent(
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         item(key = "header", span = { GridItemSpan(maxLineSpan) }) {
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (showKindSegment) {
-                    PixivTwoTabSegment(selected = ui.kind, onSelect = onSelectKind)
+                    PixivTwoTabSegment(
+                        selected = ui.kind,
+                        onSelect = onSelectKind,
+                        illustLabelRes = R.string.pixiv_search_filter_illust_manga,
+                    )
                 }
-                BookmarkTagChipsRow(
+                BookmarkFilterRow(
                     tags = ui.tags,
                     selectedTag = ui.tag,
-                    workTag = ui.workTag,
+                    order = ui.order,
+                    bm = ui.bm,
                     onSelectTag = onSelectTag,
-                    onOpenWorkTag = onOpenWorkTagDialog,
+                    onToggleOrder = {
+                        onSelectOrder(if (ui.order == "latest") "oldest" else "latest")
+                    },
+                    onSelectBm = onSelectBm,
                     onOpenManage = onOpenTagManage,
                 )
-                BookmarkFilterLine(label = stringResource(R.string.pixiv_bookmark_sort_label)) {
-                    BookmarkChip(
-                        text = stringResource(R.string.pixiv_bookmark_sort_latest),
-                        selected = ui.order == "latest",
-                        onClick = { onSelectOrder("latest") },
-                    )
-                    BookmarkChip(
-                        text = stringResource(R.string.pixiv_bookmark_sort_oldest),
-                        selected = ui.order == "oldest",
-                        onClick = { onSelectOrder("oldest") },
-                    )
-                }
-                BookmarkFilterLine(label = stringResource(R.string.pixiv_bookmark_period_label)) {
-                    BookmarkChip(
-                        text = stringResource(R.string.pixiv_bookmark_period_all),
-                        selected = ui.period == "all",
-                        onClick = { onSelectPeriod("all") },
-                    )
-                    BookmarkChip(
-                        text = stringResource(R.string.pixiv_bookmark_period_week),
-                        selected = ui.period == "week",
-                        onClick = { onSelectPeriod("week") },
-                    )
-                    BookmarkChip(
-                        text = stringResource(R.string.pixiv_bookmark_period_month),
-                        selected = ui.period == "month",
-                        onClick = { onSelectPeriod("month") },
-                    )
-                    BookmarkChip(
-                        text = stringResource(R.string.pixiv_bookmark_period_custom),
-                        selected = ui.period == "custom",
-                        onClick = { onSelectPeriod("custom") },
-                    )
-                }
             }
         }
         when {
@@ -869,11 +608,15 @@ internal fun PixivLoggedOutGuide(
     }
 }
 
-/** 插画 / 小说两段分段控件（外观与探索页分段一致，只两项；书签页与收藏页共用）。 */
+/** 插画 / 小说两段分段控件（外观与探索页分段一致，只两项；书签页/收藏页/新作页共用）。 */
 @Composable
-internal fun PixivTwoTabSegment(selected: String, onSelect: (String) -> Unit) {
+internal fun PixivTwoTabSegment(
+    selected: String,
+    onSelect: (String) -> Unit,
+    @androidx.annotation.StringRes illustLabelRes: Int = R.string.pixiv_seg_illust,
+) {
     val tabs = listOf(
-        MediaKind.ILLUST to stringResource(R.string.pixiv_seg_illust),
+        MediaKind.ILLUST to stringResource(illustLabelRes),
         MediaKind.NOVEL to stringResource(R.string.pixiv_seg_novel),
     )
     Surface(
@@ -916,105 +659,121 @@ internal fun PixivTwoTabSegment(selected: String, onSelect: (String) -> Unit) {
     }
 }
 
-/** 标签行：全部 + 书签标签 chips + 作品标签筛选胶囊（横向滚动）。 */
+/** 筛选行：标签下拉 + 排序切换单按钮 + 收藏时间月份下拉（与前两行布局兼容，不新开第三行）。 */
 @Composable
-private fun BookmarkTagChipsRow(
+private fun BookmarkFilterRow(
     tags: List<PixivBookmarkTag>,
     selectedTag: String,
-    workTag: String,
+    order: String,
+    bm: String,
     onSelectTag: (String) -> Unit,
-    onOpenWorkTag: () -> Unit,
-    onOpenManage: () -> Unit = {},
+    onToggleOrder: () -> Unit,
+    onSelectBm: (String) -> Unit,
+    onOpenManage: () -> Unit,
 ) {
+    var tagOpen by remember { mutableStateOf(false) }
+    var monthOpen by remember { mutableStateOf(false) }
+    val months = remember { recentBookmarkMonths() }
     Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .horizontalScroll(rememberScrollState()),
+        modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        BookmarkChip(
-            text = stringResource(R.string.pixiv_bookmark_period_all),
-            selected = selectedTag.isEmpty(),
-            onClick = { onSelectTag("") },
-        )
-        tags.forEach { tag ->
-            BookmarkChip(
-                text = if (tag.count > 0) "${tag.tag} ${tag.count}" else tag.tag,
-                selected = selectedTag == tag.tag,
-                onClick = { onSelectTag(tag.tag) },
+        Box(modifier = Modifier.weight(1f)) {
+            BookmarkFilterButton(
+                text = selectedTag.ifBlank {
+                    stringResource(R.string.pixiv_bookmark_filter_tag_all)
+                },
+                active = selectedTag.isNotBlank(),
+                onClick = { tagOpen = true },
+                modifier = Modifier.fillMaxWidth(),
             )
+            DropdownMenu(expanded = tagOpen, onDismissRequest = { tagOpen = false }) {
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.pixiv_bookmark_filter_tag_all)) },
+                    onClick = {
+                        tagOpen = false
+                        onSelectTag("")
+                    },
+                )
+                tags.forEach { tag ->
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = if (tag.count > 0) "${tag.tag} (${tag.count})" else tag.tag,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        },
+                        onClick = {
+                            tagOpen = false
+                            onSelectTag(tag.tag)
+                        },
+                    )
+                }
+                HorizontalDivider()
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.pixiv_bookmark_tag_manage)) },
+                    onClick = {
+                        tagOpen = false
+                        onOpenManage()
+                    },
+                )
+            }
         }
-        BookmarkWorkTagChip(workTag = workTag, onClick = onOpenWorkTag)
-        // Task 3.11.2：恢复标签行末尾「管理 ›」入口（进入独立标签管理页）
-        BookmarkChip(
-            text = stringResource(R.string.pixiv_bookmark_tag_manage),
-            selected = false,
-            onClick = onOpenManage,
+        BookmarkFilterButton(
+            text = stringResource(
+                if (order == "oldest") R.string.pixiv_bookmark_sort_oldest
+                else R.string.pixiv_bookmark_sort_latest
+            ),
+            active = false,
+            onClick = onToggleOrder,
+            modifier = Modifier.width(72.dp),
         )
+        Box(modifier = Modifier.weight(1f)) {
+            BookmarkFilterButton(
+                text = if (bm.isBlank()) {
+                    stringResource(R.string.pixiv_bookmark_time_any)
+                } else {
+                    bookmarkMonthLabel(bm)
+                },
+                active = bm.isNotBlank(),
+                onClick = { monthOpen = true },
+                modifier = Modifier.fillMaxWidth(),
+            )
+            DropdownMenu(expanded = monthOpen, onDismissRequest = { monthOpen = false }) {
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.pixiv_bookmark_time_any)) },
+                    onClick = {
+                        monthOpen = false
+                        onSelectBm("")
+                    },
+                )
+                months.forEach { value ->
+                    DropdownMenuItem(
+                        text = { Text(bookmarkMonthLabel(value)) },
+                        onClick = {
+                            monthOpen = false
+                            onSelectBm(value)
+                        },
+                    )
+                }
+            }
+        }
     }
 }
 
-/** 排序 / 时间段筛选行：「标签 + 胶囊」。 */
+/** 下拉筛选按钮（选中主色高亮、未选白底描边）。 */
 @Composable
-private fun BookmarkFilterLine(label: String, content: @Composable () -> Unit) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(
-            text = label,
-            fontSize = 11.sp,
-            color = Color(0xFF8A94A6),
-            modifier = Modifier.width(48.dp),
-        )
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            content()
-        }
-    }
-}
-
-/** 筛选胶囊：选中主色高亮，未选中白底描边（与标签收藏页来源筛选同风格）。 */
-@Composable
-private fun BookmarkChip(text: String, selected: Boolean, onClick: () -> Unit) {
+private fun BookmarkFilterButton(
+    text: String,
+    active: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
     Surface(
         onClick = onClick,
-        shape = RoundedCornerShape(50),
-        color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface,
-        contentColor = if (selected) {
-            MaterialTheme.colorScheme.onPrimary
-        } else {
-            MaterialTheme.colorScheme.onSurface
-        },
-        border = BorderStroke(
-            1.dp,
-            if (selected) {
-                MaterialTheme.colorScheme.primary
-            } else {
-                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
-            },
-        ),
-        tonalElevation = 0.dp,
-    ) {
-        Text(
-            text = text,
-            fontSize = 12.sp,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-            maxLines = 1,
-            modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp),
-        )
-    }
-}
-
-/** 「作品标签」筛选胶囊：未选显示「作品标签 ▾」，已选显示「作品标签：xxx ▾」并高亮。 */
-@Composable
-private fun BookmarkWorkTagChip(workTag: String, onClick: () -> Unit) {
-    val active = workTag.isNotBlank()
-    Surface(
-        onClick = onClick,
+        modifier = modifier,
         shape = RoundedCornerShape(50),
         color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface,
         contentColor = if (active) {
@@ -1033,18 +792,16 @@ private fun BookmarkWorkTagChip(workTag: String, onClick: () -> Unit) {
         tonalElevation = 0.dp,
     ) {
         Row(
-            modifier = Modifier.padding(start = 11.dp, end = 5.dp, top = 5.dp, bottom = 5.dp),
+            modifier = Modifier.padding(start = 14.dp, end = 6.dp, top = 7.dp, bottom = 7.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = if (active) {
-                    stringResource(R.string.pixiv_bookmark_work_tag_selected, workTag)
-                } else {
-                    stringResource(R.string.pixiv_bookmark_work_tag)
-                },
+                text = text,
                 fontSize = 12.sp,
                 fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
                 maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
             )
             Icon(
                 painter = painterResource(R.drawable.ic_arrow_drop_down),
@@ -1055,35 +812,35 @@ private fun BookmarkWorkTagChip(workTag: String, onClick: () -> Unit) {
     }
 }
 
-/** 弹窗内一行作品标签候选（选中项主色 + 对勾）。 */
-@Composable
-private fun WorkTagOptionRow(text: String, selected: Boolean, onClick: () -> Unit) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(8.dp))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 6.dp, vertical = 9.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(
-            text = text,
-            style = MaterialTheme.typography.bodySmall,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-            color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
-        )
-        if (selected) {
-            Icon(
-                painter = painterResource(R.drawable.ic_check),
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(16.dp),
+/** 本地生成近 [count] 个月的 `YYYYMM` 列表（按给定月份倒序，默认当前月）。 */
+internal fun recentBookmarkMonths(
+    count: Int = 24,
+    now: java.util.Calendar = java.util.Calendar.getInstance(),
+): List<String> {
+    val cal = now.clone() as java.util.Calendar
+    cal.set(java.util.Calendar.DAY_OF_MONTH, 1)
+    val out = ArrayList<String>(count)
+    repeat(count) {
+        out.add(
+            String.format(
+                java.util.Locale.US,
+                "%04d%02d",
+                cal.get(java.util.Calendar.YEAR),
+                cal.get(java.util.Calendar.MONTH) + 1,
             )
-        }
+        )
+        cal.add(java.util.Calendar.MONTH, -1)
     }
+    return out
+}
+
+/** `YYYYMM` → 本地化月份文案（如 2026年9月）。 */
+@Composable
+private fun bookmarkMonthLabel(bm: String): String {
+    val year = bm.take(4).toIntOrNull()
+    val month = bm.drop(4).take(2).toIntOrNull()
+    if (year == null || month == null) return bm
+    return stringResource(R.string.pixiv_bookmark_month_item, year, month)
 }
 
 @Composable

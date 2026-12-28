@@ -146,8 +146,8 @@ fun AppShell(
     // 纯数字 ID 直达详情校验在途标记（避免重复点击并发请求）
     var pixivDirectBusy by remember { mutableStateOf(false) }
     val pixivBookmarks = remember { PixivBookmarksState() }
-    // 书签页入口锁定：收藏=插画·漫画（illust），书签=小说（novel）；两者不混排
-    var bookmarkLockKind by remember { mutableStateOf<String?>(null) }
+    // 小说阅读排版共享状态（阅读器与独立设置页共用，改动即时持久化）
+    val novelStyle = remember { NovelReaderStyleState(context) }
     val pixivCollection = remember { PixivCollectionState() }
     val pixivUserList = remember { PixivUserListState() }
     val pixivNewWorks = remember { PixivNewWorksState() }
@@ -939,15 +939,6 @@ fun AppShell(
                                     overflow = TextOverflow.Ellipsis,
                                 )
 
-                                // 书签页按入口显示标题：收藏（插画·漫画） / 书签（小说）
-                                current == AppRoute.PixivBookmarks &&
-                                    bookmarkLockKind == MediaKind.ILLUST -> Text(
-                                    text = stringResource(R.string.pixiv_user_collection),
-                                    style = MaterialTheme.typography.titleMedium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-
                                 // 设置二级分类页：顶栏显示分类名（一级首页仍显示「设置」）
                                 current == AppRoute.Settings && settingsCategory != null -> Text(
                                     text = stringResource(settingsCategory!!.titleRes),
@@ -1022,6 +1013,15 @@ fun AppShell(
                                     Icon(
                                         painter = painterResource(R.drawable.ic_settings),
                                         contentDescription = stringResource(R.string.reader_settings_title),
+                                    )
+                                }
+                            }
+                            if (current == AppRoute.NovelReader) {
+                                // 第三轮：小说阅读器顶栏右上角齿轮 → 独立小说阅读设置页（背景/字号/行距）
+                                IconButton(onClick = { stack = stack + AppRoute.NovelReaderSettings }) {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_settings),
+                                        contentDescription = stringResource(R.string.novel_reader_settings_title),
                                     )
                                 }
                             }
@@ -1224,8 +1224,15 @@ fun AppShell(
                         onOpenNovel = { id -> switchNovelInReader(id) },
                         onTitleChange = { novelTitle = it },
                         modifier = Modifier.fillMaxSize(),
+                        styleState = novelStyle,
                         onSfwBlockedCancel = { popPage() },
                         onPixivError = reportPixivError,
+                    )
+
+                    // 第三轮：小说阅读器顶栏齿轮 → 独立「小说阅读设置」页（背景/字号/行距）
+                    AppRoute.NovelReaderSettings -> NovelReaderSettingsScreen(
+                        style = novelStyle,
+                        modifier = Modifier.fillMaxSize(),
                     )
 
                     // Task 5.3：Pixiv 系列页（入口=作品 / 小说详情页「查看系列」）
@@ -1296,16 +1303,13 @@ fun AppShell(
                             stack = stack + AppRoute.PixivNewWorks
                         },
                         onOpenCollection = {
-                            // 收藏 = 插画·漫画服务端书签（只显示插画·漫画列表，不混排小说）
-                            bookmarkLockKind = MediaKind.ILLUST
+                            // 收藏 = 服务端书签页（插画·漫画 / 小说两个分段）
                             pixivBookmarks.open(MediaKind.ILLUST)
                             stack = stack + AppRoute.PixivBookmarks
                         },
                         onOpenBookmarks = {
-                            // 书签 = 小说服务端书签（只显示小说列表，不混排插画·漫画）
-                            bookmarkLockKind = MediaKind.NOVEL
-                            pixivBookmarks.open(MediaKind.NOVEL)
-                            stack = stack + AppRoute.PixivBookmarks
+                            // 书签 = 官方しおり（novel marker）页
+                            stack = stack + AppRoute.PixivNovelMarkers
                         },
                         onOpenFollowing = {
                             // Task 3.9：个人首页「关注」→ 当前登录用户的关注列表
@@ -1336,7 +1340,7 @@ fun AppShell(
                         onPixivError = reportPixivError,
                     )
 
-                    // Task 3.7：Pixiv 服务端书签页（个人首页「收藏」=插画·漫画、「书签」=小说的二级页）
+                    // Task 3.7：Pixiv 服务端收藏页（顶部「插画·漫画 / 小说」分段；「书签」见上方 PixivNovelMarkers）
                     AppRoute.PixivBookmarks -> PixivBookmarksScreen(
                         state = pixivBookmarks,
                         onOpenAlbum = { id, r18, title -> openAlbum("pixiv", id, r18, title) },
@@ -1351,7 +1355,14 @@ fun AppShell(
                             bookmarkTagKind = pixivBookmarks.kind
                             stack = stack + AppRoute.PixivBookmarkTags
                         },
-                        lockedKind = bookmarkLockKind,
+                    )
+
+                    // 第三轮：个人首页「书签」→ 官方しおり（novel marker）页
+                    AppRoute.PixivNovelMarkers -> PixivNovelMarkersScreen(
+                        onOpenNovel = { id -> openNovel(id) },
+                        onOpenLogin = { stack = stack + AppRoute.WebLogin },
+                        modifier = Modifier.fillMaxSize(),
+                        onPixivError = reportPixivError,
                     )
 
                     // Task 3.11.2：书签标签管理页（书签页「管理 ›」入口）
@@ -1388,6 +1399,10 @@ fun AppShell(
                     AppRoute.PixivFollowing, AppRoute.PixivFollowers -> UserListScreen(
                         state = pixivUserList,
                         onOpenArtist = { uid -> openArtist(uid) },
+                        onOpenWork = { thumb ->
+                            if (thumb.kind == "novel") openNovel(thumb.id)
+                            else openAlbum("pixiv", thumb.id, thumb.r18, thumb.title)
+                        },
                         onOpenLogin = { stack = stack + AppRoute.WebLogin },
                         modifier = Modifier.fillMaxSize(),
                         onPixivError = reportPixivError,
@@ -1914,10 +1929,13 @@ private fun showsSourceButton(
     if (route == AppRoute.Ranking && rankingSource != "jm") return false
     if (route == AppRoute.PixivSearch || route == AppRoute.PixivSearchResults) return false
     if (route == AppRoute.Artist || route == AppRoute.ArtistWorks) return false
-    if (route == AppRoute.NovelDetail || route == AppRoute.NovelReader) return false
+    if (route == AppRoute.NovelDetail || route == AppRoute.NovelReader ||
+        route == AppRoute.NovelReaderSettings
+    ) return false
     // Pixiv 个人首页 / 书签页 / 标签管理页 / 收藏页 / 关注粉丝页 / 新作页 / 登录与验证页不是 JM 上下文：隐藏加载源按钮
     if (route == AppRoute.PixivUserHome || route == AppRoute.PixivBookmarks ||
-        route == AppRoute.PixivBookmarkTags || route == AppRoute.PixivComments ||
+        route == AppRoute.PixivNovelMarkers || route == AppRoute.PixivBookmarkTags ||
+        route == AppRoute.PixivComments ||
         route == AppRoute.PixivCollection || route == AppRoute.PixivFollowing ||
         route == AppRoute.PixivFollowers || route == AppRoute.PixivNewWorks ||
         route == AppRoute.WebLogin || route == AppRoute.WebVerify

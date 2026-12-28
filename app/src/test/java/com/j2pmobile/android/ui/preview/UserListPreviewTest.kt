@@ -32,6 +32,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onRoot
 import com.github.takahirom.roborazzi.captureRoboImage
 import com.j2pmobile.android.UserProfile
+import com.j2pmobile.android.UserWorkThumb
 import com.j2pmobile.android.ui.Jm2pdfTheme
 import com.j2pmobile.android.ui.PixivUserListUiState
 import com.j2pmobile.android.ui.ThemeMode
@@ -77,6 +78,40 @@ class UserListPreviewTest {
                 avatarUrl = avatarUrl(index % 8),
                 comment = if (index % 3 == 2) "" else "一行简介占位文字，仅用于展示排版效果与单行截断。",
                 followed = followedPattern.getOrElse(index) { false },
+                workThumbs = if (index % 4 != 3) {
+                    (0 until 4).map { slot ->
+                        val isNovel = slot == 3
+                        UserWorkThumb(
+                            id = if (isNovel) "n${index}_$slot" else "i${index}_$slot",
+                            kind = if (isNovel) "novel" else "illust",
+                            title = "作品缩略图 $slot",
+                            url = avatarUrl((index + slot + 1) % 8),
+                            r18 = false,
+                            pageCount = if (isNovel) 0 else slot + 1,
+                            illustType = if (isNovel) null else if (slot == 1) 1 else 0,
+                        )
+                    }
+                } else {
+                    emptyList()
+                },
+            )
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "zh-rCN-w411dp-h980dp-xxxhdpi")
+    fun following_self_hidden_button_light() {
+        render("preview_pixiv_following_self_light.png") {
+            UserListContent(
+                ui = PixivUserListUiState(
+                    kind = "following",
+                    items = users(listOf(true, true, true, true, true, true, false, false)),
+                    total = 128,
+                    totals = mapOf("following" to 128, "followers" to 86),
+                    hasMore = true,
+                    showFollowButton = false,
+                ),
+                modifier = Modifier.fillMaxSize(),
             )
         }
     }

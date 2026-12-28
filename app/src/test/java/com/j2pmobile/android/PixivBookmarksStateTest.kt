@@ -17,31 +17,62 @@
 package com.j2pmobile.android
 
 import com.j2pmobile.android.ui.PixivBookmarksState
+import com.j2pmobile.android.ui.recentBookmarkMonths
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Test
+import java.util.Calendar
+import java.util.TimeZone
 
-/** 书签页状态：按入口锁定类型（收藏=插画·漫画，书签=小说）重置筛选并触发新一次加载。 */
+/** 书签页状态（第三轮：bm 收藏时间 / 排序 / 标签重置与跨页复用）与近 24 个月生成。 */
 class PixivBookmarksStateTest {
 
     @Test
-    fun reset_defaults_to_illust() {
+    fun reset_defaults_and_clears_filters() {
         val state = PixivBookmarksState()
         state.kind = MediaKind.NOVEL
         state.tag = "旧标签"
+        state.order = "oldest"
+        state.bm = "202609"
         state.reset()
         assertEquals(MediaKind.ILLUST, state.kind)
         assertEquals("", state.tag)
+        assertEquals("latest", state.order)
+        assertEquals("", state.bm)
         assertEquals(1, state.openSeq)
     }
 
     @Test
-    fun reset_with_novel_locks_novel_kind() {
+    fun reset_with_novel_sets_novel_kind() {
         val state = PixivBookmarksState()
         state.reset(MediaKind.NOVEL)
         assertEquals(MediaKind.NOVEL, state.kind)
         assertFalse(state.loading)
         assertEquals(-1, state.loadedSeq)
         assertEquals(1, state.openSeq)
+    }
+
+    @Test
+    fun open_reuses_loaded_same_kind() {
+        val state = PixivBookmarksState()
+        state.reset(MediaKind.ILLUST)
+        state.loadedSeq = state.openSeq
+        val seq = state.openSeq
+        state.open(MediaKind.ILLUST)
+        assertEquals(seq, state.openSeq)
+        state.open(MediaKind.NOVEL)
+        assertEquals(MediaKind.NOVEL, state.kind)
+        assertEquals(seq + 1, state.openSeq)
+    }
+
+    @Test
+    fun recent_months_lists_24_months_desc() {
+        val cal = Calendar.getInstance(TimeZone.getTimeZone("UTC"))
+        cal.set(2026, Calendar.DECEMBER, 28, 12, 0, 0)
+        cal.set(Calendar.MILLISECOND, 0)
+        val months = recentBookmarkMonths(24, cal)
+        assertEquals(24, months.size)
+        assertEquals("202612", months.first())
+        assertEquals("202501", months.last())
     }
 }

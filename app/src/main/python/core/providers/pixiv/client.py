@@ -30,6 +30,7 @@ Chrome UA（``core.net`` 统一注入）+ ``Referer: https://www.pixiv.net/`` +
 - 分页类接口统一返回 :class:`SearchPage`（``extra`` 放页面级附加信息，如榜单日期）。
 """
 
+import html
 import json
 import re
 import threading
@@ -297,25 +298,81 @@ def cached_author_avatar(user_id):
     return _PROFILE_AVATAR_CACHE.get(str(user_id or "").strip(), "")
 
 
+def _user_work_thumbs(row, limit=4):
+    """关注行内嵌作品（``illusts`` / ``novels``）→ 缩略图列表（最多 4 条：插画优先、小说补齐）。"""
+    out = []
+    for source_kind, raw in (("illust", row.get("illusts")), ("novel", row.get("novels"))):
+        if not isinstance(raw, list):
+            continue
+        for item in raw:
+            if len(out) >= limit:
+                break
+            if not isinstance(item, dict):
+                continue
+            wid = str(item.get("id") or "").strip()
+            url = str(item.get("url") or item.get("cover") or "").strip()
+            if not wid or not url:
+                continue
+            if source_kind == "novel":
+                out.append({
+                    "id": wid,
+                    "kind": "novel",
+                    "title": str(item.get("title") or "").strip(),
+                    "url": url,
+                    "r18": (_int(item.get("xRestrict")) > 0
+                            or _int(item.get("restrict")) > 0 or bool(item.get("r18"))),
+                    "page_count": 0,
+                    "illust_type": None,
+                })
+            else:
+                raw_type = item.get("illustType")
+                out.append({
+                    "id": wid,
+                    "kind": "illust",
+                    "title": str(item.get("title") or "").strip(),
+                    "url": url,
+                    "r18": _int(item.get("xRestrict")) > 0 or bool(item.get("r18")),
+                    "page_count": _int(item.get("pageCount")),
+                    "illust_type": _int(raw_type) if raw_type is not None else None,
+                })
+        if len(out) >= limit:
+            break
+    return out
+
+
 def _user_item(row):
-    """关注 / 粉丝列表行 → ``UserProfile``（字段名按公开口径容错，待登录态抓包校准）。"""
+    """关注 / 粉丝列表行 → ``UserProfile``（2026-12-27 登录态实测校准字段口径）。
+
+    关注列表行没有 ``isFollowed``：``following`` = 当前登录用户是否已关注该行，
+    ``followed`` = 该行用户是否关注了当前登录用户（回关）；``userComment`` 为行简介。
+    """
     image = ""
-    for key in ("imageBig", "profileImageUrl", "profileImage", "avatar", "image", "userImage"):
+    for key in ("imageBig", "profileImageUrl", "profileImageSmallUrl", "profileImage",
+                "avatar", "image", "userImage"):
         value = str(row.get(key) or "").strip()
         if value:
             image = _big_avatar_url(value)
             break
     followed_raw = row.get("isFollowed")
     if followed_raw is None:
+        followed_raw = row.get("following")
+    if followed_raw is None:
         followed_raw = row.get("followed")
+    followed_back_raw = row.get("followedBack")
+    if followed_back_raw is None:
+        followed_back_raw = row.get("followed")
+    comment = (row.get("userComment") or row.get("comment") or row.get("commentPlain")
+               or row.get("comment_html") or "")
     return UserProfile(
         source="pixiv",
         id=str(row.get("userId") or row.get("user_id") or row.get("id") or "").strip(),
         name=str(row.get("userName") or row.get("name") or row.get("user_name") or "").strip(),
         account=str(row.get("pixivId") or row.get("account") or row.get("pixiv_id") or "").strip(),
         avatar_url=image,
-        comment=str(row.get("comment") or row.get("commentPlain") or row.get("comment_html") or "").strip(),
+        comment=str(comment).strip(),
         followed=bool(followed_raw) if followed_raw is not None else False,
+        followed_back=bool(followed_back_raw) if followed_back_raw is not None else False,
+        work_thumbs=_user_work_thumbs(row),
     )
 
 
@@ -571,49 +628,6 @@ def _bookmark_tag_rows(raw):
         seen.add(row["tag"])
         out.append(row)
     return out
-
-
-def _period_rows(raw):
-    """书签时间段响应 → ``[{key, label, start, end}]``（结构待登录态抓包校准）。"""
-    rows = []
-
-    def _collect(value, depth=0):
-        if depth > 3 or value is None:
-            return
-        if isinstance(value, list):
-            for item in value:
-                if isinstance(item, dict):
-                    key = ""
-                    for name in ("key", "id", "period", "value", "mode"):
-                        text = str(item.get(name) or "").strip()
-                        if text:
-                            key = text
-                            break
-                    label = ""
-                    for name in ("label", "name", "title", "text"):
-                        text = str(item.get(name) or "").strip()
-                        if text:
-                            label = text
-                            break
-                    if not key and not label:
-                        continue
-                    start = str(item.get("start") or item.get("start_date")
-                                or item.get("from") or "").strip()
-                    end = str(item.get("end") or item.get("end_date")
-                              or item.get("to") or "").strip()
-                    rows.append({"key": key or label, "label": label or key,
-                                 "start": start, "end": end})
-                elif isinstance(item, str) and item.strip():
-                    rows.append({"key": item.strip(), "label": item.strip(),
-                                 "start": "", "end": ""})
-            return
-        if isinstance(value, dict):
-            for key in ("periods", "data", "items", "list"):
-                if key in value:
-                    _collect(value.get(key), depth + 1)
-
-    _collect(raw)
-    return rows
 
 
 def _embedded_image_url(info):
@@ -968,6 +982,29 @@ class PixivClient(object):
         """POST 统一出口（CSRF 头由 ``_headers`` 附带；登录写操作使用）。"""
         return self._request_json("POST", path, params=params, data=data, json_body=json_body,
                                   auth=auth, error_kind=error_kind, allow_list=allow_list)
+
+    def _request_html(self, method, path, params=None, data=None, auth=True, csrf=None):
+        """HTML 页面/表单统一出口（しおり等非 JSON 接口）：复用会话、Cookie、限流/重试与错误分类。
+
+        ``auth=True`` 时附 Cookie（仅 ``.pixiv.net``）；跳转登录页按 ``auth_required`` 处理。
+        """
+        method_up = str(method or "GET").upper()
+        url = self._url(path)
+        pixiv_host = _is_pixiv_host(url)
+        if auth and pixiv_host and not self.cookie_header:
+            raise ProviderError(KIND_AUTH, "需要登录 Pixiv")
+        headers = self._headers(auth=bool(auth) and pixiv_host, csrf=csrf)
+        headers["Accept"] = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+        kwargs = {"params": params, "headers": headers}
+        if data is not None:
+            kwargs["data"] = data
+        session = self._session_or_create()
+        resp = net.request_with_retry(session, method_up, url, source="pixiv",
+                                      conf=self.conf(), **kwargs)
+        final_url = str(getattr(resp, "url", "") or url)
+        if "accounts.pixiv.net" in final_url or "/login.php" in final_url or "/login?" in final_url:
+            raise ProviderError(KIND_AUTH, "需要登录 Pixiv")
+        return resp
 
     def _self_fields(self, lang="zh"):
         """``/ajax/user/self`` 解析：兼容顶层 fields、``body`` 包裹与 ``userData`` / 扁平结构。
@@ -2073,11 +2110,12 @@ class PixivClient(object):
         raise ValueError("不支持的书签类型：%s" % kind)
 
     def user_bookmarks(self, uid, kind="illust", tag="", offset=0, limit=BOOKMARK_PAGE_SIZE,
-                       work_tag="", order="", start_date="", end_date="", rest="show", lang="zh"):
+                       work_tag="", order="", bm="", rest="show", lang="zh"):
         """服务端书签列表（需登录）：``/ajax/user/{uid}/illusts|novels/bookmarks``。
 
         2026-12-27 登录态实测确认：官方 Web 参数为 ``tag/offset/limit/rest=show/order=desc|asc/mode=all``
-        （缺 ``mode=all`` 或 ``order=date_d`` 会 400；``rest=public|private`` 也 400）。
+        （缺 ``mode=all`` 或 ``order=date_d`` 会 400；``rest=public|private`` 也 400）；
+        周期筛选参数为官方 ``bm=YYYYMM``（收藏时间），原 ``start_date/end_date`` 被服务端忽略已移除。
         ``kind``：``illust``（插画+漫画）或 ``novel``。
         """
         user_id = _require_id(uid, "用户 ID")
@@ -2093,6 +2131,9 @@ class PixivClient(object):
             "date_d": "desc",
             "date_a": "asc",
         }.get(order_raw, order_raw or "desc")
+        bm_text = str(bm or "").strip()
+        if bm_text and not re.match(r"^\d{6}$", bm_text):
+            raise ValueError("收藏时间格式应为 YYYYMM：%s" % bm_text)
         params = {
             "tag": str(tag or ""),
             "offset": offset,
@@ -2104,10 +2145,8 @@ class PixivClient(object):
         }
         if str(work_tag or "").strip():
             params["work_tag"] = str(work_tag).strip()
-        if str(start_date or "").strip():
-            params["start_date"] = str(start_date).strip()
-        if str(end_date or "").strip():
-            params["end_date"] = str(end_date).strip()
+        if bm_text:
+            params["bm"] = bm_text
         payload = self.get("/ajax/user/%s/%s/bookmarks" % (user_id, category),
                            params=params, auth=True)
         body = payload.get("body") if isinstance(payload.get("body"), dict) else {}
@@ -2125,8 +2164,7 @@ class PixivClient(object):
                           extra={"offset": offset, "limit": limit, "tag": str(tag or ""),
                                  "work_tag": str(work_tag or ""), "order": str(order or ""),
                                  "category": category, "rest": str(rest or "show"),
-                                 "start_date": str(start_date or ""),
-                                 "end_date": str(end_date or "")})
+                                 "bm": bm_text})
 
     def bookmark_tags(self, uid, kind="illust", lang="zh"):
         """书签标签（需登录）：``/ajax/user/{uid}/illusts|novels/bookmark/tags``。"""
@@ -2136,21 +2174,124 @@ class PixivClient(object):
                            params={"lang": lang}, auth=True)
         return _bookmark_tag_rows(payload.get("body"))
 
-    def bookmark_work_tags(self, uid, kind="illust", word="", lang="zh"):
-        """书签作品标签候选（需登录）：``/ajax/user/{uid}/bookmarks/illusts|novels/work_tags?word=``。"""
-        user_id = _require_id(uid, "用户 ID")
-        category = self._bookmark_category(kind)
-        payload = self.get("/ajax/user/%s/bookmarks/%s/work_tags" % (user_id, category),
-                           params={"word": str(word or ""), "lang": lang}, auth=True)
-        return _bookmark_tag_rows(payload.get("body"))
+    # ------------------------------------------------------------------
+    # 2.5.1 官方「しおり」书签（小说 marker，需登录；2026-12-28 登录态实测校准）
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _html_text(raw):
+        return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", "", str(raw or "")))).strip()
 
-    def bookmark_periods(self, uid, kind="illust", rest="show", lang="zh"):
-        """书签时间段（需登录）：``/ajax/user/{uid}/illusts|novels/bookmarks/periods``。"""
-        user_id = _require_id(uid, "用户 ID")
-        category = self._bookmark_category(kind)
-        payload = self.get("/ajax/user/%s/%s/bookmarks/periods" % (user_id, category),
-                           params={"rest": str(rest or "show"), "lang": lang}, auth=True)
-        return _period_rows(payload.get("body"))
+    def _parse_novel_markers(self, page):
+        """解析 ``/novel/marker_all.php`` 的 ``ul.novel-items > li > section._novel-item``。"""
+        items = []
+        seen = set()
+        for block in re.split(r"(?=<li\b)", str(page or "")):
+            if "_novel-item" not in block and "/novel/show.php?id=" not in block:
+                continue
+            novel_m = re.search(r'href="/novel/show\.php\?id=(\d+)"', block)
+            if not novel_m:
+                continue
+            novel_id = novel_m.group(1)
+            if novel_id in seen:
+                continue
+            seen.add(novel_id)
+            cover_m = re.search(r'data-src="([^"]+)"', block)
+            cover_url = html.unescape(cover_m.group(1)) if cover_m else ""
+            if not cover_url or cover_url.startswith("data:"):
+                src_m = re.search(r'<img[^>]*\ssrc="(https?://[^"]+)"', block)
+                cover_url = html.unescape(src_m.group(1)) if src_m else ""
+            title_m = re.search(r'<h1[^>]*class="[^"]*title[^"]*"[^>]*>(.*?)</h1>', block, re.S)
+            title = self._html_text(title_m.group(1)) if title_m else ""
+            if not title:
+                alt_m = re.search(r'<img[^>]*\salt="([^"]*)"', block)
+                if alt_m:
+                    alt = html.unescape(alt_m.group(1))
+                    title = alt.split("/", 1)[0].strip() if "/" in alt else alt.strip()
+            series_id = ""
+            series_title = ""
+            series_m = re.search(
+                r'<a[^>]*class="[^"]*series-title[^"]*"[^>]*href="/novel/series/(\d+)"[^>]*>(.*?)</a>',
+                block, re.S)
+            if series_m:
+                series_id = series_m.group(1)
+                series_title = self._html_text(series_m.group(2))
+            else:
+                series_m = re.search(
+                    r'<a[^>]*href="/novel/series/(\d+)"[^>]*class="[^"]*series-title[^"]*"[^>]*>(.*?)</a>',
+                    block, re.S)
+                if series_m:
+                    series_id = series_m.group(1)
+                    series_title = self._html_text(series_m.group(2))
+            if not series_id:
+                sid_m = re.search(r'href="/novel/series/(\d+)"', block)
+                series_id = sid_m.group(1) if sid_m else ""
+            chars_m = re.search(r'<div[^>]*class="[^"]*chars[^"]*"[^>]*>(.*?)</div>', block, re.S)
+            char_text = self._html_text(chars_m.group(1)) if chars_m else ""
+            digits = re.sub(r"[^\d]", "", char_text)
+            char_count = int(digits) if digits else 0
+            uid_m = re.search(r'data-user-id="(\d+)"', block)
+            author_id = uid_m.group(1) if uid_m else ""
+            delete_m = re.search(
+                r'href="([^"]*novel/marker_all\.php\?[^"]*mode=delete[^"]*)"', block)
+            delete_url = html.unescape(delete_m.group(1)) if delete_m else ""
+            marker_id = novel_id
+            tt = ""
+            if delete_url:
+                query = urllib.parse.urlsplit(delete_url).query
+                qs = urllib.parse.parse_qs(query)
+                marker_id = str((qs.get("marker_id") or [novel_id])[0])
+                tt = str((qs.get("tt") or [""])[0])
+            items.append({
+                "novel_id": novel_id,
+                "id": novel_id,
+                "title": title,
+                "series_title": series_title,
+                "series_id": series_id,
+                "cover_url": cover_url,
+                "char_count": char_count,
+                "author_id": author_id,
+                "marker_id": marker_id,
+                "tt": tt,
+            })
+        return items
+
+    def novel_markers(self):
+        """しおり列表（需登录）：``GET /novel/marker_all.php``（官方旧版服务端渲染 HTML）。"""
+        resp = self._request_html("GET", "/novel/marker_all.php", auth=True, csrf=False)
+        return self._parse_novel_markers(getattr(resp, "text", ""))
+
+    def novel_marker_save(self, novel_id, page=1):
+        """新增/更新しおり（需登录，2026-12-28 实测校准）：
+        ``POST /novel/rpc_marker.php`` form ``mode=save&i_id={novel_id}&u_id={self_uid}&page={page}``。
+
+        实测 ``page=1`` 新增成功并返回 ``{"page": 1}``；``page=0`` 疑似取消但未实测，
+        移除统一走 :meth:`novel_marker_delete`（页面删除链接）。
+        """
+        wid = _require_id(novel_id, "小说 ID")
+        self._ensure_write_auth()
+        page_num = max(1, _int(page, 1))
+        payload = self.post("/novel/rpc_marker.php", data={
+            "mode": "save", "i_id": wid, "u_id": str(self.user_id), "page": str(page_num),
+        }, auth=True)
+        body = self._body_dict(payload)
+        return {"saved": True, "novel_id": wid, "page": _int(body.get("page"), page_num)}
+
+    def novel_marker_delete(self, marker_id, tt=""):
+        """删除しおり（需登录，2026-12-28 实测校准）：
+        ``GET /novel/marker_all.php?mode=delete&marker_id=&tt=&rp=1``（需页面删除链接的 tt）。
+        """
+        mid = str(marker_id or "").strip()
+        if not mid:
+            raise ValueError("书签 ID 为空")
+        if not self.cookie_header:
+            raise ProviderError(KIND_AUTH, "需要登录 Pixiv")
+        token = str(tt or "").strip()
+        if not token:
+            raise ValueError("书签删除参数缺失")
+        self._request_html("GET", "/novel/marker_all.php", params={
+            "mode": "delete", "marker_id": mid, "tt": token, "rp": 1,
+        }, auth=True, csrf=False)
+        return {"deleted": True, "marker_id": mid}
 
     # ------------------------------------------------------------------
     # 2.6 服务端收藏（Task 3.8；候选 Collection 口径，需登录，真实口径与响应结构待登录态抓包校准）
