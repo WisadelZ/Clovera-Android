@@ -1,6 +1,15 @@
 import com.android.build.api.variant.FilterConfiguration
 import java.util.Properties
 
+/** 云端非发布出包单架构开关：-Pclovera.buildAbi=arm64-v8a|x86_64；为空时保持默认全量 3 包。 */
+val cloveraBuildAbi = (findProperty("clovera.buildAbi") as String?)
+    ?.trim()
+    ?.lowercase()
+    .orEmpty()
+require(cloveraBuildAbi.isEmpty() || cloveraBuildAbi == "arm64-v8a" || cloveraBuildAbi == "x86_64") {
+    "clovera.buildAbi 仅支持 arm64-v8a 或 x86_64（当前：$cloveraBuildAbi）"
+}
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -28,16 +37,22 @@ android {
         }
     }
 
-    // 【一次构建出 3 个包】按 ABI 拆分，并额外产出双架构 universal 包：
+    // 【ABI 输出】默认一次出 3 个包；传入 -Pclovera.buildAbi=arm64-v8a|x86_64 时只出所选单架构包
+    // （2026-12-28 主人指示：非发布出包云端只出两个单架构包之一，避免三倍打包 CPU）：
     //   app-<buildType>-arm64-v8a.apk  —— 仅 arm64-v8a（真机，体积最小）
     //   app-<buildType>-x86_64.apk     —— 仅 x86_64（模拟器，体积最小）
-    //   app-<buildType>.apk            —— 双架构 universal（无后缀，体积略大，任何设备都能装）
+    //   app-<buildType>.apk            —— 双架构 universal（无后缀，体积略大，仅全量 3 包时产出）
     splits {
         abi {
             isEnable = true
             reset()
-            include("arm64-v8a", "x86_64")
-            isUniversalApk = true
+            if (cloveraBuildAbi.isNotEmpty()) {
+                include(cloveraBuildAbi)
+                isUniversalApk = false
+            } else {
+                include("arm64-v8a", "x86_64")
+                isUniversalApk = true
+            }
         }
     }
 
