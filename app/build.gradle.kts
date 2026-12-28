@@ -32,8 +32,13 @@ android {
 
         // Chaquopy 强制要求 ndk.abiFilters 写在 defaultConfig（写进 buildType 会直接报错），
         // 这里声明「支持的 ABI 全集」；最终产出哪几个包由下面的 splits 决定。
+        // 注意：AGP 要求 ndk.abiFilters 与 splits.abi.include 一致，单架构构建时两边同时收窄。
         ndk {
-            abiFilters += listOf("arm64-v8a", "x86_64")
+            abiFilters += if (cloveraBuildAbi.isNotEmpty()) {
+                listOf(cloveraBuildAbi)
+            } else {
+                listOf("arm64-v8a", "x86_64")
+            }
         }
     }
 
