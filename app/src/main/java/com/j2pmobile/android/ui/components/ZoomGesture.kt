@@ -59,9 +59,13 @@ internal const val SNAP_DURATION_MS = 160
 
 /** 把平移夹在「内容超出可视区的那一半」以内；scale 为 1 时正好夹回 0（纯函数便于单测）。 */
 internal fun zoomClampOffset(x: Float, y: Float, scale: Float, viewport: IntSize): Offset {
-    val lx = max(0f, (scale - 1f) * viewport.width / 2f)
-    val ly = max(0f, (scale - 1f) * viewport.height / 2f)
-    return Offset(x.coerceIn(-lx, lx), y.coerceIn(-ly, ly))
+    if (scale <= 1f) return Offset.Zero
+    val lx = (scale - 1f) * viewport.width / 2f
+    val ly = (scale - 1f) * viewport.height / 2f
+    val cx = x.coerceIn(-lx, lx)
+    val cy = y.coerceIn(-ly, ly)
+    // 归一化 -0.0f，避免与 Offset.Zero 的位模式不一致
+    return Offset(if (cx == 0f) 0f else cx, if (cy == 0f) 0f else cy)
 }
 
 /** 以手指中心为锚点缩放并叠加平移后夹紧边界（纯函数便于单测）。 */
