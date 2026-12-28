@@ -30,9 +30,8 @@ android {
         versionCode = 2060200
         versionName = "v2.6.2"
 
-        // Chaquopy 强制要求 ndk.abiFilters 写在 defaultConfig（写进 buildType 会直接报错），
-        // 这里声明「支持的 ABI 全集」；最终产出哪几个包由下面的 splits 决定。
-        // 注意：AGP 要求 ndk.abiFilters 与 splits.abi.include 一致，单架构构建时两边同时收窄。
+        // Chaquopy 强制要求 ndk.abiFilters 写在 defaultConfig（写进 buildType 会直接报错）。
+        // 默认（无参）声明支持的 ABI 全集，由下面的 splits 产出 3 个包；单架构模式只保留所选 ABI 并关闭 splits。
         ndk {
             abiFilters += if (cloveraBuildAbi.isNotEmpty()) {
                 listOf(cloveraBuildAbi)
@@ -42,19 +41,17 @@ android {
         }
     }
 
-    // 【ABI 输出】默认一次出 3 个包；传入 -Pclovera.buildAbi=arm64-v8a|x86_64 时只出所选单架构包
-    // （2026-12-28 主人指示：非发布出包云端只出两个单架构包之一，避免三倍打包 CPU）：
-    //   app-<buildType>-arm64-v8a.apk  —— 仅 arm64-v8a（真机，体积最小）
-    //   app-<buildType>-x86_64.apk     —— 仅 x86_64（模拟器，体积最小）
-    //   app-<buildType>.apk            —— 双架构 universal（无后缀，体积略大，仅全量 3 包时产出）
+    // 【ABI 输出】默认一次出 3 个包；传入 -Pclovera.buildAbi=arm64-v8a|x86_64 时关闭 splits，
+    // 只用 defaultConfig.ndk.abiFilters 构建所选单架构单包（2026-12-28 主人指示：非发布出包云端只出单架构，
+    // 避免三倍打包 CPU；AGP 不允许 splits.abi 与 ndk.abiFilters 同时冲突存在，故单架构走纯 abiFilters）：
+    //   app-<buildType>-arm64-v8a.apk  —— 仅 arm64-v8a（默认 splits 模式，真机，体积最小）
+    //   app-<buildType>-x86_64.apk     —— 仅 x86_64（默认 splits 模式，模拟器，体积最小）
+    //   app-<buildType>.apk            —— 默认 splits 模式的双架构 universal；单架构模式下为唯一所选架构包
     splits {
         abi {
-            isEnable = true
+            isEnable = cloveraBuildAbi.isEmpty()
             reset()
-            if (cloveraBuildAbi.isNotEmpty()) {
-                include(cloveraBuildAbi)
-                isUniversalApk = false
-            } else {
+            if (cloveraBuildAbi.isEmpty()) {
                 include("arm64-v8a", "x86_64")
                 isUniversalApk = true
             }
