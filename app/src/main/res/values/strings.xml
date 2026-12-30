@@ -25,7 +25,7 @@
 
     <!-- 设置底部：关于（由原帮助页并入） -->
     <string name="about_title">About</string>
-    <string name="about_version_value">v2.6.2</string>
+    <string name="about_version_value">v3.0.0-beta.1</string>
     <string name="about_author_value">WisadelZ</string>
     <string name="about_project_value">https://github.com/WisadelZ/Clovera-Android</string>
     <string name="about_issues_value">https://github.com/WisadelZ/Clovera-Android/issues</string>

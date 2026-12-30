@@ -17,6 +17,7 @@
 package com.j2pmobile.android
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -54,5 +55,15 @@ class UpdaterTest {
     fun noticeUsesR2PathOnly() {
         assertEquals("https://clovera.wisadelz.cn/api/notice.json", Updater.NOTICE_URL)
         assertTrue(!Updater.NOTICE_URL.contains("getproxy.wisadelz.cn"))
+    }
+
+    @Test
+    fun betaVersionsOrderBeforeFinalAndByNumber() {
+        assertTrue(Updater.isNewer("v3.0.0", "v3.0.0-beta.1"))
+        assertFalse(Updater.isNewer("v3.0.0-beta.1", "v3.0.0"))
+        assertTrue(Updater.isNewer("v3.0.0-beta.2", "v3.0.0-beta.1"))
+        assertTrue(Updater.isNewer("v3.0.0-beta.10", "v3.0.0-beta.2"))
+        assertTrue(Updater.isNewer("v3.0.0-beta.1", "v2.6.1"))
+        assertFalse(Updater.isNewer("v2.6.1", "v3.0.0-beta.1"))
     }
 }

@@ -23,7 +23,7 @@
 
     <!-- 設定底部：關於（由原說明頁併入） -->
     <string name="about_title">關於</string>
-    <string name="about_version_value">v2.6.2</string>
+    <string name="about_version_value">v3.0.0-beta.1</string>
     <string name="about_author_value">WisadelZ</string>
     <string name="about_project_value">https://github.com/WisadelZ/Clovera-Android</string>
     <string name="about_issues_value">https://github.com/WisadelZ/Clovera-Android/issues</string>

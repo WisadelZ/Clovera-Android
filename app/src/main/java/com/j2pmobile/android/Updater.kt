@@ -169,8 +169,26 @@ object Updater {
     fun parseVersion(text: String?): List<Int> =
         Regex("\\d+").findAll(text.orEmpty()).map { it.value.toInt() }.take(4).toList()
 
-    /** latest 是否比 current 新（逐段比较，缺位补 0）。 */
+    /** 预发布序号（如 `v3.0.0-beta.1` → 1）；正式版返回 null。 */
+    private fun betaIndex(text: String?): Int? =
+        Regex("(?i)beta[.\\-]?(\\d+)").find(text.orEmpty())?.groupValues?.get(1)?.toIntOrNull()
+
+    /** latest 是否比 current 新：先比主版本，再按 beta 序号比较；同主版本的正式版高于预发布。 */
     fun isNewer(latest: String?, current: String?): Boolean {
+        val aCore = parseVersion(latest).take(3)
+        val bCore = parseVersion(current).take(3)
+        for (i in 0 until 3) {
+            val x = aCore.getOrElse(i) { 0 }
+            val y = bCore.getOrElse(i) { 0 }
+            if (x != y) return x > y
+        }
+        val aBeta = betaIndex(latest)
+        val bBeta = betaIndex(current)
+        if (aBeta != null || bBeta != null) {
+            if (aBeta == null) return true
+            if (bBeta == null) return false
+            if (aBeta != bBeta) return aBeta > bBeta
+        }
         val a = parseVersion(latest)
         val b = parseVersion(current)
         for (i in 0 until maxOf(a.size, b.size)) {

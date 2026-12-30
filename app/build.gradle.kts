@@ -27,8 +27,8 @@ android {
         applicationId = "com.j2pmobile.android"
         minSdk = 24          // Chaquopy 17.0 requires minSdk >= 24
         targetSdk = 36
-        versionCode = 2060200
-        versionName = "v2.6.2"
+        versionCode = 2999000
+        versionName = "v3.0.0-beta.1"
 
         // Chaquopy 强制要求 ndk.abiFilters 写在 defaultConfig（写进 buildType 会直接报错）。
         // 默认（无参）声明支持的 ABI 全集，由下面的 splits 产出 3 个包；单架构模式只保留所选 ABI 并关闭 splits。
